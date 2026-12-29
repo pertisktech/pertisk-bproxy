@@ -253,6 +253,7 @@ priv fn serve_h3_loop(
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
+    env_values: Map<str, str>,
 ) -> u8 needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
     let running: bool = true
     while running {
@@ -266,7 +267,8 @@ priv fn serve_h3_loop(
             },
             .Some(pair) => {
                 let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
-                let code: u8 = bp.h3front.serve_once(routes.share(), listen, pair.0, pair.1, deny, seen)
+                let tune: bp.proxy.Http3Tune = load_h3_tune(db_path, env_values)
+                let code: u8 = bp.h3front.serve_once(routes.share(), listen, pair.0, pair.1, deny, seen, tune)
                 if code != 0 {
                     Shared.release_mutex(move routes)
                     return code
@@ -276,6 +278,37 @@ priv fn serve_h3_loop(
     }
     Shared.release_mutex(move routes)
     0
+}
+
+fn snapshot_h3_env() -> Map<str, str> needs { std.sys.Env } {
+    let env_values: Map<str, str> = Map.new()
+    for key in bp.proxy.http3_tune_keys() {
+        if std.sys.Env.var(key) is .Some(value) {
+            if !value.trim().is_empty() {
+                env_values.insert(key.clone(), value)
+            }
+        }
+    }
+    env_values
+}
+
+fn load_h3_tune(db_path: str, env_values: Map<str, str>) -> bp.proxy.Http3Tune needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let overrides: Map<str, str> = load_h3_overrides(db_path)
+    bp.proxy.http3_tune(overrides, env_values)
+}
+
+fn load_h3_overrides(db_path: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let store: bp.store.Store = bp.store.Store.open(db_path) catch {
+        bp.store.Error { .. } => return Map.new(),
+    }
+    let loaded: Map<str, str> = store.get_runtime_env_overrides() catch {
+        bp.store.Error { .. } => {
+            bp.store.Store.close(move store)
+            return Map.new()
+        },
+    }
+    bp.store.Store.close(move store)
+    loaded
 }
 
 fn pipe_config() -> http.PipeConfig {
@@ -596,6 +629,7 @@ priv fn run_data_plane(
     let h3_cert: Option<str> = cert_path.clone()
     let h3_key: Option<str> = key_path.clone()
     let h3_db: str = db_path.clone()
+    let h3_env: Map<str, str> = snapshot_h3_env()
     scope {
         let h3_task = fork {
             if !want_h3 {
@@ -603,7 +637,7 @@ priv fn run_data_plane(
                 0
             } else {
                 provide { http.Client.Reactor(acme_client()), http.DnsLookup } {
-                    serve_h3_loop(h3_routes.share(), h3_listen, deny, h3_entries, h3_cert, h3_key, h3_db)
+                    serve_h3_loop(h3_routes.share(), h3_listen, deny, h3_entries, h3_cert, h3_key, h3_db, clone_str_map(h3_env))
                 }
             }
         }

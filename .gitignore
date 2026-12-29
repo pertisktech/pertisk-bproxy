@@ -15,6 +15,11 @@ target/
 /docker/.bin/*
 !/docker/.bin/.keep
 /.rpmbuild/
+/pertisk-bproxy-linux-*
+/pertisk-ingress-linux-*
+/*.tar.gz
+/tarball/
+/packages/
 admin/node_modules/
 admin/dist/
 .DS_Store

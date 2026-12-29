@@ -86,6 +86,16 @@ pub fn plan_h3(
     }
 }
 
+/// Count a probe without allocating observation state or writing an access log.
+pub fn count_h3_probe(routes: Shared<Mutex<LiveState>>, host: str, bytes_out: u64) {
+    Shared.with_mutex(routes) { mut live =>
+        live.metrics.https_requests_total += 1
+        live.metrics.h3_requests_total += 1
+        bump_site(mut live.site_h3_requests_total, host)
+        live.metrics.bytes_sent_total += bytes_out
+    }
+}
+
 /// Finish observation for an H3 stream after the origin or client closes.
 pub fn finish_h3_stream(routes: Shared<Mutex<LiveState>>, request_id: u64, status: u16, bytes_out: u64) needs { std.sys.Clock, std.sys.Stdio } {
     set_obs_status(routes, request_id, status)

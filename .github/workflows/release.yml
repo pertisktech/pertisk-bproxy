@@ -41,6 +41,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Reclaim self-hosted workspace
+        run: chmod +x build/ci-reclaim-workspace.sh && ./build/ci-reclaim-workspace.sh
 
       - name: Get version from tag
         id: version
@@ -192,6 +197,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Reclaim self-hosted workspace
+        run: chmod +x build/ci-reclaim-workspace.sh && ./build/ci-reclaim-workspace.sh
 
       - name: Get version from tag
         id: version
@@ -294,6 +304,11 @@ jobs:
     runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Reclaim self-hosted workspace
+        run: chmod +x build/ci-reclaim-workspace.sh && ./build/ci-reclaim-workspace.sh
 
       - name: Get version from tag
         id: version
@@ -340,6 +355,11 @@ jobs:
     runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Reclaim self-hosted workspace
+        run: chmod +x build/ci-reclaim-workspace.sh && ./build/ci-reclaim-workspace.sh
 
       - name: Get version from tag
         id: version

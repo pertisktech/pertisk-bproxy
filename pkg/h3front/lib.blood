@@ -11,6 +11,21 @@ pub fn ready() -> bool {
     true
 }
 
+/// Map Blood H3 knobs onto a `pkg/quic` transport config.
+pub fn transport_from_tune(tune: bp.proxy.Http3Tune) -> quic.TransportConfig {
+    quic.TransportConfig {
+        max_idle_timeout_ms: tune.max_idle_timeout_ms,
+        initial_max_data: tune.conn_receive_window,
+        initial_max_stream_data_bidi_local: tune.stream_receive_window,
+        initial_max_stream_data_bidi_remote: tune.stream_receive_window,
+        initial_max_stream_data_uni: 1_048_576,
+        initial_max_streams_bidi: tune.max_streams_bidi,
+        initial_max_streams_uni: tune.max_streams_bidi,
+        keep_alive_ms: tune.keep_alive_ms,
+        congestion_control: congestion_of(tune.congestion_control),
+    }
+}
+
 /// Serve HTTP/3 on `listen` until `stop` or `tls_generation` changes.
 pub fn serve_once(
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
@@ -19,12 +34,14 @@ pub fn serve_once(
     key_pem: str,
     default_deny: bool,
     seen_generation: u64,
+    tune: bp.proxy.Http3Tune,
 ) -> u8 needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
     let addr: std.sys.SocketAddr = parse_udp_addr(listen)
     let cfg: quic.ServerConfig = quic.ServerConfig {
         cert_pem: pem_bytes(cert_pem),
         key_pem: pem_bytes(key_pem),
         alpn: ["h3"],
+        transport: transport_from_tune(tune),
     }
     let bound: http.h3.Server = http.h3.Server.bind(addr, cfg, http.h3.Config {}) catch {
         http.h3.Error.InvalidConfig { detail } | http.h3.Error.InvalidArgument { detail } | http.h3.Error.InvalidState { detail } | http.h3.Error.Transport { detail } => {
@@ -38,7 +55,7 @@ pub fn serve_once(
             return 0
         },
     }
-    std.sys.Stdio.write_out("listening h3 udp on $listen alpn=h3\n") catch {
+    std.sys.Stdio.write_out("listening h3 udp on $listen alpn=h3 cc=${tune.congestion_control} streams=${tune.max_streams_bidi} stream_window=${tune.stream_receive_window} conn_window=${tune.conn_receive_window}\n") catch {
         std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("h3 listen log failed on $path: $kind"),
     }
     let pending: Map<u64, PendingReq> = Map.new()
@@ -59,9 +76,11 @@ pub fn serve_once(
             .Ok(()) => {},
         }
         while bound.next_event() is .Some(ev) {
-            handle_event(mut bound, routes, mut pending, mut clients, mut pumps, default_deny, move ev)
+            handle_event(mut bound, routes, mut pending, mut clients, mut pumps, default_deny, tune.live_pump_cap, move ev)
         }
-        pump_h3_streams(mut bound, routes, mut pumps)
+        if pumps.len() > 0 {
+            pump_h3_streams(mut bound, routes, mut pumps)
+        }
         bound.flush_all() catch {
             err => std.sys.Stdio.eprintln("h3 flush: $err"),
         }
@@ -79,6 +98,7 @@ priv fn handle_event(
     mut clients: Map<u64, str>,
     mut pumps: Map<u64, LivePump>,
     default_deny: bool,
+    live_pump_cap: u64,
     move ev: http.h3.ServerEvent,
 ) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
     match move ev {
@@ -88,7 +108,7 @@ priv fn handle_event(
         .Headers { conn_id, stream_id, headers, fin } => {
             let key: u64 = stream_key(conn_id, stream_id)
             if fin {
-                reply_request(mut server, routes, clients, mut pumps, default_deny, conn_id, stream_id, headers, std.bytes.Bytes.new())
+                reply_request(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, headers, std.bytes.Bytes.new())
             } else {
                 pending.insert(key, PendingReq { headers: move headers, body: std.bytes.Bytes.new() })
             }
@@ -105,7 +125,7 @@ priv fn handle_event(
                 pending.shift_remove(key)
                 send_simple(mut server, conn_id, stream_id, 413, "payload too large")
             } else if fin {
-                reply_request(mut server, routes, clients, mut pumps, default_deny, conn_id, stream_id, req.headers, move req.body)
+                reply_request(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, req.headers, move req.body)
             } else {
                 pending.insert(key, move req)
             }
@@ -113,7 +133,7 @@ priv fn handle_event(
         .Finished { conn_id, stream_id } => {
             let key: u64 = stream_key(conn_id, stream_id)
             if pending.remove(key) is .Some(req) {
-                reply_request(mut server, routes, clients, mut pumps, default_deny, conn_id, stream_id, req.headers, move req.body)
+                reply_request(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, req.headers, move req.body)
             }
         },
         .PeerClosed { conn_id, .. } => {
@@ -134,6 +154,7 @@ priv fn reply_request(
     clients: Map<u64, str>,
     mut pumps: Map<u64, LivePump>,
     default_deny: bool,
+    live_pump_cap: u64,
     conn_id: u64,
     stream_id: quic.StreamId,
     headers: Vec<http.h3.Header>,
@@ -147,6 +168,11 @@ priv fn reply_request(
     let target: str = http.h3.find_header(headers, ":path") ?? "/"
     let (path, query) = bp.proxy.split_target(target)
     let host: str = http.h3.find_header(headers, ":authority") ?? http.h3.find_header(headers, "host") ?? ""
+    if query.is_empty() && bp.proxy.is_health_probe(method, path) {
+        send_h3_health(mut server, conn_id, stream_id, method, path)
+        bp.proxy.count_h3_probe(routes, host, health_bytes(method, path))
+        return
+    }
     let bag: bp.proxy.HeaderBag = bag_from_h3(method_name, headers)
     let peer: str = clients.lookup(conn_id) ?? "-"
     let client: str = client_from(bag, peer)
@@ -154,7 +180,7 @@ priv fn reply_request(
     match bp.proxy.plan_h3(routes, default_deny, method, host, path, query, bag, payload, client) {
         .Reply { response } => send_http_response(mut server, conn_id, stream_id, method, move response),
         .Stream { job } => {
-            if start_h3_stream(mut pumps, job, conn_id, stream_id) is .Some(failed) {
+            if start_h3_stream(mut pumps, job, conn_id, stream_id, live_pump_cap) is .Some(failed) {
                 bp.proxy.finish_h3_stream(routes, job.request_id, failed.status, 0)
                 send_http_response(mut server, conn_id, stream_id, method, move failed)
             }
@@ -168,6 +194,26 @@ priv fn send_http_response(mut server: http.h3.Server, conn_id: u64, stream_id: 
     server.send_response(conn_id, stream_id, http.h3.Response { status: res.status, headers, body: move body }) catch {
         err => std.sys.Stdio.eprintln("h3 send: $err"),
     }
+}
+
+priv fn send_h3_health(mut server: http.h3.Server, conn_id: u64, stream_id: quic.StreamId, method: http.Method, path: str) needs { quic.Native, std.sys.Stdio } {
+    let json: bool = bp.proxy.is_json_health_path(path)
+    let ctype: str = if json { "application/json" } else { "text/plain" }
+    let body: Vec<u8> = if method == http.Method.Head {
+        []
+    } else if json {
+        std.bytes.of_str("{\"status\":\"ok\"}")
+    } else {
+        std.bytes.of_str("ok")
+    }
+    server.send_response_bytes(conn_id, stream_id, 200, [http.h3.Header.new("content-type", ctype)], body.view_of()) catch {
+        err => std.sys.Stdio.eprintln("h3 health send: $err"),
+    }
+}
+
+priv fn health_bytes(method: http.Method, path: str) -> u64 {
+    if method == http.Method.Head { return 0 }
+    if bp.proxy.is_json_health_path(path) { 15 } else { 2 }
 }
 
 priv fn send_simple(mut server: http.h3.Server, conn_id: u64, stream_id: quic.StreamId, status: u16, body: str) needs { quic.Native, std.sys.Stdio } {
@@ -274,6 +320,12 @@ priv fn parse_udp_addr(raw: str) -> std.sys.SocketAddr {
     std.sys.SocketAddr.parse(s) catch {
         std.Malformed { .. } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 443),
     }
+}
+
+priv fn congestion_of(name: str) -> quic.CongestionControl {
+    if std.text.eq_ignore_ascii_case(name, "bbr") { return .Bbr }
+    if std.text.eq_ignore_ascii_case(name, "reno") { return .Reno }
+    .Cubic
 }
 
 priv fn pem_bytes(pem: str) -> std.bytes.Bytes {

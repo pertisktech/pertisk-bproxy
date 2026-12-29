@@ -7,7 +7,7 @@ cd "$ROOT"
 
 VERSION="${VERSION:-0.1.0}"
 RELEASE_DIR="${RELEASE_DIR:-$ROOT/release}"
-TOPDIR="${TOPDIR:-$ROOT/.rpmbuild}"
+TOPDIR="${TOPDIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/pertisk-bproxy-rpmbuild}"
 BIN_SRC="${BIN_SRC:-}"
 RPM_TARGET="${RPM_TARGET:-$(uname -m)}"
 
@@ -35,6 +35,7 @@ mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$RELEASE_DIR"
 install -m 0755 "$BIN_SRC" "$TOPDIR/SOURCES/pertisk-bproxy"
 install -m 0644 build/rpm/pertisk-bproxy.service "$TOPDIR/SOURCES/pertisk-bproxy.service"
 install -m 0644 build/rpm/pertisk-bproxy.conf "$TOPDIR/SOURCES/pertisk-bproxy.conf"
+install -m 0644 build/rpm/99-pertisk-bproxy.conf "$TOPDIR/SOURCES/99-pertisk-bproxy.conf"
 # Stamp the RPM version into the unit. The conf file is noreplace, and systemd
 # EnvironmentFile overrides Environment=, so %post also rewrites PERTISK_VERSION.
 sed -i "s/^Environment=PERTISK_VERSION=.*/Environment=PERTISK_VERSION=${VERSION}/" "$TOPDIR/SOURCES/pertisk-bproxy.service"

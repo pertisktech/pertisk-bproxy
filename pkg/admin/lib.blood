@@ -665,7 +665,10 @@ priv fn handle_tls(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> h
     json_raw(200, out)
 }
 
-priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let overrides: Map<str, str> = management_runtime_overrides(state)
+    let tune: bp.proxy.Http3Tune = bp.proxy.http3_tune(overrides, state.env_values)
+    let runtime_mode: str = if overrides.lookup("PERTISK_PROXY_MODE") is .Some(mode) { mode } else { state.env_values.lookup("PERTISK_PROXY_MODE") ?? "standard" }
     let snap: MgmtSnap = Shared.with_mutex(routes) { mut live => MgmtSnap {
         route_count: live.table.route_count(),
         site_count: count_json_array(ui_config_json(live.config_json), "sites"),
@@ -687,8 +690,18 @@ priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
         tls_count: snap.tls_count,
         tls_host_count: snap.tls_count,
         enable_h3: Shared.with_mutex(routes) { mut live => live.enable_h3 },
+        runtime_mode: runtime_mode.clone(),
         listeners: ListenerBody { http: state.http_listen.clone(), https: state.https_listen.clone(), h3_udp: Shared.with_mutex(routes) { mut live => live.h3_udp.clone() } },
-        http3: Http3Body {},
+        http3: Http3Body {
+            max_data: .Some(tune.conn_receive_window),
+            max_stream_data: .Some(tune.stream_receive_window),
+            max_streams_bidi: .Some(tune.max_streams_bidi),
+            max_idle_timeout_ms: .Some(tune.max_idle_timeout_ms),
+            congestion_control: .Some(tune.congestion_control.clone()),
+            enable_0rtt: .Some(false),
+            listeners: .Some(tune.listeners),
+            enable_pacing: .Some(false),
+        },
         process_pid: host.process_pid,
         hostname: host.hostname,
         os: host.os,
@@ -1398,6 +1411,19 @@ priv fn live_token(req: http.Request) -> Option<str> {
 priv fn live_session(state: State, req: http.Request) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let .Some(token) = live_token(req) else { return .None }
     session_user_token(state, token)
+}
+
+priv fn management_runtime_overrides(state: State) -> Map<str, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    match open_store(state.db_path) {
+        .None => Map.new(),
+        .Some(store) => {
+            let loaded: Map<str, str> = store.get_runtime_env_overrides() catch {
+                bp.store.Error { .. } => Map.new(),
+            }
+            bp.store.Store.close(move store)
+            loaded
+        },
+    }
 }
 
 priv fn open_store(path: str) -> Option<bp.store.Store> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {

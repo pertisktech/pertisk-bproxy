@@ -27,12 +27,14 @@ rm -rf %{buildroot}
 install -d %{buildroot}%{_bindir}
 install -d %{buildroot}%{_sysconfdir}/pertisk-bproxy
 install -d %{buildroot}%{_unitdir}
+install -d %{buildroot}%{_sysconfdir}/sysctl.d
 install -d %{buildroot}%{_datadir}/pertisk-bproxy/admin
 install -d %{buildroot}%{_sharedstatedir}/pertisk-bproxy
 install -d %{buildroot}%{_localstatedir}/log/pertisk-bproxy
 install -m 0755 %{_sourcedir}/pertisk-bproxy %{buildroot}%{_bindir}/pertisk-bproxy
 install -m 0644 %{_sourcedir}/pertisk-bproxy.service %{buildroot}%{_unitdir}/pertisk-bproxy.service
 install -m 0640 %{_sourcedir}/pertisk-bproxy.conf %{buildroot}%{_sysconfdir}/pertisk-bproxy/pertisk-bproxy.conf
+install -m 0644 %{_sourcedir}/99-pertisk-bproxy.conf %{buildroot}%{_sysconfdir}/sysctl.d/99-pertisk-bproxy.conf
 if [ -d %{_sourcedir}/admin-dist ]; then
   cp -a %{_sourcedir}/admin-dist %{buildroot}%{_datadir}/pertisk-bproxy/admin/dist
 fi
@@ -43,6 +45,9 @@ getent passwd pertisk-bproxy >/dev/null || useradd -r -g pertisk-bproxy -d %{_sh
 
 %post
 %systemd_post pertisk-bproxy.service
+if [ -f %{_sysconfdir}/sysctl.d/99-pertisk-bproxy.conf ]; then
+  sysctl -p %{_sysconfdir}/sysctl.d/99-pertisk-bproxy.conf >/dev/null 2>&1 || true
+fi
 if systemctl is-active --quiet pertisk-b-proxy.service 2>/dev/null; then
   systemctl stop pertisk-b-proxy.service || true
 fi
@@ -74,6 +79,7 @@ fi
 %files
 %{_bindir}/pertisk-bproxy
 %{_unitdir}/pertisk-bproxy.service
+%config(noreplace) %{_sysconfdir}/sysctl.d/99-pertisk-bproxy.conf
 %dir %{_sysconfdir}/pertisk-bproxy
 %config(noreplace) %{_sysconfdir}/pertisk-bproxy/pertisk-bproxy.conf
 %dir %{_datadir}/pertisk-bproxy

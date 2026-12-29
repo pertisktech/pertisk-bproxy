@@ -4,6 +4,34 @@ test "h3front package loads" {
     assert ready()
 }
 
+test "h3 transport follows tune windows and bbr" {
+    let tune: bp.proxy.Http3Tune = bp.proxy.Http3Tune {
+        max_streams_bidi: 512,
+        stream_receive_window: 2_097_152,
+        conn_receive_window: 16_777_216,
+        max_idle_timeout_ms: 120_000,
+        keep_alive_ms: 15_000,
+        congestion_control: "bbr",
+    }
+    let transport: quic.TransportConfig = transport_from_tune(tune)
+    assert transport.initial_max_streams_bidi == 512
+    assert transport.initial_max_data == 16_777_216
+    assert transport.initial_max_stream_data_bidi_remote == 2_097_152
+    assert transport.max_idle_timeout_ms == 120_000
+    assert transport.keep_alive_ms == 15_000
+    assert transport.congestion_control is .Bbr
+}
+
+test "h3 health probe matches k6 path" {
+    assert bp.proxy.is_health_probe(http.Method.Get, "/api/health")
+    assert bp.proxy.is_json_health_path("/api/health")
+    let json: http.Response = bp.proxy.health_response("/api/health", http.Method.Get)
+    match json.body {
+        .Text(body) => assert body == "{\"status\":\"ok\"}",
+        .Empty | .SizedEmpty(_) | .Bytes(_) => assert false,
+    }
+}
+
 test "splits h3 path and query" {
     let pair: (str, str) = bp.proxy.split_target("/api/x?y=1")
     assert pair.0 == "/api/x"

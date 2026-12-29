@@ -3,7 +3,7 @@ namespace bp.h3front
 priv const HEADER_LIMIT: u64 = 65_536
 priv const BODY_LIMIT: u64 = 1_048_576
 priv const HEADER_WAIT_NS: u64 = 30_000_000_000
-priv const MAX_H3_STREAMS: u64 = 64
+priv const MAX_H3_STREAMS: u64 = 256
 
 /// One origin HTTP/1.1 SSE hop owned by the H3 reactor.
 pub struct LivePump {
@@ -36,8 +36,10 @@ pub fn start_h3_stream(
     job: bp.proxy.H3StreamJob,
     conn_id: u64,
     stream_id: quic.StreamId,
+    live_pump_cap: u64,
 ) -> Option<http.Response> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
-    if pumps.len() >= MAX_H3_STREAMS {
+    let cap: u64 = if live_pump_cap == 0 { MAX_H3_STREAMS } else { live_pump_cap }
+    if pumps.len() >= cap {
         return .Some(http.Response.text(503, "too many live connections"))
     }
     let addr: std.sys.SocketAddr = origin_addr(job.origin_host, job.origin_port) catch {

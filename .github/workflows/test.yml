@@ -11,6 +11,11 @@ jobs:
     runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Reclaim self-hosted workspace
+        run: chmod +x build/ci-reclaim-workspace.sh && ./build/ci-reclaim-workspace.sh
 
       - name: Try native deps (or fall back to Docker)
         id: deps
@@ -52,12 +57,19 @@ jobs:
               blood test
               blood lint
             '
+          docker run --rm -v "$PWD:/app" alpine:3.20 \
+            chown -R "$(id -u):$(id -g)" /app
 
   images:
     name: Admin UI and image build
     runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Reclaim self-hosted workspace
+        run: chmod +x build/ci-reclaim-workspace.sh && ./build/ci-reclaim-workspace.sh
 
       - name: Setup Node
         uses: actions/setup-node@v4

@@ -28,7 +28,7 @@ sudo dnf install ./release/pertisk-bproxy-*.rpm
 sudo systemctl enable --now pertisk-bproxy
 ```
 
-The unit reads `/etc/pertisk-bproxy/pertisk-bproxy.conf` (`LISTEN_*`, `PERTISK_DB_PATH`, `PERTISK_MANAGEMENT_ADDR`). Admin bcrypt uses `htpasswd` from `httpd-tools`.
+The unit reads `/etc/pertisk-bproxy/pertisk-bproxy.conf` (`LISTEN_*`, `PERTISK_DB_PATH`, `PERTISK_MANAGEMENT_ADDR`). Admin bcrypt uses `htpasswd` from `httpd-tools`. Install also writes `/etc/sysctl.d/99-pertisk-bproxy.conf` and applies it so QUIC UDP buffers are not capped at the kernel default.
 
 ## Docker
 

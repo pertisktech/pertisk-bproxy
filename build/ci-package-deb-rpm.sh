@@ -45,6 +45,8 @@ build_rpm() {
       dnf install -y rpm-build >/tmp/dnf.log
       BIN_SRC='$BIN_SRC' VERSION='$VERSION' RPM_TARGET='${rpm_arch}' ./scripts/build-rpm.sh
     "
+  docker run --rm -v "$ROOT:/src" alpine:3.20 \
+    chown -R "$(id -u):$(id -g)" /src/release /src/admin 2>/dev/null || true
 }
 
 build_deb() {
@@ -55,12 +57,14 @@ build_deb() {
     "$stage/usr/share/pertisk-bproxy/admin" \
     "$stage/etc/pertisk-bproxy" \
     "$stage/lib/systemd/system" \
+    "$stage/etc/sysctl.d" \
     "$stage/var/lib/pertisk-bproxy" \
     "$stage/var/log/pertisk-bproxy"
   install -m 0755 "$BIN_SRC" "$stage/usr/bin/pertisk-bproxy"
   cp -a admin/dist "$stage/usr/share/pertisk-bproxy/admin/dist"
   install -m 0644 build/rpm/pertisk-bproxy.conf "$stage/etc/pertisk-bproxy/pertisk-bproxy.conf"
   install -m 0644 build/rpm/pertisk-bproxy.service "$stage/lib/systemd/system/pertisk-bproxy.service"
+  install -m 0644 build/rpm/99-pertisk-bproxy.conf "$stage/etc/sysctl.d/99-pertisk-bproxy.conf"
   cat > "$stage/DEBIAN/control" <<EOF
 Package: pertisk-bproxy
 Version: ${VERSION}
@@ -82,6 +86,9 @@ chmod 0750 /var/lib/pertisk-bproxy /var/log/pertisk-bproxy
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload || true
 fi
+if [ -f /etc/sysctl.d/99-pertisk-bproxy.conf ]; then
+  sysctl -p /etc/sysctl.d/99-pertisk-bproxy.conf >/dev/null 2>&1 || true
+fi
 EOF
   chmod 0755 "$stage/DEBIAN/postinst"
   local deb="${OUTPUT_DIR}/pertisk-bproxy_${VERSION}_${deb_arch}.deb"
@@ -90,6 +97,8 @@ EOF
   elif command -v docker >/dev/null 2>&1; then
     docker run --rm -v "$stage:/pkg" -v "$OUTPUT_DIR:/out" ubuntu:26.04 \
       dpkg-deb --build /pkg "/out/pertisk-bproxy_${VERSION}_${deb_arch}.deb"
+    docker run --rm -v "$OUTPUT_DIR:/out" alpine:3.20 \
+      chown -R "$(id -u):$(id -g)" /out
   else
     echo "dpkg-deb unavailable" >&2
     exit 1
