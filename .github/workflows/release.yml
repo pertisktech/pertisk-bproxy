@@ -77,7 +77,7 @@ jobs:
 
       - name: Build admin UI
         run: |
-          cd admin && pnpm install --frozen-lockfile && pnpm run build
+          (cd admin && pnpm install --frozen-lockfile && pnpm run build)
           test -f admin/dist/index.html
 
       - name: Try host Blood build deps
