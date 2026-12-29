@@ -13,7 +13,8 @@ pub struct Http3Tune {
 }
 
 /// Resolve H3 QUIC knobs. Store overrides win over process env, then defaults.
-pub fn http3_tune(overrides: Map<str, str>, env_values: Map<str, str>) -> Http3Tune {
+/// `cpu_count` is the default shard count: Blood H3 is one reactor per UDP socket.
+pub fn http3_tune(overrides: Map<str, str>, env_values: Map<str, str>, cpu_count: u64) -> Http3Tune {
     let mode: str = keyed("PERTISK_PROXY_MODE", overrides, env_values) ?? "standard"
     let max_streams: u64 = clamp_u64(parse_u64_or(keyed("PERTISK_HTTP3_MAX_STREAMS", overrides, env_values), 1_024), 16, 4_096)
     let stream_window: u64 = clamp_u64(parse_u64_or(keyed("PERTISK_HTTP3_STREAM_RECEIVE_WINDOW", overrides, env_values), 8_388_608), 65_536, 268_435_456)
@@ -29,7 +30,7 @@ pub fn http3_tune(overrides: Map<str, str>, env_values: Map<str, str>) -> Http3T
         max_idle_timeout_ms: idle_secs * 1_000,
         keep_alive_ms: keepalive_secs * 1_000,
         congestion_control: cc,
-        listeners: 1,
+        listeners: listener_count(overrides, env_values, cpu_count),
         live_pump_cap: if pumps < 16 { 16 } else { pumps },
     }
 }
@@ -44,7 +45,20 @@ pub fn http3_tune_keys() -> Vec<str> {
         "PERTISK_HTTP3_CC_ALGORITHM",
         "PERTISK_HTTP3_IDLE_TIMEOUT_SECS",
         "PERTISK_HTTP3_KEEPALIVE_SECS",
+        "PERTISK_H3_WORKER_THREADS",
+        "PERTISK_HTTP3_LISTENERS",
     ]
+}
+
+priv fn listener_count(overrides: Map<str, str>, env_values: Map<str, str>, cpu_count: u64) -> u64 {
+    let cpus: u64 = if cpu_count == 0 { 1 } else { cpu_count }
+    if keyed("PERTISK_H3_WORKER_THREADS", overrides, env_values) is .Some(raw) {
+        return clamp_u64(parse_u64_or(.Some(raw), cpus), 1, 64)
+    }
+    if keyed("PERTISK_HTTP3_LISTENERS", overrides, env_values) is .Some(raw) {
+        return clamp_u64(parse_u64_or(.Some(raw), cpus), 1, 64)
+    }
+    clamp_u64(cpus, 1, 64)
 }
 
 priv fn keyed(key: str, overrides: Map<str, str>, env_values: Map<str, str>) -> Option<str> {

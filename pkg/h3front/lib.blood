@@ -35,7 +35,8 @@ pub fn serve_once(
     default_deny: bool,
     seen_generation: u64,
     tune: bp.proxy.Http3Tune,
-) -> u8 needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
+    worker_id: u64,
+) -> u8 needs { quic.Native, Reuse, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
     let addr: std.sys.SocketAddr = parse_udp_addr(listen)
     let cfg: quic.ServerConfig = quic.ServerConfig {
         cert_pem: pem_bytes(cert_pem),
@@ -43,6 +44,7 @@ pub fn serve_once(
         alpn: ["h3"],
         transport: transport_from_tune(tune),
     }
+    enable_udp_reuseport(tune.listeners > 1)
     let bound: http.h3.Server = http.h3.Server.bind(addr, cfg, http.h3.Config {}) catch {
         http.h3.Error.InvalidConfig { detail } | http.h3.Error.InvalidArgument { detail } | http.h3.Error.InvalidState { detail } | http.h3.Error.Transport { detail } => {
             std.sys.Stdio.eprintln("h3 bind failed on $listen: $detail")
@@ -55,7 +57,7 @@ pub fn serve_once(
             return 0
         },
     }
-    std.sys.Stdio.write_out("listening h3 udp on $listen alpn=h3 cc=${tune.congestion_control} streams=${tune.max_streams_bidi} stream_window=${tune.stream_receive_window} conn_window=${tune.conn_receive_window}\n") catch {
+    std.sys.Stdio.write_out("listening h3 udp on $listen worker=${worker_id + 1}/${tune.listeners} alpn=h3 cc=${tune.congestion_control} streams=${tune.max_streams_bidi} stream_window=${tune.stream_receive_window} conn_window=${tune.conn_receive_window}\n") catch {
         std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("h3 listen log failed on $path: $kind"),
     }
     let pending: Map<u64, PendingReq> = Map.new()

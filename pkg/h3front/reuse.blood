@@ -1,0 +1,13 @@
+/// UDP `SO_REUSEPORT` switch used before extra HTTP/3 shards bind.
+///
+/// The C override of `bind()` lives in `reuse_bind.c`. TCP sockets stay exclusive.
+namespace bp.h3front
+
+pub shareable extern service Reuse {
+    fn set_udp_reuseport(on: i32) = "blood_h3_set_udp_reuseport"
+}
+
+/// Turn UDP reuseport marking on (`true`) or off (`false`) for later binds.
+pub fn enable_udp_reuseport(on: bool) needs { Reuse } {
+    Reuse.set_udp_reuseport(if on { 1i32 } else { 0i32 })
+}

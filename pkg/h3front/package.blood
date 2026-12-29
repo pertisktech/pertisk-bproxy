@@ -9,4 +9,15 @@ Package {
         Dep { name: "bp.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "bp.config" }
     ]
+    ffi: Ffi {
+        symbols: ["blood_h3_set_udp_reuseport"]
+        linux: Link {
+            c_sources: ["reuse_bind.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-D_GNU_SOURCE"]
+        }
+        macos: Link {
+            c_sources: ["reuse_bind.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
 }

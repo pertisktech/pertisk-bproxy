@@ -667,7 +667,6 @@ priv fn handle_tls(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> h
 
 priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let overrides: Map<str, str> = management_runtime_overrides(state)
-    let tune: bp.proxy.Http3Tune = bp.proxy.http3_tune(overrides, state.env_values)
     let runtime_mode: str = if overrides.lookup("PERTISK_PROXY_MODE") is .Some(mode) { mode } else { state.env_values.lookup("PERTISK_PROXY_MODE") ?? "standard" }
     let snap: MgmtSnap = Shared.with_mutex(routes) { mut live => MgmtSnap {
         route_count: live.table.route_count(),
@@ -678,6 +677,7 @@ priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
     } }
     let geo: bp.security.GeoStatus = Shared.with_mutex(routes) { mut live => bp.security.Runtime.geo_status(live.security) }
     let host: HostInfo = host_info(routes, state.db_path)
+    let tune: bp.proxy.Http3Tune = bp.proxy.http3_tune(overrides, state.env_values, host.cpu_count ?? 1)
     json_ok(200, ManagementBody {
         mode: "proxy",
         version: state.version.clone(),

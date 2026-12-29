@@ -254,7 +254,10 @@ priv fn serve_h3_loop(
     key_path: Option<str>,
     db_path: str,
     env_values: Map<str, str>,
-) -> u8 needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
+    cpu_count: u64,
+    worker_id: u64,
+    listeners: u64,
+) -> u8 needs { quic.Native, bp.h3front.Reuse, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
     let running: bool = true
     while running {
         if (Shared.with_mutex(routes) { mut live => live.stop }) {
@@ -267,8 +270,18 @@ priv fn serve_h3_loop(
             },
             .Some(pair) => {
                 let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
-                let tune: bp.proxy.Http3Tune = load_h3_tune(db_path, env_values)
-                let code: u8 = bp.h3front.serve_once(routes.share(), listen, pair.0, pair.1, deny, seen, tune)
+                let loaded: bp.proxy.Http3Tune = load_h3_tune(db_path, env_values, cpu_count)
+                let tune: bp.proxy.Http3Tune = bp.proxy.Http3Tune {
+                    max_streams_bidi: loaded.max_streams_bidi,
+                    stream_receive_window: loaded.stream_receive_window,
+                    conn_receive_window: loaded.conn_receive_window,
+                    max_idle_timeout_ms: loaded.max_idle_timeout_ms,
+                    keep_alive_ms: loaded.keep_alive_ms,
+                    congestion_control: loaded.congestion_control.clone(),
+                    listeners,
+                    live_pump_cap: loaded.live_pump_cap,
+                }
+                let code: u8 = bp.h3front.serve_once(routes.share(), listen, pair.0, pair.1, deny, seen, tune, worker_id)
                 if code != 0 {
                     Shared.release_mutex(move routes)
                     return code
@@ -278,6 +291,51 @@ priv fn serve_h3_loop(
     }
     Shared.release_mutex(move routes)
     0
+}
+
+priv fn serve_h3_workers(
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    listen: str,
+    deny: bool,
+    entries: Vec<bp.config.TlsEntry>,
+    cert_path: Option<str>,
+    key_path: Option<str>,
+    db_path: str,
+    env_values: Map<str, str>,
+    cpu_count: u64,
+    listeners: u64,
+) -> u8 needs { quic.Native, bp.h3front.Reuse, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let served_h3: u8 = 0
+    scope {
+        let kids: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
+        for worker_id in 0..listeners {
+            kids.push_linear(fork {
+                provide { http.Client.Reactor(acme_client()), http.DnsLookup } {
+                    serve_h3_loop(
+                        routes.share(),
+                        listen.clone(),
+                        deny,
+                        clone_tls_entries(entries),
+                        cert_path.clone(),
+                        key_path.clone(),
+                        db_path.clone(),
+                        clone_str_map(env_values),
+                        cpu_count,
+                        worker_id,
+                        listeners,
+                    )
+                }
+            })
+        }
+        Vec.drain_with(move kids) { move kid =>
+            match std.tasks.Task.join(move kid) {
+                .Ok(code) => { if code != 0 { served_h3 = code } },
+                .Err(_) => { served_h3 = 1 },
+            }
+        }
+    }
+    Shared.release_mutex(move routes)
+    served_h3
 }
 
 fn snapshot_h3_env() -> Map<str, str> needs { std.sys.Env } {
@@ -292,9 +350,9 @@ fn snapshot_h3_env() -> Map<str, str> needs { std.sys.Env } {
     env_values
 }
 
-fn load_h3_tune(db_path: str, env_values: Map<str, str>) -> bp.proxy.Http3Tune needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn load_h3_tune(db_path: str, env_values: Map<str, str>, cpu_count: u64) -> bp.proxy.Http3Tune needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let overrides: Map<str, str> = load_h3_overrides(db_path)
-    bp.proxy.http3_tune(overrides, env_values)
+    bp.proxy.http3_tune(overrides, env_values, cpu_count)
 }
 
 fn load_h3_overrides(db_path: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -619,7 +677,7 @@ priv fn run_data_plane(
     db_path: str,
     want_metrics: bool,
     metrics_addr: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, quic.Native } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, quic.Native, bp.h3front.Reuse } {
     let served: u8 = 0
     let https_loop: bool = want_tls || wait_https
     let want_h3: bool = enable_h3() && https_loop
@@ -630,15 +688,29 @@ priv fn run_data_plane(
     let h3_key: Option<str> = key_path.clone()
     let h3_db: str = db_path.clone()
     let h3_env: Map<str, str> = snapshot_h3_env()
+    let h3_cpus: u64 = std.tasks.Tasks.width()
+    let h3_listeners: u64 = if want_h3 { load_h3_tune(h3_db, h3_env, h3_cpus).listeners } else { 1 }
+    if want_h3 && h3_listeners > 1 {
+        bp.h3front.enable_udp_reuseport(true)
+    }
     scope {
         let h3_task = fork {
             if !want_h3 {
                 Shared.release_mutex(h3_routes.share())
                 0
             } else {
-                provide { http.Client.Reactor(acme_client()), http.DnsLookup } {
-                    serve_h3_loop(h3_routes.share(), h3_listen, deny, h3_entries, h3_cert, h3_key, h3_db, clone_str_map(h3_env))
-                }
+                serve_h3_workers(
+                    h3_routes.share(),
+                    h3_listen.clone(),
+                    deny,
+                    clone_tls_entries(h3_entries),
+                    h3_cert.clone(),
+                    h3_key.clone(),
+                    h3_db.clone(),
+                    clone_str_map(h3_env),
+                    h3_cpus,
+                    h3_listeners,
+                )
             }
         }
     if want_metrics {
@@ -1035,7 +1107,7 @@ pub fn main() -> u8 {
             let wait_https_loop: bool = wait_https || want_management
             bp.log.info("starting data plane listen=$listen metrics=$metrics_addr management=$management_addr")
             let served: u8 = 0
-            provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(acme_client()), quic.Native } {
+            provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(acme_client()), quic.Native, bp.h3front.Reuse } {
                 scope {
                     let splicer = fork { bp.proxy.run_splicer(jobs) }
                     let mgmt_state: bp.admin.State = bp.admin.State.from_env(

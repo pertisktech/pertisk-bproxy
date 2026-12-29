@@ -1,14 +1,14 @@
 namespace bp.proxy
 
 test "http3 tune uses performance defaults" {
-    let tune: Http3Tune = http3_tune(Map.new(), Map.new())
+    let tune: Http3Tune = http3_tune(Map.new(), Map.new(), 4)
     assert tune.max_streams_bidi == 1_024
     assert tune.stream_receive_window == 8_388_608
     assert tune.conn_receive_window == 67_108_864
     assert tune.max_idle_timeout_ms == 300_000
     assert tune.keep_alive_ms == 30_000
     assert tune.congestion_control == "cubic"
-    assert tune.listeners == 1
+    assert tune.listeners == 4
     assert tune.live_pump_cap == 256
 }
 
@@ -21,7 +21,7 @@ test "http3 tune prefers store overrides" {
     overrides.insert("PERTISK_HTTP3_CC_ALGORITHM", "bbr")
     overrides.insert("PERTISK_HTTP3_STREAM_RECEIVE_WINDOW", "1048576")
     overrides.insert("PERTISK_HTTP3_IDLE_TIMEOUT_SECS", "60")
-    let tune: Http3Tune = http3_tune(overrides, env_values)
+    let tune: Http3Tune = http3_tune(overrides, env_values, 2)
     assert tune.max_streams_bidi == 512
     assert tune.congestion_control == "bbr"
     assert tune.stream_receive_window == 1_048_576
@@ -32,6 +32,21 @@ test "http3 tune prefers store overrides" {
 test "performance mode defaults to bbr" {
     let env_values: Map<str, str> = Map.new()
     env_values.insert("PERTISK_PROXY_MODE", "performance")
-    let tune: Http3Tune = http3_tune(Map.new(), env_values)
+    let tune: Http3Tune = http3_tune(Map.new(), env_values, 1)
     assert tune.congestion_control == "bbr"
+}
+
+test "http3 listeners prefer worker thread override" {
+    let env_values: Map<str, str> = Map.new()
+    env_values.insert("PERTISK_HTTP3_LISTENERS", "2")
+    env_values.insert("PERTISK_H3_WORKER_THREADS", "3")
+    let overrides: Map<str, str> = Map.new()
+    overrides.insert("PERTISK_H3_WORKER_THREADS", "8")
+    let tune: Http3Tune = http3_tune(overrides, env_values, 4)
+    assert tune.listeners == 8
+}
+
+test "http3 listeners fall back to one cpu" {
+    let tune: Http3Tune = http3_tune(Map.new(), Map.new(), 0)
+    assert tune.listeners == 1
 }
