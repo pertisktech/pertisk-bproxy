@@ -1,4 +1,9 @@
 Package {
     name: "bp.edge"
     version: "0.1.0"
+    caps: [.Clock, .Net]
+    deps: [
+        Dep { name: "bp.config" }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
 }

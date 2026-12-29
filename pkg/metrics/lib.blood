@@ -4,7 +4,6 @@ namespace bp.metrics
 pub const RING_CAP: u64 = 10_000
 
 /// Prometheus counters kept by the data plane.
-@derive(Copy)
 pub struct Counters {
     pub http_requests_total: u64 = 0,
     pub https_requests_total: u64 = 0,
@@ -14,6 +13,10 @@ pub struct Counters {
     pub bytes_sent_total: u64 = 0,
     pub bytes_received_total: u64 = 0,
     pub active_connections: u64 = 0,
+    pub auth_failures_total: u64 = 0,
+    pub rate_limited_total: u64 = 0,
+    pub cache_hits_total: u64 = 0,
+    pub cache_misses_total: u64 = 0,
 }
 
 /// One admin Logs-page entry.
@@ -119,6 +122,10 @@ pub fn prometheus_text(c: Counters) -> str {
     out.push("pertisk_active_connections ${c.active_connections}\n")
     push_counter(mut out, "pertisk_bytes_sent_total", "Total number of bytes sent to clients", c.bytes_sent_total)
     push_counter(mut out, "pertisk_bytes_received_total", "Total number of bytes received from clients", c.bytes_received_total)
+    push_counter(mut out, "pertisk_auth_failures_total", "Total number of edge authentication failures", c.auth_failures_total)
+    push_counter(mut out, "pertisk_rate_limited_total", "Total number of requests rejected by rate limits", c.rate_limited_total)
+    push_counter(mut out, "pertisk_cache_hits_total", "Total number of GET responses served from the edge cache", c.cache_hits_total)
+    push_counter(mut out, "pertisk_cache_misses_total", "Total number of cacheable GET requests that missed the edge cache", c.cache_misses_total)
     out
 }
 

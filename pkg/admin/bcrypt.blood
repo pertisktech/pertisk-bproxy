@@ -1,0 +1,99 @@
+namespace bp.admin
+
+/// Why bcrypt verify or hash failed.
+@derive(Show)
+pub struct HashError {
+    pub message: str,
+}
+
+/// Verify `password` against a bcrypt `$2y$` hash using the system `htpasswd`.
+pub fn verify_password(username: str, password: str, hash: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    match (try verify_password_result(username, password, hash)) {
+        .Ok(ok) => ok,
+        .Err(_) => false,
+    }
+}
+
+/// Hash `password` as `$2y$12$` using the system `htpasswd`.
+pub fn hash_password(username: str, password: str) -> str needs { std.sys.Fs, std.sys.Process } fails { HashError } {
+    let cmd: std.sys.Command = htpasswd_cmd()
+    std.sys.arg(mut cmd, "-nbBC")
+    std.sys.arg(mut cmd, "12")
+    std.sys.arg(mut cmd, username)
+    std.sys.arg(mut cmd, password)
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { path, kind } => fail HashError { message: "htpasswd hash failed on $path: $kind" },
+        std.sys.Nonzero { output } => fail HashError { message: "htpasswd hash failed: ${output.stderr}" },
+    }
+    parse_htpasswd_hash(out.stdout)?
+}
+
+priv fn verify_password_result(username: str, password: str, hash: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { HashError } {
+    if username.contains(":") || username.contains("\n") || hash.contains("\n") {
+        return false
+    }
+    let id: str = match (try std.Uuid.v4()) {
+        .Ok(uuid) => uuid.text(),
+        .Err(_) => fail HashError { message: "temp id failed" },
+    }
+    let path: str = "/tmp/bp-htpasswd-$id"
+    std.sys.write_text(path, "$username:$hash\n") catch {
+        std.sys.IoError { .. } => fail HashError { message: "write htpasswd temp failed" },
+    }
+    let cmd: std.sys.Command = htpasswd_cmd()
+    std.sys.arg(mut cmd, "-vb")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, username)
+    std.sys.arg(mut cmd, password)
+    let ok: bool = try {
+        drop_output(std.sys.Process.run(cmd)?)
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { path: io_path, kind } => {
+            drop_remove(path)
+            fail HashError { message: "htpasswd verify failed on $io_path: $kind" }
+        },
+    }
+    drop_remove(path)
+    ok
+}
+
+priv fn htpasswd_cmd() -> std.sys.Command needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists("/usr/sbin/htpasswd")).ok() ?? false {
+        return std.sys.command("/usr/sbin/htpasswd")
+    }
+    if (try std.sys.Fs.exists("/usr/bin/htpasswd")).ok() ?? false {
+        return std.sys.command("/usr/bin/htpasswd")
+    }
+    std.sys.command("htpasswd")
+}
+
+priv fn parse_htpasswd_hash(stdout: str) -> str fails { HashError } {
+    let line: str = stdout.trim()
+    let .Some(at) = find_colon(line) else {
+        fail HashError { message: "htpasswd hash output missing user" }
+    }
+    let hash: str = line[at + 1..line.len()].clone()
+    if !hash.starts_with("$$2") {
+        fail HashError { message: "htpasswd did not return a bcrypt hash" }
+    }
+    hash
+}
+
+priv fn find_colon(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ':' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn drop_remove(path: str) needs { std.sys.Fs } {
+    drop_io(try std.sys.Fs.remove(path))
+}
+
+priv fn drop_io(_result: Result<(), std.sys.IoError>) {}
+
+priv fn drop_output(_out: std.sys.Output) {}

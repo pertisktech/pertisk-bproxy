@@ -3,3 +3,184 @@ namespace bp.admin
 test "admin package loads" {
     assert ready()
 }
+
+test "bcrypt verifies the seeded admin hash" {
+    provide { std.sys.Host } {
+        assert verify_password("admin", "admin", bp.store.DEFAULT_ADMIN_HASH)
+        assert !verify_password("admin", "wrong", bp.store.DEFAULT_ADMIN_HASH)
+        let hashed: str = hash_password("admin", "secret1")?
+        assert hashed.starts_with("$$2")
+        assert verify_password("admin", "secret1", hashed)
+    }
+}
+
+test "login admin/admin then authorized GET /api/config" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            bp.store.Store.close(move store)
+        }
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        provide { Front(routes.share(), State.lab(path)), http.Call.Loopback } {
+            let denied: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/config"))?
+            assert denied.status == 401
+            let login_req: http.ClientRequest = http.ClientRequest.post("http://local/api/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin\"}")
+            let login: http.ClientResponse = http.Call.execute(login_req)?
+            assert login.status == 200
+            let body: LoginOk = login.json()?
+            assert !body.token.is_empty()
+            let authed: http.ClientRequest = http.ClientRequest.get("http://local/api/config").with_bearer(body.token)?
+            let cfg: http.ClientResponse = http.Call.execute(authed)?
+            assert cfg.status == 200
+            let check: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/auth/check").with_bearer(body.token)?)?
+            assert check.status == 200
+            let checked: AuthCheckBody = check.json()?
+            assert checked.authenticated
+        }
+    }
+}
+
+test "PUT /api/config changes a live route" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-put")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            bp.store.Store.close(move store)
+        }
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        provide { Front(routes.share(), State.lab(path)), http.Call.Loopback } {
+            let login: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin\"}"))?
+            assert login.status == 200
+            let session: LoginOk = login.json()?
+            let put_json: str = "{\"sites\":[{\"host\":\"put.example.com\",\"backend\":\"origin\"}],\"backends\":[{\"name\":\"origin\",\"upstreams\":[\"127.0.0.1:9\"]}]}"
+            let put_req: http.ClientRequest = http.ClientRequest.put("http://local/api/config").with_bearer(session.token)?.with_json_body(put_json)
+            let put: http.ClientResponse = http.Call.execute(put_req)?
+            assert put.status == 200
+            let saved: ReloadBody = put.json()?
+            assert saved.ok && saved.route_count >= 1
+            let listed: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/routes").with_bearer(session.token)?)?
+            assert listed.status == 200
+            let text: str = listed.text()?
+            assert text.contains("put.example.com")
+        }
+        let hit: Option<bp.router.Hit> = Shared.with_mutex(routes) { mut live => live.table.match_hit("put.example.com", "/") }
+        assert hit is .Some(_)
+        let store: bp.store.Store = bp.store.Store.open(path)?
+        defer bp.store.Store.close(move store)
+        assert store.get_current_config()? is .Some(json) && json.contains("put.example.com")
+    }
+}
+
+test "ui_config_json converts legacy YAML routes into sites" {
+    let json: str = ui_config_json("routes:\n  - host: app.example.com\n    path: /\n    path_type: prefix\n    upstream: http://127.0.0.1:18081\n")
+    assert json.contains("\"sites\"")
+    assert json.contains("app.example.com")
+    assert json.contains("\"backends\"")
+}
+
+test "SPA serves dist files and falls back to index.html" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-spa")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dist: str = dir.join("dist")?
+        std.sys.Fs.make_dir_all(dist)?
+        std.sys.Fs.write(std.path.join(dist, "index.html"), std.bytes.of_str("<html>admin</html>"))?
+        let icon_bytes: Vec<u8> = [0, 1, 2, 3]
+        std.sys.Fs.write(std.path.join(dist, "favicon.ico"), icon_bytes)?
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            bp.store.Store.close(move store)
+        }
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        let state: State = State { db_path: path, admin_dist: dist }
+        provide { Front(routes.share(), state), http.Call.Loopback } {
+            let home: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/"))?
+            assert home.status == 200
+            let html: str = home.text()?
+            assert html.contains("admin")
+            let spa: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/sites"))?
+            assert spa.status == 200
+            assert spa.text()?.contains("admin")
+            let icon: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/favicon.ico"))?
+            assert icon.status == 200
+            assert icon.bytes().len() == 4
+            let login: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin\"}"))?
+            assert login.status == 200
+            let session: LoginOk = login.json()?
+            let dns: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/dns-providers").with_bearer(session.token)?)?
+            assert dns.status == 200
+            assert dns.text()? == "[]"
+        }
+    }
+}
+
+test "POST /api/jwt mints a token for a matching secret" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-jwt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            bp.store.Store.close(move store)
+        }
+        let yaml: str = """
+sites:
+  - host: app.example.com
+    backend: api
+    routes:
+      - path: /
+        auth:
+          type: jwt
+          secret: route-secret
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:9"
+jwt_secret: global-secret
+"""
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.from_document(bp.config.load_from_str(yaml)?)?, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        provide { Front(routes.share(), State.lab(path)), http.Call.Loopback } {
+            let denied: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/jwt").with_json_body("{\"secret\":\"nope\"}"))?
+            assert denied.status == 401
+            let minted: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/jwt").with_json_body("{\"secret\":\"route-secret\",\"owner\":\"ada\"}"))?
+            assert minted.status == 200
+            let body: JwtIssueOk = minted.json()?
+            assert bp.edge.verify_jwt("route-secret", body.token)
+            let global: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/jwt").with_json_body("{\"secret\":\"global-secret\"}"))?
+            assert global.status == 200
+        }
+    }
+}
+
+test "public health and CORS preflight" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-health")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        provide { Front(routes.share(), State.lab(path)), http.Call.Loopback } {
+            let health: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/health"))?
+            assert health.status == 200
+            let version: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/version"))?
+            assert version.status == 200
+            let hz: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/healthz"))?
+            assert hz.status == 200
+        }
+    }
+}

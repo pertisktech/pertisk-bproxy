@@ -149,6 +149,71 @@ backends:
     assert hit.pool == "api"
 }
 
+test "site auth and cache policy compile onto the hit" {
+    let yaml: str = """
+sites:
+  - host: app.example.com
+    backend: api
+    routes:
+      - path: /
+        path_type: prefix
+        auth:
+          type: api_key
+          key: lab-key
+        rate_limit_rps: 5
+        cache: false
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:8080"
+cache_size_mb: 2
+jwt_secret: route-secret
+"""
+    let doc: bp.config.Document = bp.config.load_from_str(yaml)?
+    let table: RouteTable = from_document(doc)?
+    assert table.globals.cache_size_mb == 2
+    assert table.accepts_jwt_secret("route-secret")
+    let hit: Hit = table.match_hit("app.example.com", "/") ?? Hit {
+        route_path: "",
+        backend: sample_backend("x"),
+    }
+    assert hit.rate_limit_rps == 5
+    assert hit.cache == .Some(false)
+    let .Some(auth) = hit.auth else {
+        assert false
+        return
+    }
+    match auth {
+        .ApiKey { key } => assert key == "lab-key",
+        _ => assert false,
+    }
+}
+
+test "legacy stripPrefix middleware compiles onto the hit" {
+    let yaml: str = """
+routes:
+  - host: app.example.com
+    path: /api
+    path_type: prefix
+    upstream: http://127.0.0.1:9
+    middlewares:
+      - type: stripPrefix
+        prefix: /api
+      - type: responseHeaders
+        headers:
+          X-Edge: "1"
+"""
+    let doc: bp.config.Document = bp.config.load_from_str(yaml)?
+    let table: RouteTable = from_document(doc)?
+    let hit: Hit = table.match_hit("app.example.com", "/api/x") ?? Hit {
+        route_path: "",
+        backend: sample_backend("x"),
+    }
+    assert hit.strip_prefix == .Some("/api")
+    assert hit.response_headers.len() == 1
+    assert hit.response_headers[0].name == "X-Edge"
+}
+
 test "unknown host is denied by has_host" {
     let table: RouteTable = table_one("app.example.com", "/", .Prefix, "up:80")
     assert table.has_host("app.example.com")

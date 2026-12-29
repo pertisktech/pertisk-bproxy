@@ -96,6 +96,98 @@ consul:
     assert cfg.address == "http://127.0.0.1:8500"
 }
 
+test "yaml routes convert to json text" {
+    let yaml: str = """
+routes:
+  - host: app.example.com
+    path: /
+    path_type: prefix
+    upstream: http://127.0.0.1:9
+"""
+    let json: str = as_json_text(yaml)?
+    assert json.starts_with("{")
+    assert json.contains("app.example.com")
+    assert as_json_text("{\"sites\":[]}")? == "{\"sites\":[]}"
+}
+
+test "loads route auth rate cache and middlewares" {
+    let yaml: str = """
+sites:
+  - host: app.example.com
+    backend: api
+    security_headers:
+      X-Frame-Options: DENY
+    routes:
+      - path: /
+        path_type: prefix
+        auth:
+          type: basic
+          username: ada
+          password: secret
+        rate_limit_rps: 2
+        x4xx_limit_rps: 3
+        cache: false
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:8080"
+cache_size_mb: 4
+cache_ttl_secs: 15
+jwt_secret: global-secret
+routes:
+  - host: legacy.example.com
+    path: /api
+    path_type: prefix
+    upstream: http://127.0.0.1:9
+    middlewares:
+      - type: stripPrefix
+        prefix: /api
+      - type: requestHeaders
+        headers:
+          X-Edge: "1"
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert doc.cache_size_mb == 4
+    assert doc.cache_ttl_secs == 15
+    assert doc.jwt_secret == .Some("global-secret")
+    assert doc.sites.len() == 1
+    let .Some(headers) = doc.sites[0].security_headers else {
+        assert false
+        return
+    }
+    assert headers.len() == 1
+    assert headers[0].name == "X-Frame-Options"
+    assert doc.sites[0].routes.len() == 1
+    let .Some(auth) = doc.sites[0].routes[0].auth else {
+        assert false
+        return
+    }
+    match auth {
+        .Basic { username, password } => {
+            assert username == "ada"
+            assert password == "secret"
+        },
+        _ => assert false,
+    }
+    assert doc.sites[0].routes[0].rate_limit_rps == 2
+    assert doc.sites[0].routes[0].x4xx_limit_rps == 3
+    assert doc.sites[0].routes[0].cache == .Some(false)
+    assert doc.routes.len() == 1
+    assert doc.routes[0].middlewares.len() == 2
+}
+
+test "missing security headers use defaults" {
+    let yaml: str = """
+routes:
+  - host: app.example.com
+    path: /
+    upstream: http://127.0.0.1:9
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert doc.security_headers.len() >= 1
+    assert doc.security_headers[0].name == "Strict-Transport-Security"
+}
+
 test "rejects empty document" {
     let failed: bool = match (try load_from_str("")) {
         .Err(LoadError { .. }) => true,

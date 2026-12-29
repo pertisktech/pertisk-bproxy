@@ -3,3 +3,46 @@ namespace bp.edge
 test "edge package loads" {
     assert ready()
 }
+
+test "basic api_key and jwt auth" {
+    provide { std.sys.Host } {
+        let basic: bp.config.RouteAuth = .Basic { username: "ada", password: "secret" }
+        assert !auth_ok(basic, .None, .None, "")
+        let encoded: str = std.enc.base64_str(std.bytes.of_str("ada:secret").view_of(), std.enc.Base64.Standard)
+        assert auth_ok(.Basic { username: "ada", password: "secret" }, .Some("Basic $encoded"), .None, "")
+        assert auth_ok(.ApiKey { key: "lab-key" }, .None, .Some("lab-key"), "")
+        assert !auth_ok(.ApiKey { key: "lab-key" }, .None, .Some("nope"), "")
+        let token: str = issue_jwt("hmac-secret", "ada", 10)
+        assert verify_jwt("hmac-secret", token)
+        assert !verify_jwt("other", token)
+        assert auth_ok(.Jwt { secret: "hmac-secret" }, .Some("Bearer $token"), .None, "")
+        assert auth_ok(.Jwt { secret: "hmac-secret" }, .None, .None, "pertisk_token=$token")
+    }
+}
+
+test "rate limiter rejects a burst above rps" {
+    let rates: RateState = RateState {}
+    let now: u64 = 1_000_000_000
+    assert !rate_limited(mut rates, "rps|1.1.1.1|app", 1, now)
+    assert rate_limited(mut rates, "rps|1.1.1.1|app", 1, now)
+}
+
+test "cache returns the second identical get" {
+    let cache: CacheState = CacheState {}
+    let key: str = cache_key("app.example.com", "/x")
+    cache_put(mut cache, key.clone(), CachedResponse { status: 200, headers: [bp.config.HeaderPair { name: "content-type", value: "text/plain" }], body: std.bytes.of_str("ok") }, 60, 1_048_576, 10)
+    let .Some(hit) = cache_get(mut cache, key, 20) else {
+        assert false
+        return
+    }
+    assert hit.status == 200
+    assert hit.body.len() == 2
+}
+
+test "x4xx window blocks after the limit" {
+    let rates: RateState = RateState {}
+    note_4xx(mut rates, "1.1.1.1", "app.example.com", 50)
+    note_4xx(mut rates, "1.1.1.1", "app.example.com", 50)
+    assert x4xx_blocked(rates, "1.1.1.1", "app.example.com", 2, 50)
+    assert !x4xx_blocked(rates, "1.1.1.1", "app.example.com", 2, 51)
+}

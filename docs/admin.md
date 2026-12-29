@@ -1,0 +1,43 @@
+# Management API and React admin
+
+Blood toolchain 0.0.26. `pkg/admin` serves the React admin HTTP API on `PERTISK_MANAGEMENT_ADDR` (default `[::]:9080`).
+
+## Auth
+
+The current admin stores a Bearer token in `localStorage` (`pertisk_token`). Login is `POST /api/auth/login` with `{username,password}` and returns `{token,username,expires_in}`. Protected routes expect `Authorization: Bearer <token>`.
+
+Blood 0.0.26 has no bcrypt package. Verify and hash go through the system `htpasswd` (`-vb` / `-nbBC 12`). Fresh databases still seed `admin` / `admin` with the Rust `$2y$12$` hash.
+
+Sessions live in SQLite. TTL is `PERTISK_SESSION_TTL_SECS` (default 86400).
+
+`POST /api/jwt` is public. `{secret, owner, valid}` mints an HS256 token when `secret` matches the global `jwt_secret` or a route JWT secret. Edge notes: [edge.md](edge.md).
+
+## Config
+
+`PUT /api/config` saves JSON under `proxy_config.current` and swaps the live route table. File watching stops after an admin PUT so the data plane keeps the new routes.
+
+`GET /api/config` returns the React `sites` / `backends` / `tls` document. Legacy YAML `routes:` files are converted so the Sites page can list them.
+
+Database path: `PERTISK_DB_PATH`, default `./data/proxy.sqlite`.
+
+## CORS and SPA
+
+CORS allows `*` with `Authorization` and `Content-Type`. `PERTISK_ADMIN_UI_DEV_ORIGIN` redirects non-API GETs to the Vite origin.
+
+Build the UI:
+
+```sh
+cd admin && pnpm install && pnpm build
+```
+
+The management server then serves `PERTISK_ADMIN_DIST`, else `admin/dist`, else `/usr/share/pertisk-proxy/admin/dist`. Static files are read as bytes so PNG and ICO assets keep their MIME types. Unknown non-API paths fall back to `index.html`.
+
+Vite stays on `:5173` and proxies `/api`, `/live`, `/ready`, `/healthz`, and `/readyz` to `API_PROXY_TARGET` or `http://127.0.0.1:9080`.
+
+## Later APIs
+
+DNS providers, access lists, and WAF policies currently list as empty arrays. Tunnel status is offline with no tunnels. Backup, SMTP, S3, `/api/live`, and `/api/ws` return `501` `{ "error": "not available" }`. Those pages stay usable until T12, T13, T17, and T19.
+
+## Lab bcrypt
+
+`htpasswd` must be on the host (`/usr/sbin/htpasswd` on macOS). This is a lab stand-in until a Blood bcrypt exists.

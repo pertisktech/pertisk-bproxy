@@ -33,6 +33,13 @@ pub struct Route {
     pub health_path: Option<str> = .None,
     pub health_interval_secs: u64 = 0,
     pub algorithm: str = "round-robin",
+    pub auth: Option<bp.config.RouteAuth> = .None,
+    pub rate_limit_rps: u32 = 0,
+    pub x4xx_limit_rps: u32 = 0,
+    pub cache: Option<bool> = .None,
+    pub request_headers: Vec<bp.config.HeaderPair> = [],
+    pub response_headers: Vec<bp.config.HeaderPair> = [],
+    pub security_headers: Vec<bp.config.HeaderPair> = [],
 }
 
 /// Result of a host + path match.
@@ -47,11 +54,19 @@ pub struct Hit {
     pub health_path: Option<str> = .None,
     pub health_interval_secs: u64 = 0,
     pub algorithm: str = "round-robin",
+    pub auth: Option<bp.config.RouteAuth> = .None,
+    pub rate_limit_rps: u32 = 0,
+    pub x4xx_limit_rps: u32 = 0,
+    pub cache: Option<bool> = .None,
+    pub request_headers: Vec<bp.config.HeaderPair> = [],
+    pub response_headers: Vec<bp.config.HeaderPair> = [],
+    pub security_headers: Vec<bp.config.HeaderPair> = [],
 }
 
 /// Host (lowercase) -> routes, longest prefix first.
 pub struct RouteTable {
     pub routes: Map<str, Vec<Route>> = Map.new(),
+    pub globals: bp.config.EdgeGlobals = bp.config.EdgeGlobals {},
 }
 
 /// Host and path matching.
@@ -105,11 +120,14 @@ pub fn parse_upstream(raw: str) -> Option<Backend> {
 
 /// Build a table from a loaded document. Sites win when present.
 pub fn from_document(doc: bp.config.Document) -> RouteTable fails { BuildError } {
-    if !doc.sites.is_empty() {
+    let globals: bp.config.EdgeGlobals = bp.config.globals_from(doc)
+    let table: RouteTable = if !doc.sites.is_empty() {
         from_sites(doc)?
     } else {
-        from_legacy(doc.routes)?
+        from_legacy(doc, globals)?
     }
+    table.globals = globals
+    table
 }
 
 pub fn RouteTable.has_host(table: RouteTable, host: str) -> bool {
@@ -122,18 +140,7 @@ pub fn RouteTable.match_hit(table: RouteTable, host: str, path: str) -> Option<H
     let .Some(routes) = table.routes_for_host(normalize_host(host)) else { return .None }
     for route in routes {
         if path_matches(route.path_type, route.path, path) {
-            return .Some(Hit {
-                route_path: route.path.clone(),
-                backend: route.backend.clone(),
-                members: clone_members(route.members),
-                pool: route.pool.clone(),
-                rewrite: route.rewrite.clone(),
-                strip_prefix: route.strip_prefix.clone(),
-                forward_client_ip: route.forward_client_ip,
-                health_path: route.health_path.clone(),
-                health_interval_secs: route.health_interval_secs,
-                algorithm: route.algorithm.clone(),
-            })
+            return .Some(hit_from_route(route))
         }
     }
     .None
@@ -193,8 +200,11 @@ priv fn from_sites(doc: bp.config.Document) -> RouteTable fails { BuildError } {
             fail BuildError { message: "invalid upstream '${first.addr}' for backend '${site.backend}'" }
         }
         let members: Vec<Member> = parse_members(backend.upstreams, site.backend)?
+        let site_headers: Vec<bp.config.HeaderPair> = site_security_headers(site, doc.security_headers)
         if site.routes.is_empty() {
-            push_route(mut by_host, host, make_pool_route("/", .Prefix, .None, default_target, members, site.backend, site.forward_client_ip, backend.health_path, backend.health_interval_secs, backend.algorithm))
+            let route: Route = make_pool_route("/", .Prefix, .None, default_target, members, site.backend, site.forward_client_ip, backend.health_path, backend.health_interval_secs, backend.algorithm)
+            route.security_headers = bp.config.clone_headers(site_headers)
+            push_route(mut by_host, host, move route)
         } else {
             for r in site.routes {
                 let target: Backend = resolve_route_target(r, default_target, host)?
@@ -203,16 +213,18 @@ priv fn from_sites(doc: bp.config.Document) -> RouteTable fails { BuildError } {
                 } else {
                     clone_members(members)
                 }
-                push_route(mut by_host, host, make_pool_route(r.path, r.path_type, path_only_rewrite(r.rewrite), target, route_members, site.backend, site.forward_client_ip, backend.health_path, backend.health_interval_secs, backend.algorithm))
+                let route: Route = make_pool_route(r.path, r.path_type, path_only_rewrite(r.rewrite), target, route_members, site.backend, site.forward_client_ip, backend.health_path, backend.health_interval_secs, backend.algorithm)
+                apply_path_policy(mut route, r, site_headers)
+                push_route(mut by_host, host, move route)
             }
         }
     }
     from_routes(move by_host)
 }
 
-priv fn from_legacy(specs: Vec<bp.config.LegacyRoute>) -> RouteTable fails { BuildError } {
+priv fn from_legacy(doc: bp.config.Document, globals: bp.config.EdgeGlobals) -> RouteTable fails { BuildError } {
     let by_host: Map<str, Vec<Route>> = Map.new()
-    for spec in specs {
+    for spec in doc.routes {
         let .Some(backend) = parse_upstream(spec.upstream) else {
             fail BuildError { message: "invalid upstream '${spec.upstream}'" }
         }
@@ -223,11 +235,9 @@ priv fn from_legacy(specs: Vec<bp.config.LegacyRoute>) -> RouteTable fails { Bui
         if hosts.is_empty() { hosts.push("*") }
         for host in hosts {
             let pool: str = "${host}${spec.path}"
-            push_route(
-                mut by_host,
-                std.text.ascii_lower_str(host),
-                make_pool_route(spec.path, path_type, .None, backend, [Member { backend: backend.clone(), weight: 1 }], pool, false, .None, 0, "round-robin"),
-            )
+            let route: Route = make_pool_route(spec.path, path_type, .None, backend, [Member { backend: backend.clone(), weight: 1 }], pool, false, .None, 0, "round-robin")
+            apply_legacy_policy(mut route, spec, globals.security_headers)
+            push_route(mut by_host, std.text.ascii_lower_str(host), move route)
         }
     }
     from_routes(move by_host)
@@ -314,6 +324,113 @@ priv fn make_pool_route(
         health_interval_secs,
         algorithm: algorithm.clone(),
     }
+}
+
+priv fn apply_path_policy(mut route: Route, spec: bp.config.PathRewrite, site_headers: Vec<bp.config.HeaderPair>) {
+    route.auth = bp.config.clone_auth(bp.config.clone_auth(spec.auth))
+    route.rate_limit_rps = spec.rate_limit_rps
+    route.x4xx_limit_rps = spec.x4xx_limit_rps
+    route.cache = spec.cache
+    route.security_headers = bp.config.clone_headers(site_headers)
+}
+
+priv fn apply_legacy_policy(mut route: Route, spec: bp.config.LegacyRoute, global_headers: Vec<bp.config.HeaderPair>) {
+    route.auth = bp.config.clone_auth(bp.config.clone_auth(spec.auth))
+    route.rate_limit_rps = spec.rate_limit_rps
+    route.x4xx_limit_rps = spec.x4xx_limit_rps
+    route.cache = spec.cache
+    route.security_headers = bp.config.clone_headers(global_headers)
+    for mw in bp.config.clone_middlewares(spec.middlewares) {
+        match mw {
+            .StripPrefix { prefix } => route.strip_prefix = .Some(prefix.clone()),
+            .RequestHeaders { headers } => {
+                for h in headers {
+                    route.request_headers.push(bp.config.HeaderPair { name: h.name.clone(), value: h.value.clone() })
+                }
+            },
+            .ResponseHeaders { headers } => {
+                for h in headers {
+                    route.response_headers.push(bp.config.HeaderPair { name: h.name.clone(), value: h.value.clone() })
+                }
+            },
+        }
+    }
+}
+
+priv fn site_security_headers(site: bp.config.Site, global_headers: Vec<bp.config.HeaderPair>) -> Vec<bp.config.HeaderPair> {
+    if site.security_headers is .Some(headers) {
+        return bp.config.clone_headers(bp.config.clone_headers(headers))
+    }
+    bp.config.clone_headers(global_headers)
+}
+
+/// Copy a matched route into a Hit.
+pub fn hit_from_route(route: Route) -> Hit {
+    Hit {
+        route_path: route.path.clone(),
+        backend: route.backend.clone(),
+        members: clone_members(route.members),
+        pool: route.pool.clone(),
+        rewrite: route.rewrite.clone(),
+        strip_prefix: route.strip_prefix.clone(),
+        forward_client_ip: route.forward_client_ip,
+        health_path: route.health_path.clone(),
+        health_interval_secs: route.health_interval_secs,
+        algorithm: route.algorithm.clone(),
+        auth: bp.config.clone_auth(route.auth),
+        rate_limit_rps: route.rate_limit_rps,
+        x4xx_limit_rps: route.x4xx_limit_rps,
+        cache: route.cache,
+        request_headers: bp.config.clone_headers(route.request_headers),
+        response_headers: bp.config.clone_headers(route.response_headers),
+        security_headers: bp.config.clone_headers(route.security_headers),
+    }
+}
+
+/// Copy a Hit, optionally replacing the backend.
+pub fn Hit.with_backend(hit: Hit, backend: Backend) -> Hit {
+    Hit {
+        route_path: hit.route_path.clone(),
+        backend: backend.clone(),
+        members: clone_members(hit.members),
+        pool: hit.pool.clone(),
+        rewrite: hit.rewrite.clone(),
+        strip_prefix: hit.strip_prefix.clone(),
+        forward_client_ip: hit.forward_client_ip,
+        health_path: hit.health_path.clone(),
+        health_interval_secs: hit.health_interval_secs,
+        algorithm: hit.algorithm.clone(),
+        auth: bp.config.clone_auth(hit.auth),
+        rate_limit_rps: hit.rate_limit_rps,
+        x4xx_limit_rps: hit.x4xx_limit_rps,
+        cache: hit.cache,
+        request_headers: bp.config.clone_headers(hit.request_headers),
+        response_headers: bp.config.clone_headers(hit.response_headers),
+        security_headers: bp.config.clone_headers(hit.security_headers),
+    }
+}
+
+/// True when `secret` matches the global JWT secret or a route JWT secret.
+pub fn RouteTable.accepts_jwt_secret(table: RouteTable, secret: str) -> bool {
+    if secret.trim().is_empty() { return false }
+    if table.globals.jwt_secret is .Some(configured) {
+        if configured == secret { return true }
+    }
+    for key in owned_keys(table.routes) {
+        if table.routes.get_view(key) is .Some(routes) {
+            for route in routes {
+                if route.auth is .Some(auth) {
+                    match auth {
+                        .Jwt { secret: configured } => {
+                            if configured == secret { return true }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn parse_members(upstreams: Vec<bp.config.Upstream>, backend_name: str) -> Vec<Member> fails { BuildError } {

@@ -130,6 +130,7 @@ pub fn build_upstream(req: http.Request, hit: bp.router.Hit, proto: str) -> http
     let url: str = origin_url(hit.backend, fwd_path, query)
     let creq: http.ClientRequest = http.ClientRequest.new(req.method(), url)
     copy_request_headers(req, mut creq)?
+    apply_request_headers(hit, mut creq)?
     let host: str = req.header("Host") ?? ""
     inject_forwarded(req, mut creq, host, proto, hit.forward_client_ip)?
     let body: [u8] = req.body_bytes()
@@ -190,14 +191,38 @@ pub layer Engine(
             return reply_obs(routes, meta.request_id, http.Response.text(503, "no healthy upstream"))
         }
         mark_upstream(routes, meta.request_id, hit.backend.address)
+        let client: str = client_ip(req)
+        let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+        if edge_block_reason(routes, hit, client, host) is .Some(reason) {
+            return reply_obs(routes, meta.request_id, with_pairs(too_many(reason), hit.security_headers))
+        }
+        if !edge_auth_ok(hit, req, host, path, query) {
+            bump_auth_fail(routes)
+            return reply_obs(routes, meta.request_id, with_pairs(unauthorized(hit), hit.security_headers))
+        }
         if bp.upstream.file_root(hit.backend.address) is .Some(root) {
-            return reply_obs(routes, meta.request_id, serve_file(root, path, req.method()))
+            return reply_obs(routes, meta.request_id, with_pairs(serve_file(root, path, req.method()), hit.security_headers))
         }
         if is_websocket_upgrade(req) {
             if hit.backend.use_tls {
-                return reply_obs(routes, meta.request_id, http.Response.text(502, "tls websocket origin not available"))
+                return reply_obs(routes, meta.request_id, with_pairs(http.Response.text(502, "tls websocket origin not available"), hit.security_headers))
             }
             return upgrade_websocket(routes, meta, req, hit)
+        }
+        let globals: bp.config.EdgeGlobals = table.globals
+        if req.method() == http.Method.Get && hit.auth.is_none() && bp.edge.cache_enabled(globals, hit.cache) {
+            let key: str = bp.edge.cache_key(host, path_and_query(path, query))
+            let cached: Option<bp.edge.CachedResponse> = Shared.with_mutex(routes) { mut live =>
+                bp.edge.cache_get(mut live.cache, key.clone(), std.sys.Clock.now())
+            }
+            if cached is .Some(entry) {
+                Shared.with_mutex(routes) { mut live => live.metrics.cache_hits_total += 1 }
+                return reply_obs(routes, meta.request_id, with_pairs(cached_response(entry), hit.security_headers))
+            }
+            Shared.with_mutex(routes) { mut live => live.metrics.cache_misses_total += 1 }
+            begin_edge(routes, meta.request_id, client, host, hit, .Some(key))
+        } else {
+            begin_edge(routes, meta.request_id, client, host, hit, .None)
         }
         let proto: str = if downstream_https { "https" } else { "http" }
         let built: http.ClientRequest = build_upstream(req, hit, proto) catch {
@@ -210,6 +235,7 @@ pub layer Engine(
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         set_obs_status(routes, meta.request_id, head.status)
+        apply_edge_head(routes, meta.request_id, mut head)
         if head.status == 101 {
             finish_obs(routes, meta.request_id)
         }
@@ -217,6 +243,7 @@ pub layer Engine(
 
     fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
         add_obs_bytes(routes, meta.request_id, chunk.len())
+        collect_cache_chunk(routes, meta.request_id, chunk, done)
         out.push_bytes(chunk)
         if done { http.PullStep.Done } else { http.PullStep.More }
     }
@@ -450,6 +477,7 @@ priv fn add_obs_bytes(routes: Shared<Mutex<LiveState>>, request_id: u64, n: u64)
 
 priv fn finish_obs(routes: Shared<Mutex<LiveState>>, request_id: u64) needs { std.sys.Clock, std.sys.Stdio } {
     Shared.with_mutex(routes) { mut live =>
+        live.pending_edge.shift_remove(request_id)
         let .Some(obs) = live.pending_obs.shift_remove(request_id) else { return }
         if !obs.probe && live.metrics.active_connections > 0 {
             live.metrics.active_connections -= 1
@@ -485,7 +513,203 @@ priv fn clone_counters(c: bp.metrics.Counters) -> bp.metrics.Counters {
         bytes_sent_total: c.bytes_sent_total,
         bytes_received_total: c.bytes_received_total,
         active_connections: c.active_connections,
+        auth_failures_total: c.auth_failures_total,
+        rate_limited_total: c.rate_limited_total,
+        cache_hits_total: c.cache_hits_total,
+        cache_misses_total: c.cache_misses_total,
     }
+}
+
+priv fn apply_request_headers(hit: bp.router.Hit, mut creq: http.ClientRequest) fails { http.InvalidHeader } {
+    for h in hit.request_headers {
+        creq.headers.set(h.name, h.value)?
+    }
+}
+
+priv fn path_and_query(path: str, query: str) -> str {
+    if query.is_empty() { path.clone() } else { "$path?$query" }
+}
+
+priv fn too_many(body: str) -> http.Response {
+    http.Response.text(429, body.clone()).with_header("Retry-After", "1")
+}
+
+priv fn unauthorized(hit: bp.router.Hit) -> http.Response {
+    let res: http.Response = http.Response.text(401, "unauthorized").with_header("X-Pertisk-Block", "auth")
+    if hit.auth is .Some(auth) {
+        match auth {
+            .Basic { .. } => return res.with_header("WWW-Authenticate", "Basic realm=\"pertisk\""),
+            _ => {},
+        }
+    }
+    res
+}
+
+priv fn with_pairs(move res: http.Response, pairs: Vec<bp.config.HeaderPair>) -> http.Response {
+    for p in pairs {
+        res = res.with_header(p.name, p.value)
+    }
+    res
+}
+
+priv fn cached_response(entry: bp.edge.CachedResponse) -> http.Response {
+    let res: http.Response = http.Response.bytes(entry.status, clone_bytes(entry.body)).with_header("X-Cache", "HIT")
+    with_pairs(move res, entry.headers)
+}
+
+priv fn clone_bytes(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in src { out.push(b) }
+    out
+}
+
+priv fn edge_block_reason(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, client: str, host: str) -> Option<str> needs { std.sys.Clock } {
+    Shared.with_mutex(routes) { mut live =>
+        let now_ns: u64 = std.sys.Clock.now()
+        let now_sec: u64 = bp.edge.unix_second()
+        if hit.x4xx_limit_rps > 0 && bp.edge.x4xx_blocked(live.rates, client, host, hit.x4xx_limit_rps, now_sec) {
+            live.metrics.rate_limited_total += 1
+            return .Some("too many errors")
+        }
+        if hit.rate_limit_rps > 0 && bp.edge.rate_limited(mut live.rates, bp.edge.rate_key(client, host), hit.rate_limit_rps, now_ns) {
+            live.metrics.rate_limited_total += 1
+            return .Some("too many requests")
+        }
+        .None
+    }
+}
+
+priv fn bump_auth_fail(routes: Shared<Mutex<LiveState>>) {
+    Shared.with_mutex(routes) { mut live => live.metrics.auth_failures_total += 1 }
+}
+
+priv fn edge_auth_ok(hit: bp.router.Hit, req: http.Request, host: str, path: str, query: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Dns } {
+    let .Some(auth) = bp.config.clone_auth(hit.auth) else { return true }
+    match auth {
+        .Forward { url } => bp.edge.forward_ok(url, host, path, req.header("Authorization")),
+        other => bp.edge.auth_ok(other, req.header("Authorization"), req.header("x-api-key"), query),
+    }
+}
+
+priv fn begin_edge(routes: Shared<Mutex<LiveState>>, request_id: u64, client: str, host: str, hit: bp.router.Hit, cache_key: Option<str>) {
+    Shared.with_mutex(routes) { mut live =>
+        live.pending_edge.insert(request_id, PendingEdge {
+            client: client.clone(),
+            host: host.clone(),
+            x4xx_limit: hit.x4xx_limit_rps,
+            security_headers: bp.config.clone_headers(hit.security_headers),
+            response_headers: bp.config.clone_headers(hit.response_headers),
+            cache_key: cache_key.clone(),
+            cache_collect: cache_key.is_some(),
+        })
+    }
+}
+
+priv fn apply_edge_head(routes: Shared<Mutex<LiveState>>, request_id: u64, mut head: http.ResponseHead) needs { std.sys.Clock } {
+    Shared.with_mutex(routes) { mut live =>
+        let .Some(view) = live.pending_edge.get_view(request_id) else { return }
+        let pending: PendingEdge = clone_pending(view)
+        for h in pending.security_headers {
+            head = set_head_header(move head, h.name.clone(), h.value.clone())
+        }
+        for h in pending.response_headers {
+            head = set_head_header(move head, h.name.clone(), h.value.clone())
+        }
+        if pending.cache_collect {
+            live.pending_edge.insert(request_id, PendingEdge {
+                client: pending.client.clone(),
+                host: pending.host.clone(),
+                x4xx_limit: pending.x4xx_limit,
+                security_headers: bp.config.clone_headers(pending.security_headers),
+                response_headers: bp.config.clone_headers(pending.response_headers),
+                cache_key: pending.cache_key.clone(),
+                cache_collect: cacheable_head(head),
+                cache_status: head.status,
+                cache_type: head.content_type() ?? "application/octet-stream",
+                cache_control: head.header("Cache-Control"),
+                cache_body: clone_bytes(pending.cache_body),
+            })
+        }
+        if head.status >= 400 && head.status < 500 && pending.x4xx_limit > 0 {
+            bp.edge.note_4xx(mut live.rates, pending.client, pending.host, bp.edge.unix_second())
+        }
+    }
+}
+
+priv fn set_head_header(move head: http.ResponseHead, name: str, value: str) -> http.ResponseHead {
+    let status: u16 = head.status
+    head.with_header(name, value) catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.new(status),
+    }
+}
+
+priv fn cacheable_head(head: http.ResponseHead) -> bool {
+    if head.status < 200 || head.status >= 300 { return false }
+    bp.edge.cacheable_control(head.header("Cache-Control"))
+}
+
+priv fn collect_cache_chunk(routes: Shared<Mutex<LiveState>>, request_id: u64, chunk: [u8], done: bool) needs { std.sys.Clock } {
+    Shared.with_mutex(routes) { mut live =>
+        let .Some(view) = live.pending_edge.get_view(request_id) else { return }
+        let pending: PendingEdge = clone_pending(view)
+        if !pending.cache_collect { return }
+        let next: PendingEdge = PendingEdge {
+            client: pending.client.clone(),
+            host: pending.host.clone(),
+            x4xx_limit: pending.x4xx_limit,
+            security_headers: bp.config.clone_headers(pending.security_headers),
+            response_headers: bp.config.clone_headers(pending.response_headers),
+            cache_key: pending.cache_key.clone(),
+            cache_collect: pending.cache_body.len() + chunk.len() <= 1_048_576,
+            cache_status: pending.cache_status,
+            cache_type: pending.cache_type.clone(),
+            cache_control: pending.cache_control.clone(),
+            cache_body: append_bytes(pending.cache_body, chunk),
+        }
+        if next.cache_body.len() > 1_048_576 {
+            next.cache_collect = false
+            next.cache_body = []
+        }
+        let ready: bool = done && next.cache_collect
+        let key: Option<str> = next.cache_key.clone()
+        let status: u16 = next.cache_status
+        let ctype: str = next.cache_type.clone()
+        let body: Vec<u8> = clone_bytes(next.cache_body)
+        live.pending_edge.insert(request_id, move next)
+        if ready {
+            if key is .Some(cache_key) {
+                let ttl: u64 = live.table.globals.cache_ttl_secs
+                let max_bytes: u64 = live.table.globals.cache_size_mb * 1_048_576
+                bp.edge.cache_put(mut live.cache, cache_key, bp.edge.CachedResponse {
+                    status,
+                    headers: [bp.config.HeaderPair { name: "content-type", value: ctype }],
+                    body: move body,
+                }, ttl, max_bytes, std.sys.Clock.now())
+            }
+        }
+    }
+}
+
+priv fn clone_pending(pending: PendingEdge) -> PendingEdge {
+    PendingEdge {
+        client: pending.client.clone(),
+        host: pending.host.clone(),
+        x4xx_limit: pending.x4xx_limit,
+        security_headers: bp.config.clone_headers(pending.security_headers),
+        response_headers: bp.config.clone_headers(pending.response_headers),
+        cache_key: pending.cache_key.clone(),
+        cache_collect: pending.cache_collect,
+        cache_status: pending.cache_status,
+        cache_type: pending.cache_type.clone(),
+        cache_control: pending.cache_control.clone(),
+        cache_body: clone_bytes(pending.cache_body),
+    }
+}
+
+priv fn append_bytes(src: Vec<u8>, extra: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = clone_bytes(src)
+    for b in extra { out.push(b) }
+    out
 }
 
 priv fn with_status(obs: bp.metrics.Observation, status: u16) -> bp.metrics.Observation {

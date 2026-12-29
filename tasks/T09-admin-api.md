@@ -39,12 +39,14 @@ Protected:
 
 ## Work
 
-- [ ] Session cookie compatible with the current admin (`admin/src/auth.ts` and API client).
-- [ ] Auth middleware on protected routes.
-- [ ] CORS behavior the Vite admin expects in dev (`admin_dev_origin`).
-- [ ] SPA fallback for non-API paths.
-- [ ] Apply `PUT /api/config` to the live router.
-- [ ] Tests via `http.Call.Loopback` or a local listen.
+- [x] Session cookie compatible with the current admin (`admin/src/auth.ts` and API client).
+- [x] Auth middleware on protected routes.
+- [x] CORS behavior the Vite admin expects in dev (`admin_dev_origin`).
+- [x] SPA fallback for non-API paths.
+- [x] Apply `PUT /api/config` to the live router.
+- [x] Tests via `http.Call.Loopback` or a local listen.
+
+The React admin uses a Bearer token in `localStorage`, not a cookie. Login returns `{token,username,expires_in}` and later requests send `Authorization: Bearer`. bcrypt verify/hash uses host `htpasswd` until Blood has a bcrypt package. Later endpoints in this file stay follow-ups for T10+.
 
 ## Acceptance
 

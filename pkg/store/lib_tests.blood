@@ -111,6 +111,25 @@ test "certificates write pem files next to the db" {
     }
 }
 
+test "password hash update and logging settings round trip" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let store: Store = Store.open(path)?
+        defer Store.close(move store)
+        assert store.update_user_password("admin", "$$2y$$12$$testhash")?
+        assert store.get_user_password_hash("admin")? is .Some(h) && h == "$$2y$$12$$testhash"
+        assert !store.update_user_password("missing", "x")?
+        let before: LoggingRow = store.get_logging_settings()?
+        assert !before.enabled
+        let saved: LoggingRow = store.update_logging_settings(true, "memory", 14)?
+        assert saved.enabled && saved.ttl_days == 14 && saved.storage == "memory"
+        let loaded: LoggingRow = store.get_logging_settings()?
+        assert loaded.enabled && loaded.ttl_days == 14
+    }
+}
+
 test "runtime env allowlist round trip" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?

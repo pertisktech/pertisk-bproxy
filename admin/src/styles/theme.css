@@ -1,0 +1,524 @@
+.status-green { color: var(--color-green-g1); background: color-mix(in srgb, var(--color-green-g1) 14%, transparent); }
+.status-yellow { color: var(--color-yellow-y1); background: color-mix(in srgb, var(--color-yellow-y1) 14%, transparent); }
+.status-red { color: var(--color-red-r1); background: color-mix(in srgb, var(--color-red-r1) 14%, transparent); }
+.status-gray { color: var(--color-muted); background: color-mix(in srgb, var(--color-muted) 14%, transparent); }
+
+.alert-warning {
+  color: var(--color-yellow-y1);
+  background: color-mix(in srgb, var(--color-yellow-y1) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-yellow-y1) 34%, transparent);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: var(--radius-sm);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.usage-bar {
+  margin-top: 0.375rem;
+  height: 0.5rem;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--color-border) 70%, transparent);
+}
+
+.usage-bar-fill {
+  height: 100%;
+  border-radius: 9999px;
+  transition: width 500ms ease;
+}
+
+.usage-bar-fill--cpu {
+  background: linear-gradient(90deg, var(--color-usage-cpu), color-mix(in srgb, var(--color-usage-cpu) 55%, transparent));
+}
+
+.usage-bar-fill--memory {
+  background: linear-gradient(90deg, var(--color-usage-memory), color-mix(in srgb, var(--color-usage-memory) 55%, transparent));
+}
+
+.usage-bar-fill--storage {
+  background: linear-gradient(90deg, var(--color-usage-storage), color-mix(in srgb, var(--color-usage-storage) 55%, transparent));
+}
+
+.tab-bar {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-elevated);
+}
+
+.tab-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.5rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.tab-item:hover:not(.active) {
+  color: var(--color-text);
+  background: var(--color-hover);
+}
+
+.tab-item.active {
+  color: #fff;
+  background: var(--color-primary);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--color-primary) 32%, transparent);
+}
+
+.icon-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  width: 100%;
+}
+
+.actions-cell {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.icon-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  color: var(--color-text-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.icon-action:hover {
+  color: var(--color-primary);
+  background: var(--color-hover);
+  border-color: color-mix(in srgb, var(--color-primary) 34%, var(--color-border));
+}
+
+.icon-action.danger:hover {
+  color: var(--color-red-r1);
+  border-color: color-mix(in srgb, var(--color-red-r1) 34%, var(--color-border));
+}
+
+.checkbox {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0.375rem 0;
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkbox.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.checkbox-input {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0;
+  opacity: 0;
+  transform: translateY(-50%);
+  cursor: pointer;
+  z-index: 1;
+}
+
+.checkbox.disabled .checkbox-input {
+  cursor: not-allowed;
+}
+
+.checkbox-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.125rem;
+  height: 1.125rem;
+  flex-shrink: 0;
+  border: 1.5px solid var(--color-border);
+  border-radius: 0.35rem;
+  background: var(--color-bg);
+  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+
+.checkbox:hover:not(.disabled) .checkbox-box {
+  border-color: color-mix(in srgb, var(--color-primary) 45%, var(--color-border));
+}
+
+.checkbox-input:focus-visible + .checkbox-box {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 18%, transparent);
+}
+
+.checkbox-input:checked + .checkbox-box {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+}
+
+.checkbox-check {
+  color: #fff;
+  opacity: 0;
+  transform: scale(0.6);
+  transition: opacity 0.15s, transform 0.15s;
+}
+
+.checkbox-input:checked + .checkbox-box .checkbox-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8125rem;
+  color: var(--color-text-secondary);
+  transition: color 0.15s;
+}
+
+.checkbox:hover:not(.disabled) .checkbox-label {
+  color: var(--color-text);
+}
+
+/* Resource cards (Sites / Certificates / DNS) — console Panel language */
+.resource-card-grid {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 640px) {
+  .resource-card-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1280px) {
+  .resource-card-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.resource-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-card);
+  padding: 1.125rem 1.25rem;
+  transition: border-color 0.15s ease;
+}
+
+.resource-card:hover {
+  border-color: color-mix(in srgb, var(--color-primary) 40%, var(--color-border));
+}
+
+.resource-card-head {
+  min-width: 0;
+}
+
+.resource-card-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.resource-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-elevated);
+  color: var(--color-text-secondary);
+}
+
+.resource-card-title-block {
+  min-width: 0;
+  flex: 1;
+}
+
+.resource-card-title-line {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.resource-card-title {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+  color: var(--color-text);
+  word-break: break-word;
+}
+
+.resource-card-title a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.resource-card-title a:hover {
+  color: var(--color-primary);
+}
+
+.resource-card-subtitle {
+  margin-top: 0.35rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--color-text-secondary);
+  word-break: break-all;
+}
+
+.resource-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.85rem;
+}
+
+.resource-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0.15rem 0.45rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-elevated);
+  color: var(--color-text-secondary);
+  font-size: 0.7rem;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resource-card-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem 1rem;
+  margin: 0.95rem 0 0;
+  padding: 0.85rem 0 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.resource-card-meta-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.resource-card-meta-row dt {
+  margin: 0;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.resource-card-meta-row dd {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: var(--color-text);
+  word-break: break-word;
+}
+
+.resource-card-body {
+  margin-top: 0.85rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--color-border);
+}
+
+.resource-card-actions {
+  margin-top: auto;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--color-border);
+}
+
+.resource-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 0.15rem 0.45rem;
+  border-radius: var(--radius-sm);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+}
+
+.resource-badge.tone-neutral {
+  color: var(--color-text-secondary);
+  background: var(--color-surface-elevated);
+  border-color: var(--color-border);
+}
+
+.resource-badge.tone-success {
+  color: var(--color-green-g1);
+  background: color-mix(in srgb, var(--color-green-g1) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-green-g1) 28%, transparent);
+}
+
+.resource-badge.tone-warning {
+  color: var(--color-yellow-y1);
+  background: color-mix(in srgb, var(--color-yellow-y1) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-yellow-y1) 28%, transparent);
+}
+
+.resource-badge.tone-danger {
+  color: var(--color-red-r1);
+  background: color-mix(in srgb, var(--color-red-r1) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-red-r1) 28%, transparent);
+}
+
+.resource-badge.tone-info {
+  color: var(--color-blue-b1);
+  background: color-mix(in srgb, var(--color-blue-b1) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-blue-b1) 28%, transparent);
+}
+
+/* Modern list page toolbar (Add / Import + Cards/List) */
+.list-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  padding: 0.5rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background:
+    linear-gradient(
+      165deg,
+      color-mix(in srgb, var(--color-surface-elevated) 55%, transparent) 0%,
+      transparent 55%
+    ),
+    var(--color-surface);
+}
+
+.list-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.list-toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  height: 2.25rem;
+  padding: 0 0.95rem;
+  border-radius: var(--radius-md);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s, opacity 0.15s;
+}
+
+.list-toolbar-btn--primary {
+  border: 1px solid transparent;
+  color: #fff;
+  background: var(--color-primary);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--color-primary) 32%, transparent);
+}
+
+.list-toolbar-btn--primary:hover {
+  opacity: 0.92;
+}
+
+.list-toolbar-btn--outline {
+  border: 1px solid var(--color-border);
+  color: var(--color-text);
+  background: var(--color-surface-elevated);
+}
+
+.list-toolbar-btn--outline:hover {
+  color: var(--color-primary);
+  border-color: color-mix(in srgb, var(--color-primary) 34%, var(--color-border));
+  background: var(--color-hover);
+}
+
+.list-toolbar-view {
+  display: inline-flex;
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-elevated);
+}
+
+.list-toolbar-view-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  min-width: 2.25rem;
+  height: 1.85rem;
+  padding: 0 0.65rem;
+  border: none;
+  border-radius: var(--radius-sm);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+
+.list-toolbar-view-btn:hover:not(.active) {
+  color: var(--color-text);
+  background: var(--color-hover);
+}
+
+.list-toolbar-view-btn.active {
+  color: #fff;
+  background: var(--color-primary);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--color-primary) 32%, transparent);
+}
+
+.list-toolbar-view-label {
+  display: none;
+}
+
+@media (min-width: 640px) {
+  .list-toolbar-view-label {
+    display: inline;
+  }
+}

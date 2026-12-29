@@ -124,6 +124,55 @@ pub fn Store.get_user_password_hash(mut store: Store, username: str) -> Option<s
     .Some(row_text(rows, 0, 0))
 }
 
+/// Replace the bcrypt hash for `username`. Returns false when the user is missing.
+pub fn Store.update_user_password(mut store: Store, username: str, password_hash: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n: i64 = exec_params(
+        mut store.db,
+        "UPDATE users SET password_hash = ? WHERE username = ?",
+        [bsqlite.OwnedVal.text(password_hash), bsqlite.OwnedVal.text(username)],
+    )?
+    n > 0
+}
+
+/// Singleton logging settings row (`id = 1`).
+pub struct LoggingRow {
+    pub enabled: bool,
+    pub storage: str,
+    pub ttl_days: i64,
+    pub updated_at: str,
+}
+
+/// Load logging settings, seeding defaults when the row is missing.
+pub fn Store.get_logging_settings(mut store: Store) -> LoggingRow needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let rows: bsqlite.RowSet = query(mut store.db, "SELECT enabled, storage, ttl_days, updated_at FROM logging_settings WHERE id = 1", [])?
+    if rows.is_empty() {
+        return LoggingRow { enabled: false, storage: "memory", ttl_days: 7, updated_at: now_rfc3339() }
+    }
+    LoggingRow {
+        enabled: row_i64(rows, 0, 0) != 0,
+        storage: parse_log_storage(row_text(rows, 0, 1)),
+        ttl_days: row_i64(rows, 0, 2),
+        updated_at: row_text(rows, 0, 3),
+    }
+}
+
+/// Persist logging settings and return the stored row.
+pub fn Store.update_logging_settings(mut store: Store, enabled: bool, storage: str, ttl_days: i64) -> LoggingRow needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let kind: str = parse_log_storage(storage)
+    if kind == "scylla" {
+        fail Error { message: "ScyllaDB is not configured (set PERTISK_SCYLLA_HOSTS)" }
+    }
+    let ttl: i64 = clamp_ttl(ttl_days)
+    let updated_at: str = now_rfc3339()
+    let flag: i64 = if enabled { 1 } else { 0 }
+    drop_changes(exec_params(
+        mut store.db,
+        "INSERT INTO logging_settings (id, enabled, storage, ttl_days, updated_at) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, storage = excluded.storage, ttl_days = excluded.ttl_days, updated_at = excluded.updated_at",
+        [bsqlite.OwnedVal.Int(flag), bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.Int(ttl), bsqlite.OwnedVal.text(updated_at)],
+    )?)
+    LoggingRow { enabled, storage: kind, ttl_days: ttl, updated_at }
+}
+
 /// Insert or replace a session token.
 pub fn Store.insert_session(mut store: Store, token: str, username: str, expires_at: str) needs { std.sys.Fs } fails { Error } {
     drop_changes(exec_params(
@@ -360,6 +409,14 @@ priv fn normalize_override(key: str, value: str) -> str {
 
 priv fn eq_opt(value: str, opt: str) -> bool {
     std.text.eq_ignore_ascii_case(value, opt)
+}
+
+priv fn parse_log_storage(raw: str) -> str {
+    if std.text.eq_ignore_ascii_case(raw.trim(), "scylla") { "scylla" } else { "memory" }
+}
+
+priv fn clamp_ttl(ttl_days: i64) -> i64 {
+    if ttl_days < 1 { 1 } else if ttl_days > 365 { 365 } else { ttl_days }
 }
 
 priv fn query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {

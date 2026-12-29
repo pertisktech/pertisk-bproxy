@@ -6,6 +6,21 @@ pub struct PendingWs {
     pub leftover: Vec<u8> = [],
 }
 
+/// Per-request edge work waiting for the origin response.
+pub struct PendingEdge {
+    pub client: str,
+    pub host: str,
+    pub x4xx_limit: u32 = 0,
+    pub security_headers: Vec<bp.config.HeaderPair> = [],
+    pub response_headers: Vec<bp.config.HeaderPair> = [],
+    pub cache_key: Option<str> = .None,
+    pub cache_collect: bool = false,
+    pub cache_status: u16 = 0,
+    pub cache_type: str = "application/octet-stream",
+    pub cache_control: Option<str> = .None,
+    pub cache_body: Vec<u8> = [],
+}
+
 /// Mutable process state shared by the Exchange engine and the routes watcher.
 pub struct LiveState {
     pub table: bp.router.RouteTable,
@@ -24,6 +39,10 @@ pub struct LiveState {
     pub metrics: bp.metrics.Counters = bp.metrics.Counters {},
     pub logs: bp.metrics.Ring = bp.metrics.Ring { entries: [], cap: 10_000 },
     pub pending_obs: Map<u64, bp.metrics.Observation> = Map.new(),
+    pub config_json: str = "",
+    pub rates: bp.edge.RateState = bp.edge.RateState {},
+    pub cache: bp.edge.CacheState = bp.edge.CacheState {},
+    pub pending_edge: Map<u64, PendingEdge> = Map.new(),
 }
 
 /// Portable splice job: raw fds plus unread prefix bytes from each side.
@@ -67,7 +86,26 @@ pub fn live_from_path(path: str, watch: bool) -> LiveState needs { std.sys.Fs } 
     let doc: bp.config.Document = bp.config.load_from_str(text)?
     let table: bp.router.RouteTable = bp.router.from_document(doc)?
     let modified_ns: i64 = file_mtime_ns(path)?
-    LiveState { table, path: path.clone(), watch, modified_ns, consul: clone_consul(doc.consul) }
+    let config_json: str = bp.config.as_json_text(text) ?? ""
+    LiveState { table, path: path.clone(), watch, modified_ns, consul: clone_consul(doc.consul), config_json }
+}
+
+/// Apply admin/store JSON onto the live table. File watching stops so PUT owns the routes.
+pub fn apply_json(mut live: LiveState, json: str) -> u64 needs { std.sys.Clock } fails { bp.config.LoadError, bp.router.BuildError } {
+    let doc: bp.config.Document = bp.config.load_from_str(json)?
+    live.consul = clone_consul(doc.consul)
+    let table: bp.router.RouteTable = bp.router.from_document(doc)?
+    let count: u64 = table.route_count()
+    live.table = table
+    live.config_json = json.clone()
+    live.watch = false
+    live.logs.push(bp.metrics.LogEntry {
+        timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+        level: "info",
+        message: "config reloaded routes=${count}",
+        entry_type: "config_reload",
+    })
+    count
 }
 
 /// Reload `live` when the routes file mtime changes. A bad file keeps the previous table.
@@ -161,18 +199,7 @@ priv fn pick_member(mut live: LiveState, move hit: bp.router.Hit) -> Option<bp.r
     let .Some(idx) = bp.upstream.pick_weighted(weights, healthy, cursor) else { return .None }
     live.rr.insert(key, cursor + 1)
     let .Some(member) = hit.members.get_cloned(idx) else { return .None }
-    .Some(bp.router.Hit {
-        route_path: hit.route_path.clone(),
-        backend: member.backend.clone(),
-        members: hit.members,
-        pool: hit.pool.clone(),
-        rewrite: hit.rewrite.clone(),
-        strip_prefix: hit.strip_prefix.clone(),
-        forward_client_ip: hit.forward_client_ip,
-        health_path: hit.health_path.clone(),
-        health_interval_secs: hit.health_interval_secs,
-        algorithm: hit.algorithm.clone(),
-    })
+    .Some(bp.router.Hit.with_backend(hit, member.backend))
 }
 
 priv fn member_ok(live: LiveState, backend: bp.router.Backend, interval: u64) -> bool {
@@ -226,18 +253,7 @@ priv fn origin_backend(host: str, port: u16, use_tls: bool) -> bp.router.Backend
 }
 
 priv fn with_backend(move hit: bp.router.Hit, backend: bp.router.Backend) -> bp.router.Hit {
-    bp.router.Hit {
-        route_path: hit.route_path.clone(),
-        backend: backend.clone(),
-        members: hit.members,
-        pool: hit.pool.clone(),
-        rewrite: hit.rewrite.clone(),
-        strip_prefix: hit.strip_prefix.clone(),
-        forward_client_ip: hit.forward_client_ip,
-        health_path: hit.health_path.clone(),
-        health_interval_secs: hit.health_interval_secs,
-        algorithm: hit.algorithm.clone(),
-    }
+    bp.router.Hit.with_backend(hit, backend)
 }
 
 priv fn clone_consul(cfg: Option<bp.config.ConsulConfig>) -> Option<bp.config.ConsulConfig> {

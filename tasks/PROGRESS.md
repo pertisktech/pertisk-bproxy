@@ -23,12 +23,12 @@ Planning docs:
 ## Phase 2 — Control plane
 
 - [x] [T08 SQLite store](T08-sqlite-store.md)
-- [ ] [T09 Admin API](T09-admin-api.md)
-- [ ] [T10 Keep React admin](T10-keep-react-admin.md)
+- [x] [T09 Admin API](T09-admin-api.md)
+- [x] [T10 Keep React admin](T10-keep-react-admin.md)
 
 ## Phase 3 — Edge
 
-- [ ] [T11 Auth, rate limit, cache](T11-edge-auth-rate-cache.md)
+- [x] [T11 Auth, rate limit, cache](T11-edge-auth-rate-cache.md)
 - [ ] [T12 GeoIP, WAF, bot, captcha](T12-geoip-waf-bot-captcha.md)
 
 ## Phase 4 — ACME

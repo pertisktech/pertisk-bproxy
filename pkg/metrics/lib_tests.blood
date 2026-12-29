@@ -10,6 +10,10 @@ test "prometheus text includes request counters" {
     assert text.contains("pertisk_https_requests_total 0")
     assert text.contains("pertisk_upstream_errors_total 0")
     assert text.contains("pertisk_bytes_sent_total 12")
+    assert text.contains("pertisk_auth_failures_total 0")
+    assert text.contains("pertisk_rate_limited_total 0")
+    assert text.contains("pertisk_cache_hits_total 0")
+    assert text.contains("pertisk_cache_misses_total 0")
 }
 
 test "ring keeps newest entries and json uses admin fields" {

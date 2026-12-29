@@ -1,6 +1,403 @@
 namespace bp.edge
 
+/// One cached GET response.
+pub struct CachedResponse {
+    pub status: u16,
+    pub headers: Vec<bp.config.HeaderPair> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// One cache slot with expiry and accounted size.
+pub struct CacheEntry {
+    pub response: CachedResponse,
+    pub expires_ns: u64,
+    pub bytes: u64,
+}
+
+/// In-memory GET cache.
+pub struct CacheState {
+    pub entries: Map<str, CacheEntry> = Map.new(),
+    pub bytes: u64 = 0,
+}
+
+/// Per-second 4xx window.
+@derive(Copy)
+pub struct Window {
+    pub second: u64,
+    pub count: u32,
+}
+
+/// Rate-limit buckets and 4xx windows.
+pub struct RateState {
+    pub limiters: Map<str, ratelimit.Limiter> = Map.new(),
+    pub windows: Map<str, Window> = Map.new(),
+}
+
 /// Route auth, rate limits, and response cache.
 pub fn ready() -> bool {
     true
+}
+
+/// Client IP + host key used by request rate limits.
+pub fn rate_key(client: str, host: str) -> str {
+    "rps|$client|$host"
+}
+
+/// Client IP + host key used by 4xx windows.
+pub fn x4xx_key(client: str, host: str) -> str {
+    "4xx|$client|$host"
+}
+
+/// Cache key for an identical GET.
+pub fn cache_key(host: str, path_and_query: str) -> str {
+    "GET $host$path_and_query"
+}
+
+/// True when the global cache is on and the path did not opt out.
+pub fn cache_enabled(globals: bp.config.EdgeGlobals, cache: Option<bool>) -> bool {
+    if globals.cache_size_mb == 0 { return false }
+    if cache is .Some(on) { return on }
+    true
+}
+
+/// Returns true when the caller should be rejected with 429.
+pub fn rate_limited(mut rates: RateState, key: str, limit: u32, now_ns: u64) -> bool {
+    if limit == 0 { return false }
+    let lim: ratelimit.Limiter = rates.limiters.shift_remove(key) ?? ratelimit.Limiter.new(ratelimit.Config.per_second(limit.to_u64(), limit.to_u64()))
+    let allowed: bool = lim.allow(now_ns)
+    rates.limiters.insert(key.clone(), move lim)
+    !allowed
+}
+
+/// Count a 4xx response for `client` + `host` in the current second.
+pub fn note_4xx(mut rates: RateState, client: str, host: str, now_sec: u64) {
+    let key: str = x4xx_key(client, host)
+    let window: Window = rates.windows.shift_remove(key) ?? Window { second: now_sec, count: 0 }
+    if window.second != now_sec {
+        window.second = now_sec
+        window.count = 0
+    }
+    window.count = window.count + 1
+    rates.windows.insert(key, move window)
+}
+
+/// True when this client already produced `limit` 4xx responses in the current second.
+pub fn x4xx_blocked(rates: RateState, client: str, host: str, limit: u32, now_sec: u64) -> bool {
+    if limit == 0 { return false }
+    let key: str = x4xx_key(client, host)
+    let .Some(window) = rates.windows.get_view(key) else { return false }
+    window.second == now_sec && window.count >= limit
+}
+
+/// Lookup a live cache entry.
+pub fn cache_get(mut cache: CacheState, key: str, now_ns: u64) -> Option<CachedResponse> {
+    let .Some(entry) = cache.entries.get_view(key) else { return .None }
+    if entry.expires_ns <= now_ns {
+        if cache.entries.shift_remove(key) is .Some(old) {
+            cache.bytes = if cache.bytes > old.bytes { cache.bytes - old.bytes } else { 0 }
+        }
+        return .None
+    }
+    .Some(clone_cached(entry.response))
+}
+
+/// Store a GET response when it fits the global cache.
+pub fn cache_put(mut cache: CacheState, move key: str, response: CachedResponse, ttl_secs: u64, max_bytes: u64, now_ns: u64) {
+    if max_bytes == 0 || ttl_secs == 0 { return }
+    let size: u64 = cached_size(key, response)
+    if size > max_bytes || size > 1_048_576 { return }
+    if cache.entries.shift_remove(key) is .Some(old) {
+        cache.bytes = if cache.bytes > old.bytes { cache.bytes - old.bytes } else { 0 }
+    }
+    while cache.bytes + size > max_bytes && !cache.entries.is_empty() {
+        let drop_key: str = first_key(cache.entries)
+        if drop_key.is_empty() { break }
+        if cache.entries.shift_remove(drop_key) is .Some(old) {
+            cache.bytes = if cache.bytes > old.bytes { cache.bytes - old.bytes } else { 0 }
+        }
+    }
+    cache.bytes = cache.bytes + size
+    cache.entries.insert(move key, CacheEntry {
+        response: clone_cached(response),
+        expires_ns: now_ns + ttl_secs * 1_000_000_000,
+        bytes: size,
+    })
+}
+
+/// True when origin `Cache-Control` still allows storing the response.
+pub fn cacheable_control(value: Option<str>) -> bool {
+    let .Some(raw) = value else { return true }
+    let lower: str = std.text.ascii_lower_str(raw)
+    !lower.contains("no-store") && !lower.contains("private")
+}
+
+/// Unix seconds from the wall clock.
+pub fn unix_second() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+/// Mint an HS256 JWT matching the current proxy token format.
+pub fn issue_jwt(secret: str, owner: str, valid_minutes: u64) -> str needs { std.sys.Clock } {
+    let header: str = b64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+    let exp: u64 = unix_second() + std.num.max(valid_minutes * 60, 60)
+    let payload_json: str = "{\"sub\":${std.json.encode(owner)},\"exp\":$exp}"
+    let payload: str = b64url_encode(std.bytes.of_str(payload_json))
+    let signing: str = "$header.$payload"
+    let sig: str = sign_hs256(secret, signing)
+    "$signing.$sig"
+}
+
+/// Verify HS256 signature and `exp`.
+pub fn verify_jwt(secret: str, token: str) -> bool needs { std.sys.Clock } {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 { return false }
+    let header: str = parts[0].clone()
+    let payload: str = parts[1].clone()
+    let sig: str = parts[2].clone()
+    let signing: str = "$header.$payload"
+    if !hmac_eq(secret, signing, sig) { return false }
+    let raw_bytes: Vec<u8> = b64url_decode(payload) ?? return false
+    let raw: str = std.text.from_utf8_slice(raw_bytes.view_of()) ?? return false
+    let root: std.json.Value = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(exp_val) = root.get_view("exp") else { return false }
+    let exp: u64 = exp_val.as_u64() ?? return false
+    exp >= unix_second()
+}
+
+/// Check basic, API key, or JWT credentials. Forward auth is handled separately.
+pub fn auth_ok(auth: bp.config.RouteAuth, authorization: Option<str>, api_key: Option<str>, query: str) -> bool needs { std.sys.Clock } {
+    match auth {
+        .Basic { username, password } => {
+            let .Some((user, pass)) = basic_credentials(authorization) else { return false }
+            user == username && pass == password
+        },
+        .ApiKey { key } => api_key == .Some(key.clone()),
+        .Jwt { secret } => {
+            if bearer_token(authorization) is .Some(token) {
+                if verify_jwt(secret, token) { return true }
+            }
+            if query_token(query) is .Some(token) {
+                return verify_jwt(secret, token)
+            }
+            false
+        },
+        .Forward { .. } => false,
+    }
+}
+
+/// GET `url` with forwarded host/uri. 2xx allows the request. HTTP only, 2s timeout.
+pub fn forward_ok(url: str, host: str, path: str, authorization: Option<str>) -> bool needs { std.sys.Net, std.sys.Dns } {
+    let .Some((origin_host, port, origin_path)) = split_http_url(url) else { return false }
+    let addr: std.sys.SocketAddr = resolve_addr(origin_host, port) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 2, nsec: 0 }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("GET $origin_path HTTP/1.1\r\n")
+    wire.push_str("Host: $origin_host\r\n")
+    wire.push_str("Connection: close\r\n")
+    wire.push_str("X-Forwarded-Host: $host\r\n")
+    wire.push_str("X-Forwarded-Uri: $path\r\n")
+    if authorization is .Some(value) {
+        if !value.trim().is_empty() {
+            wire.push_str("Authorization: ${value.trim()}\r\n")
+        }
+    }
+    wire.push_str("\r\n")
+    let sent: bool = (try std.sys.Net.send(fd, wire.view_of())) is .Ok(())
+    if !sent {
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    let raw: str = read_http(fd)
+    std.sys.Net.close_quiet(move fd)
+    let status: u16 = parse_status(raw)
+    status >= 200 && status < 300
+}
+
+/// Decode `Authorization: Basic`.
+pub fn basic_credentials(header: Option<str>) -> Option<(str, str)> {
+    let .Some(raw) = header else { return .None }
+    let trimmed: str = raw.trim().clone()
+    if !trimmed.starts_with("Basic ") { return .None }
+    let encoded: str = trimmed[6..trimmed.len()].trim().clone()
+    let bytes: Vec<u8> = match (try std.enc.base64_decode_vec_with(std.bytes.of_str(encoded).view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)) {
+        .Ok(found) => found,
+        .Err(_) => return .None,
+    }
+    let text: str = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let .Some(at) = find_opt(text, ":") else { return .None }
+    .Some((owned_slice(text, 0, at), owned_slice(text, at + 1, text.len())))
+}
+
+/// Bearer token from `Authorization`.
+pub fn bearer_token(header: Option<str>) -> Option<str> {
+    let .Some(raw) = header else { return .None }
+    let trimmed: str = raw.trim().clone()
+    if !trimmed.starts_with("Bearer ") { return .None }
+    let token: str = trimmed[7..trimmed.len()].trim().clone()
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// `pertisk_token` or `araleztoken` query parameter.
+pub fn query_token(query: str) -> Option<str> {
+    if query_param(query, "pertisk_token") is .Some(tok) {
+        if !tok.is_empty() { return .Some(tok) }
+    }
+    if query_param(query, "araleztoken") is .Some(tok) {
+        if !tok.is_empty() { return .Some(tok) }
+    }
+    .None
+}
+
+priv fn query_param(query: str, key: str) -> Option<str> {
+    for pair in query.split("&") {
+        let parts: Vec<str> = pair.split("=")
+        if parts.len() == 0 { continue }
+        if parts[0] == key {
+            if parts.len() > 1 { return .Some(parts[1].clone()) }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+priv fn sign_hs256(secret: str, msg: str) -> str {
+    let tag: [u8; 32] = std.crypto.hmac_sha256(std.bytes.of_str(secret).view_of(), std.bytes.of_str(msg).view_of())
+    b64url_encode(array32(tag))
+}
+
+priv fn hmac_eq(secret: str, msg: str, sig: str) -> bool {
+    let .Some(tag) = b64url_decode(sig) else { return false }
+    std.crypto.hmac_sha256_verify(std.bytes.of_str(secret).view_of(), std.bytes.of_str(msg).view_of(), tag.view_of())
+}
+
+priv fn b64url_encode(data: Vec<u8>) -> str {
+    std.enc.base64_str(data.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+priv fn b64url_decode(data: str) -> Option<Vec<u8>> {
+    match (try std.enc.base64_decode_vec_with(std.bytes.of_str(data).view_of(), std.enc.Base64.Url, std.enc.Base64Mode.Lenient)) {
+        .Ok(found) => .Some(found),
+        .Err(_) => .None,
+    }
+}
+
+priv fn array32(tag: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..32 {
+        out.push(tag[i])
+    }
+    out
+}
+
+priv fn clone_cached(response: CachedResponse) -> CachedResponse {
+    CachedResponse {
+        status: response.status,
+        headers: bp.config.clone_headers(response.headers),
+        body: clone_bytes(response.body),
+    }
+}
+
+priv fn clone_bytes(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in src { out.push(b) }
+    out
+}
+
+priv fn cached_size(key: str, response: CachedResponse) -> u64 {
+    let n: u64 = key.len() + response.body.len()
+    for h in response.headers {
+        n += h.name.len() + h.value.len()
+    }
+    n
+}
+
+priv fn first_key(entries: Map<str, CacheEntry>) -> str {
+    for key in entries.keys_view() {
+        return key.clone()
+    }
+    ""
+}
+
+priv fn split_http_url(url: str) -> Option<(str, u16, str)> {
+    let raw: str = url.trim().clone()
+    let rest: str = if raw.starts_with("http://") {
+        owned_slice(raw, 7, raw.len())
+    } else {
+        return .None
+    }
+    if rest.is_empty() { return .None }
+    let path: str = if find_opt(rest, "/") is .Some(at) { owned_slice(rest, at, rest.len()) } else { "/" }
+    let authority: str = if find_opt(rest, "/") is .Some(at) { owned_slice(rest, 0, at) } else { rest.clone() }
+    if authority.is_empty() { return .None }
+    if find_opt(authority, ":") is .Some(at) {
+        if count_byte(authority, ':') == 1 {
+            let host: str = owned_slice(authority, 0, at)
+            let port: u16 = std.num.parse_u16(owned_slice(authority, at + 1, authority.len())) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            return .Some((host, port, path))
+        }
+    }
+    .Some((authority, 80, path))
+}
+
+priv fn resolve_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.sys.IoError } {
+    std.sys.SocketAddr.parse_ip(host, port) catch {
+        std.Malformed { .. } => {
+            let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
+                std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => fail std.sys.io_of(std.os.EHOSTUNREACH, host),
+            }
+            if addrs.is_empty() { fail std.sys.io_of(std.os.EHOSTUNREACH, host) }
+            let .Some(first) = addrs.get_cloned(0) else { fail std.sys.io_of(std.os.EHOSTUNREACH, host) }
+            std.sys.SocketAddr.parse_ip(first, port) catch {
+                std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, host),
+            }
+        },
+    }
+}
+
+priv fn read_http(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut out, 2048) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 { break }
+        if out.len() > 16_384 { break }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn parse_status(raw: str) -> u16 {
+    let line: str = raw.split("\r\n").get_cloned(0) ?? raw
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() < 2 { return 0 }
+    std.num.parse_u16(parts[1].clone()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0,
+    }
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    (try s.find(needle)).ok()
+}
+
+priv fn owned_slice(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() { return "" }
+    s[from..to].clone()
+}
+
+priv fn count_byte(s: str, needle: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == needle { n += 1 }
+    }
+    n
 }

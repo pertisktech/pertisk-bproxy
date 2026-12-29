@@ -29,6 +29,35 @@ pub struct Backend {
     pub health_interval_secs: u64 = 0,
 }
 
+/// One request or response header pair from a Traefik-style middleware or security map.
+pub struct HeaderPair {
+    pub name: str,
+    pub value: str,
+}
+
+/// Per-route authentication. Only one method is active.
+pub enum RouteAuth {
+    Basic { username: str, password: str },
+    ApiKey { key: str },
+    Jwt { secret: str },
+    Forward { url: str },
+}
+
+/// Traefik-style middleware on a legacy `routes:` entry.
+pub enum Middleware {
+    StripPrefix { prefix: str },
+    RequestHeaders { headers: Vec<HeaderPair> },
+    ResponseHeaders { headers: Vec<HeaderPair> },
+}
+
+/// Global cache, JWT, and security-header settings.
+pub struct EdgeGlobals {
+    pub cache_size_mb: u64 = 0,
+    pub cache_ttl_secs: u64 = 60,
+    pub jwt_secret: Option<str> = .None,
+    pub security_headers: Vec<HeaderPair> = [],
+}
+
 /// Consul HTTP API used by `consul://service` upstreams.
 pub struct ConsulConfig {
     pub address: str,
@@ -42,6 +71,10 @@ pub struct PathRewrite {
     pub path: str = "/",
     pub rewrite: Option<str> = .None,
     pub upstream: Option<str> = .None,
+    pub auth: Option<RouteAuth> = .None,
+    pub rate_limit_rps: u32 = 0,
+    pub x4xx_limit_rps: u32 = 0,
+    pub cache: Option<bool> = .None,
 }
 
 /// Host + path routes + backend name.
@@ -50,6 +83,7 @@ pub struct Site {
     pub backend: str,
     pub routes: Vec<PathRewrite> = [],
     pub forward_client_ip: bool = true,
+    pub security_headers: Option<Vec<HeaderPair>> = .None,
 }
 
 /// Legacy `routes:` list entry used by `routes.yaml`.
@@ -59,6 +93,11 @@ pub struct LegacyRoute {
     pub path: str,
     pub path_type: str = "prefix",
     pub upstream: str,
+    pub middlewares: Vec<Middleware> = [],
+    pub auth: Option<RouteAuth> = .None,
+    pub rate_limit_rps: u32 = 0,
+    pub x4xx_limit_rps: u32 = 0,
+    pub cache: Option<bool> = .None,
 }
 
 /// One TLS identity from a routes document `tls:` list.
@@ -76,11 +115,73 @@ pub struct Document {
     pub routes: Vec<LegacyRoute> = [],
     pub tls: Vec<TlsEntry> = [],
     pub consul: Option<ConsulConfig> = .None,
+    pub cache_size_mb: u64 = 0,
+    pub cache_ttl_secs: u64 = 60,
+    pub jwt_secret: Option<str> = .None,
+    pub security_headers: Vec<HeaderPair> = [],
 }
 
 /// Site, backend, and routes document types.
 pub fn ready() -> bool {
     true
+}
+
+/// Rust-compatible default response security headers.
+pub fn default_security_headers() -> Vec<HeaderPair> {
+    [
+        HeaderPair { name: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" },
+        HeaderPair { name: "X-Content-Type-Options", value: "nosniff" },
+        HeaderPair { name: "X-Frame-Options", value: "SAMEORIGIN" },
+        HeaderPair { name: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+        HeaderPair { name: "Permissions-Policy", value: "geolocation=(), microphone=(), camera=()" },
+        HeaderPair {
+            name: "Content-Security-Policy",
+            value: "default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' 'unsafe-inline' https:; font-src 'self' https: data:; img-src 'self' data: https: blob:; connect-src 'self' https: wss:; worker-src 'self' blob:; base-uri 'self'; object-src 'none'; upgrade-insecure-requests",
+        },
+    ]
+}
+
+/// Copy an optional route auth policy.
+pub fn clone_auth(auth: Option<RouteAuth>) -> Option<RouteAuth> {
+    let .Some(a) = auth else { return .None }
+    match a {
+        .Basic { username, password } => .Some(.Basic { username: username.clone(), password: password.clone() }),
+        .ApiKey { key } => .Some(.ApiKey { key: key.clone() }),
+        .Jwt { secret } => .Some(.Jwt { secret: secret.clone() }),
+        .Forward { url } => .Some(.Forward { url: url.clone() }),
+    }
+}
+
+/// Copy header pairs.
+pub fn clone_headers(headers: Vec<HeaderPair>) -> Vec<HeaderPair> {
+    let out: Vec<HeaderPair> = []
+    for h in headers {
+        out.push(HeaderPair { name: h.name.clone(), value: h.value.clone() })
+    }
+    out
+}
+
+/// Copy middleware list.
+pub fn clone_middlewares(middlewares: Vec<Middleware>) -> Vec<Middleware> {
+    let out: Vec<Middleware> = []
+    for mw in middlewares {
+        match mw {
+            .StripPrefix { prefix } => out.push(.StripPrefix { prefix: prefix.clone() }),
+            .RequestHeaders { headers } => out.push(.RequestHeaders { headers: clone_headers(headers) }),
+            .ResponseHeaders { headers } => out.push(.ResponseHeaders { headers: clone_headers(headers) }),
+        }
+    }
+    out
+}
+
+/// Globals copied from a parsed document.
+pub fn globals_from(doc: Document) -> EdgeGlobals {
+    EdgeGlobals {
+        cache_size_mb: doc.cache_size_mb,
+        cache_ttl_secs: doc.cache_ttl_secs,
+        jwt_secret: doc.jwt_secret.clone(),
+        security_headers: clone_headers(doc.security_headers),
+    }
 }
 
 /// Parse a path match string from YAML or JSON.
@@ -92,6 +193,19 @@ pub fn parse_path_type(raw: str) -> PathMatchType {
         .ImplementationSpecific
     } else {
         .Prefix
+    }
+}
+
+/// Convert YAML or JSON routes text to JSON. JSON is detected by a leading `{`.
+pub fn as_json_text(content: str) -> str fails { LoadError } {
+    let trimmed: str = content.trim()
+    if trimmed.is_empty() {
+        fail LoadError { message: "empty routes document" }
+    }
+    if trimmed.starts_with("{") {
+        content.clone()
+    } else {
+        yaml_to_json(content)?
     }
 }
 
@@ -121,10 +235,28 @@ priv fn parse_document(root: std.json.Value) -> Document fails { LoadError } {
     let routes: Vec<LegacyRoute> = parse_legacy_routes(root)
     let tls: Vec<TlsEntry> = parse_tls(root)
     let consul: Option<ConsulConfig> = parse_consul(root)
+    let cache_size_mb: u64 = json_u64(root, "cache_size_mb") ?? 0
+    let cache_ttl_secs: u64 = json_u64(root, "cache_ttl_secs") ?? 60
+    let jwt_secret: Option<str> = json_str(root, "jwt_secret")
+    let security_headers: Vec<HeaderPair> = if root.get_view("security_headers") is .Some(h) {
+        json_headers(h)
+    } else {
+        default_security_headers()
+    }
     if sites.is_empty() && routes.is_empty() {
         fail LoadError { message: "routes document needs sites or routes" }
     }
-    Document { sites: move sites, backends: move backends, routes: move routes, tls: move tls, consul }
+    Document {
+        sites: move sites,
+        backends: move backends,
+        routes: move routes,
+        tls: move tls,
+        consul,
+        cache_size_mb,
+        cache_ttl_secs,
+        jwt_secret,
+        security_headers: move security_headers,
+    }
 }
 
 priv fn parse_sites(root: std.json.Value) -> Vec<Site> {
@@ -138,11 +270,17 @@ priv fn parse_sites(root: std.json.Value) -> Vec<Site> {
         let backend: str = json_str(item, "backend") ?? ""
         let forward: bool = json_bool(item, "forward_client_ip") ?? true
         let routes: Vec<PathRewrite> = parse_path_rewrites(item)
+        let security_headers: Option<Vec<HeaderPair>> = if item.get_view("security_headers") is .Some(h) {
+            .Some(json_headers(h))
+        } else {
+            .None
+        }
         out.push(Site {
             host: move host,
             backend: move backend,
             routes: move routes,
             forward_client_ip: forward,
+            security_headers,
         })
     }
     out
@@ -165,6 +303,10 @@ priv fn parse_path_rewrites(site: view std.json.Value) -> Vec<PathRewrite> {
             path: move path,
             rewrite: json_str(item, "rewrite"),
             upstream: json_str(item, "upstream"),
+            auth: parse_auth(item),
+            rate_limit_rps: json_u32(item, "rate_limit_rps"),
+            x4xx_limit_rps: json_u32(item, "x4xx_limit_rps"),
+            cache: json_bool(item, "cache"),
         })
     }
     out
@@ -270,9 +412,113 @@ priv fn parse_legacy_routes(root: std.json.Value) -> Vec<LegacyRoute> {
             path: move path,
             path_type: move path_type,
             upstream: move upstream,
+            middlewares: parse_middlewares(item),
+            auth: parse_auth(item),
+            rate_limit_rps: json_u32(item, "rate_limit_rps"),
+            x4xx_limit_rps: json_u32(item, "x4xx_limit_rps"),
+            cache: json_bool(item, "cache"),
         })
     }
     out
+}
+
+priv fn parse_auth(item: view std.json.Value) -> Option<RouteAuth> {
+    let .Some(auth) = item.get_view("auth") else { return .None }
+    if !auth.is_object() { return .None }
+    let kind: str = std.text.ascii_lower_str((json_str(auth, "type") ?? "").trim())
+    if kind == "basic" {
+        return .Some(.Basic { username: json_str(auth, "username") ?? "", password: json_str(auth, "password") ?? "" })
+    }
+    if kind == "api_key" || kind == "apikey" {
+        return .Some(.ApiKey { key: json_str(auth, "key") ?? "" })
+    }
+    if kind == "jwt" {
+        return .Some(.Jwt { secret: json_str(auth, "secret") ?? "" })
+    }
+    if kind == "forward" {
+        return .Some(.Forward { url: json_str(auth, "url") ?? "" })
+    }
+    .None
+}
+
+priv fn parse_middlewares(item: view std.json.Value) -> Vec<Middleware> {
+    let out: Vec<Middleware> = []
+    let .Some(list) = item.get_view("middlewares") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(mw) = list.at_view(i) else { continue }
+        if parse_middleware(mw) is .Some(parsed) {
+            out.push(parsed)
+        }
+    }
+    out
+}
+
+priv fn parse_middleware(mw: view std.json.Value) -> Option<Middleware> {
+    if !mw.is_object() { return .None }
+    let kind: str = std.text.ascii_lower_str((json_str(mw, "type") ?? "").trim())
+    if kind == "stripprefix" || kind == "strip_prefix" {
+        let prefix: str = json_str(mw, "prefix") ?? first_prefix(mw)
+        if prefix.is_empty() { return .None }
+        return .Some(.StripPrefix { prefix: move prefix })
+    }
+    if kind == "requestheaders" || kind == "request_headers" {
+        let headers: Vec<HeaderPair> = if mw.get_view("headers") is .Some(h) { json_headers(h) } else { [] }
+        return .Some(.RequestHeaders { headers: move headers })
+    }
+    if kind == "responseheaders" || kind == "response_headers" {
+        let headers: Vec<HeaderPair> = if mw.get_view("headers") is .Some(h) { json_headers(h) } else { [] }
+        return .Some(.ResponseHeaders { headers: move headers })
+    }
+    if mw.get_view("stripPrefix") is .Some(inner) {
+        return strip_from(inner)
+    }
+    if mw.get_view("strip_prefix") is .Some(inner) {
+        return strip_from(inner)
+    }
+    .None
+}
+
+priv fn strip_from(inner: view std.json.Value) -> Option<Middleware> {
+    let prefix: str = if inner.is_str() { inner.as_str() ?? "" } else { json_str(inner, "prefix") ?? first_prefix(inner) }
+    if prefix.is_empty() { return .None }
+    .Some(.StripPrefix { prefix: move prefix })
+}
+
+priv fn first_prefix(obj: view std.json.Value) -> str {
+    let .Some(list) = obj.get_view("prefixes") else { return "" }
+    if !list.is_array() || list.len() == 0 { return "" }
+    let .Some(item) = list.at_view(0) else { return "" }
+    item.as_str() ?? ""
+}
+
+priv fn json_headers(obj: view std.json.Value) -> Vec<HeaderPair> {
+    let out: Vec<HeaderPair> = []
+    if !obj.is_object() { return out }
+    match obj.clone() {
+        .Object { keys, values } => {
+            let n: u64 = keys.len()
+            for i in 0..n {
+                let name: str = keys[i].clone()
+                let value: str = values[i].as_str() ?? ""
+                if !name.is_empty() {
+                    out.push(HeaderPair { name: move name, value: move value })
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn json_u64(obj: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_u64()
+}
+
+priv fn json_u32(obj: view std.json.Value, key: str) -> u32 {
+    let n: u64 = json_u64(obj, key) ?? 0
+    n.to_u32()
 }
 
 priv fn json_str(obj: view std.json.Value, key: str) -> Option<str> {
