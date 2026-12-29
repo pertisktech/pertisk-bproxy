@@ -1,0 +1,28 @@
+namespace bp.log
+
+/// Structured process logging is available.
+pub fn ready() -> bool {
+    true
+}
+
+/// Info-level process log.
+pub fn info(message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    emit("info", message)
+}
+
+/// Warn-level process log.
+pub fn warn(message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    emit("warn", message)
+}
+
+/// Error-level process log.
+pub fn error(message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    emit("error", message)
+}
+
+priv fn emit(level: str, message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.write_out("ts=$ts level=$level msg=$message\n") catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("process log failed on $path: $kind"),
+    }
+}

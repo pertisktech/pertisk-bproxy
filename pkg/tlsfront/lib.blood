@@ -1,0 +1,276 @@
+namespace bp.tlsfront
+
+/// Why a certificate store could not be built.
+@derive(Show)
+pub struct LoadError {
+    pub message: str,
+}
+
+/// One host pattern and the identity index that should serve it.
+pub struct HostSlot {
+    pub host: str,
+    pub index: u64,
+}
+
+/// In-memory SNI table used by tests and for longest-wildcard ordering.
+pub struct NameStore {
+    pub slots: Vec<HostSlot> = [],
+    pub default_index: Option<u64> = .None,
+}
+
+/// Certificate store and HTTPS identity loading.
+pub fn ready() -> bool {
+    true
+}
+
+/// True when `host` is covered by an exact name or a one-label `*.suffix`.
+pub fn name_covers_host(pattern: str, host: str) -> bool {
+    bp.router.wildcard_covers_host(pattern, bp.router.normalize_host(host))
+}
+
+/// Exact match, then longest `*.suffix`. Unknown names return none (no default).
+pub fn lookup_sni(store: NameStore, host: str) -> Option<u64> {
+    let name: str = bp.router.normalize_host(host)
+    if name.is_empty() { return .None }
+    for slot in store.slots {
+        if slot.host == name { return .Some(slot.index) }
+    }
+    let best_len: u64 = 0
+    let best: Option<u64> = .None
+    for slot in store.slots {
+        if !slot.host.starts_with("*.") { continue }
+        if !name_covers_host(slot.host, name) { continue }
+        let suffix_len: u64 = slot.host.len() - 1
+        if best is .None || suffix_len > best_len {
+            best_len = suffix_len
+            best = .Some(slot.index)
+        }
+    }
+    best
+}
+
+/// Missing SNI uses the default identity. Present SNI uses [[lookup_sni]] only.
+pub fn select_identity(store: NameStore, sni: Option<str>) -> Option<u64> {
+    if sni is .Some(name) {
+        return lookup_sni(store, name)
+    }
+    store.default_index
+}
+
+/// True when a file TLS identity can be loaded from config or env paths.
+pub fn has_file_certs(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>) -> bool needs { std.sys.Fs } {
+    if cert_path is .Some(cert) && key_path is .Some(key) {
+        if file_exists(cert) && file_exists(key) { return true }
+    }
+    for entry in entries {
+        if !is_file_entry(entry) { continue }
+        let .Some(cert) = entry.cert else { continue }
+        let .Some(key) = entry.key else { continue }
+        if file_exists(cert) && file_exists(key) { return true }
+    }
+    false
+}
+
+/// Load PEM identities into a TLS 1.3 server. Unknown SNI fails when any host-mapped
+/// identity exists; a lone env/default cert is served for every SNI, matching Rust.
+pub fn load_server(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>) -> tls.TlsServer needs { std.sys.Fs, std.sys.Stdio } fails { LoadError } {
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
+    let store: NameStore = NameStore {}
+    let mapped: u64 = 0
+    for entry in entries {
+        if entry.kind == "acme" || entry.kind == "kubernetes" {
+            std.sys.Stdio.eprintln("tls: skipping ${entry.kind} identity until a later task")
+            continue
+        }
+        if !is_file_entry(entry) {
+            std.sys.Stdio.eprintln("tls: skipping unsupported source ${entry.kind}")
+            continue
+        }
+        if entry.hosts.is_empty() {
+            std.sys.Stdio.eprintln("tls: skipping entry with no hosts")
+            continue
+        }
+        let .Some(cert) = entry.cert else {
+            wipe_identities(move identities)
+            fail LoadError { message: "tls file entry needs cert and key" }
+        }
+        let .Some(key) = entry.key else {
+            wipe_identities(move identities)
+            fail LoadError { message: "tls file entry needs cert and key" }
+        }
+        let names: Vec<str> = normalize_hosts(entry.hosts)
+        warn_uncovered(cert, names) catch {
+            err => {
+                wipe_identities(move identities)
+                fail err
+            },
+        }
+        let identity: tls.ServerIdentity = load_identity(cert, key, names.clone()) catch {
+            err => {
+                wipe_identities(move identities)
+                fail err
+            },
+        }
+        let index: u64 = identities.len()
+        identities.push_linear(move identity)
+        if store.default_index is .None { store.default_index = .Some(index) }
+        for host in names {
+            store.slots.push(HostSlot { host: host.clone(), index })
+            mapped += 1
+        }
+    }
+    if store.default_index is .None {
+        if cert_path is .Some(cert) && key_path is .Some(key) {
+            if file_exists(cert) && file_exists(key) {
+                let identity: tls.ServerIdentity = load_identity(cert, key, []) catch {
+                    err => {
+                        wipe_identities(move identities)
+                        fail err
+                    },
+                }
+                identities.push_linear(move identity)
+                store.default_index = .Some(0)
+            } else {
+                std.sys.Stdio.eprintln("tls: TLS_CERT_PATH/TLS_KEY_PATH set but certificate files are missing")
+            }
+        }
+    }
+    if identities.len() == 0 {
+        wipe_identities(move identities)
+        fail LoadError { message: "no TLS certificates loaded" }
+    }
+    // Host-mapped stores reject unknown SNI. A lone default cert is served for every name.
+    let fallback: Option<u64> = if mapped == 0 { store.default_index } else { .None }
+    let cfg: tls.ServerConfig = tls.ServerConfig {
+        identities: move identities,
+        fallback,
+        alpn: ["http/1.1"],
+    }
+    tls.TlsServer.from_config(move cfg) catch {
+        err => fail LoadError { message: config_error_text(err) },
+    }
+}
+
+/// Load one PEM cert + key, rejecting mismatches and encrypted keys.
+pub fn load_identity(cert_path: str, key_path: str, move names: Vec<str>) -> tls.ServerIdentity needs { std.sys.Fs } fails { LoadError } {
+    let cert_pem: str = read_pem(cert_path)?
+    let key_pem: str = read_pem(key_path)?
+    tls.ServerIdentity.from_pem(std.bytes.of_str(cert_pem), std.bytes.of_str(key_pem), move names) catch {
+        err => fail LoadError { message: "tls $cert_path: ${config_error_text(err)}" },
+    }
+}
+
+priv fn wipe_identities(move identities: Vec<tls.ServerIdentity>) {
+    for identity in move identities { identity.wipe() }
+}
+
+priv fn is_file_entry(entry: bp.config.TlsEntry) -> bool {
+    entry.kind == "file" || entry.kind.is_empty()
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn read_pem(path: str) -> str needs { std.sys.Fs } fails { LoadError } {
+    if !file_exists(path) {
+        fail LoadError { message: "tls file not found: $path" }
+    }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: io_path, kind } => fail LoadError { message: "tls read $io_path: $kind" },
+        std.Malformed { .. } => fail LoadError { message: "tls file is not UTF-8 PEM: $path" },
+    }
+}
+
+priv fn normalize_hosts(hosts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for host in hosts {
+        let name: str = bp.router.normalize_host(host)
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+priv fn warn_uncovered(cert_path: str, hosts: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { LoadError } {
+    let pem: str = read_pem(cert_path)?
+    let names: Vec<str> = leaf_dns_names(pem)
+    if names.is_empty() { return }
+    for host in hosts {
+        if host_covered_by_cert(names, host) { continue }
+        std.sys.Stdio.eprintln("tls: hostname $host is not covered by certificate $cert_path; clients will reject the handshake")
+    }
+}
+
+priv fn host_covered_by_cert(names: Vec<str>, host: str) -> bool {
+    for name in names {
+        if name_covers_host(name, host) { return true }
+    }
+    false
+}
+
+/// DNS names from the leaf certificate SAN (and CN when it looks like a hostname).
+pub fn leaf_dns_names(pem: str) -> Vec<str> {
+    let .Some(der) = first_cert_der(pem) else { return [] }
+    let out: Vec<str> = []
+    scan_dns_names(der.view_of(), mut out)
+    out
+}
+
+priv fn first_cert_der(pem: str) -> Option<std.bytes.Bytes> {
+    let begin: str = "-----BEGIN CERTIFICATE-----"
+    let end: str = "-----END CERTIFICATE-----"
+    let start: u64 = (try pem.find(begin)).ok() ?? return .None
+    let body_at: u64 = start + begin.len()
+    let stop: u64 = (try pem.find_from(end, body_at)).ok() ?? return .None
+    let b64: str = pem[body_at..stop].clone().replace("\n", "").replace("\r", "").replace(" ", "")
+    let der: buf<u8> = std.buf.new<u8>()
+    std.enc.base64_decode(std.bytes.of_str(b64), std.enc.Base64.Standard, mut der) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(std.bytes.Bytes.from_vec(Vec { items: der }))
+}
+
+priv fn scan_dns_names(der: [u8], mut out: Vec<str>) {
+    // Collect IA5 dNSName values (tag 0x82) that look like hostnames.
+    let i: u64 = 0
+    while i + 2 < der.len() {
+        if der[i] == 0x82 {
+            let len: u64 = der[i + 1].to_u64()
+            if len > 0 && len < 254 && i + 2 + len <= der.len() {
+                let slice: [u8] = der[i + 2..i + 2 + len]
+                if (try std.text.from_utf8_slice(slice)).ok() is .Some(name) {
+                    let host: str = std.text.ascii_lower_str(name)
+                    if looks_dns(host) && !out.contains(host) { out.push(host) }
+                }
+                i += 2 + len
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn looks_dns(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 { return false }
+    if name.starts_with("*.") { return name.len() > 3 }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn config_error_text(err: tls.ServerConfigError) -> str {
+    match err {
+        .EmptyChain => "empty certificate chain",
+        .ChainTooLarge => "certificate chain too large",
+        .BadPem => "invalid PEM",
+        .EncryptedKey => "encrypted private keys are rejected",
+        .UnsupportedKey => "unsupported private key",
+        .KeyMismatch => "certificate and private key do not match",
+        .BadChain { .. } => "invalid certificate chain",
+        .BadFallback => "invalid TLS fallback identity",
+        .BadName => "invalid TLS DNS name",
+    }
+}

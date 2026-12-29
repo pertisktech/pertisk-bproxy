@@ -1,0 +1,246 @@
+namespace bp.metrics
+
+/// Default in-memory ring size, matching the Rust proxy.
+pub const RING_CAP: u64 = 10_000
+
+/// Prometheus counters kept by the data plane.
+@derive(Copy)
+pub struct Counters {
+    pub http_requests_total: u64 = 0,
+    pub https_requests_total: u64 = 0,
+    pub h2_requests_total: u64 = 0,
+    pub h3_requests_total: u64 = 0,
+    pub upstream_errors_total: u64 = 0,
+    pub bytes_sent_total: u64 = 0,
+    pub bytes_received_total: u64 = 0,
+    pub active_connections: u64 = 0,
+}
+
+/// One admin Logs-page entry.
+pub struct LogEntry {
+    pub timestamp: str,
+    pub level: str,
+    pub host: Option<str> = .None,
+    pub path: Option<str> = .None,
+    pub upstream: Option<str> = .None,
+    pub status: Option<u16> = .None,
+    pub duration_ms: Option<u64> = .None,
+    pub message: str = "",
+    pub entry_type: str = "response",
+    pub protocol: Option<str> = .None,
+    pub encoding: Option<str> = .None,
+    pub method: Option<str> = .None,
+}
+
+/// Fixed-capacity ring of recent log entries.
+pub struct Ring {
+    pub entries: Vec<LogEntry> = [],
+    pub cap: u64 = 10_000,
+}
+
+/// One in-flight request waiting for status and byte counts.
+pub struct Observation {
+    pub host: str,
+    pub path: str,
+    pub method: str,
+    pub client: str,
+    pub upstream: str,
+    pub start_ns: u64,
+    pub https: bool = false,
+    pub probe: bool = false,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+    pub status: u16 = 0,
+}
+
+/// Prometheus metrics, access logs, and the in-process ring.
+pub fn ready() -> bool {
+    true
+}
+
+/// Empty ring with the Rust default capacity.
+pub fn Ring.new() -> Ring {
+    Ring { entries: [], cap: RING_CAP }
+}
+
+/// Append `entry`, dropping the oldest when the ring is full.
+pub fn Ring.push(mut ring: Ring, move entry: LogEntry) {
+    if ring.entries.len() >= ring.cap && ring.cap > 0 {
+        drop_oldest(mut ring)
+    }
+    ring.entries.push(move entry)
+}
+
+/// Newest `limit` entries, oldest first, matching `/api/logs` order after reverse-chrono UIs.
+pub fn Ring.recent(ring: Ring, limit: u64) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    if ring.entries.is_empty() || limit == 0 { return out }
+    let start: u64 = if ring.entries.len() > limit { ring.entries.len() - limit } else { 0 }
+    let i: u64 = start
+    while i < ring.entries.len() {
+        if ring.entries.get_cloned(i) is .Some(entry) {
+            out.push(clone_entry(entry))
+        }
+        i += 1
+    }
+    out
+}
+
+/// JSON array with the admin Logs page field names.
+pub fn Ring.to_json(ring: Ring, limit: u64) -> str {
+    let items: Vec<LogEntry> = ring.recent(limit)
+    let out: str = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push(",") }
+        if items.get_view(i) is .Some(entry) {
+            out.push(entry_json(entry))
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+/// Prometheus text exposition for the `pertisk_*` series.
+pub fn prometheus_text(c: Counters) -> str {
+    let out: str = ""
+    push_counter(mut out, "pertisk_http_requests_total", "Total number of HTTP requests processed", c.http_requests_total)
+    push_counter(mut out, "pertisk_https_requests_total", "Total number of HTTPS requests processed", c.https_requests_total)
+    push_counter(mut out, "pertisk_h3_requests_total", "Total number of HTTP/3 (QUIC) requests processed", c.h3_requests_total)
+    push_counter(mut out, "pertisk_h2_requests_total", "Total number of HTTP/2 requests processed", c.h2_requests_total)
+    out.push("# HELP pertisk_h3_vs_h2_ratio Ratio of HTTP/3 requests to HTTP/2 requests\n")
+    out.push("# TYPE pertisk_h3_vs_h2_ratio gauge\n")
+    out.push("pertisk_h3_vs_h2_ratio 0\n")
+    push_counter(mut out, "pertisk_grpc_requests_total", "Total number of gRPC requests processed", 0)
+    push_counter(mut out, "pertisk_upstream_errors_total", "Total number of upstream errors", c.upstream_errors_total)
+    out.push("# HELP pertisk_active_connections Current number of active connections\n")
+    out.push("# TYPE pertisk_active_connections gauge\n")
+    out.push("pertisk_active_connections ${c.active_connections}\n")
+    push_counter(mut out, "pertisk_bytes_sent_total", "Total number of bytes sent to clients", c.bytes_sent_total)
+    push_counter(mut out, "pertisk_bytes_received_total", "Total number of bytes received from clients", c.bytes_received_total)
+    out
+}
+
+/// Access-log line: time, client IP, host, method, path, status, bytes, duration, upstream.
+pub fn access_line(obs: Observation, duration_ms: u64) -> str needs { std.sys.Clock } {
+    let ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    "$ts ${obs.client} ${obs.host} ${obs.method} ${obs.path} ${obs.status} ${obs.bytes_out} ${duration_ms}ms ${obs.upstream}"
+}
+
+/// Response log entry for the admin ring.
+pub fn response_entry(obs: Observation, duration_ms: u64) -> LogEntry needs { std.sys.Clock } {
+    let level: str = if obs.status >= 500 { "error" } else if obs.status >= 400 { "warn" } else { "info" }
+    LogEntry {
+        timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+        level,
+        host: .Some(obs.host.clone()),
+        path: .Some(obs.path.clone()),
+        upstream: .Some(obs.upstream.clone()),
+        status: .Some(obs.status),
+        duration_ms: .Some(duration_ms),
+        message: "",
+        entry_type: "response",
+        protocol: .Some(if obs.https { "https" } else { "http/1.1" }),
+        encoding: .None,
+        method: .Some(obs.method.clone()),
+    }
+}
+
+/// Structured process log on stdout.
+pub fn process_log(level: str, message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.write_out("ts=$ts level=$level msg=$message\n") catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("process log failed on $path: $kind"),
+    }
+}
+
+priv fn drop_oldest(mut ring: Ring) {
+    let kept: Vec<LogEntry> = []
+    let i: u64 = 1
+    while i < ring.entries.len() {
+        if ring.entries.get_cloned(i) is .Some(entry) {
+            kept.push(clone_entry(entry))
+        }
+        i += 1
+    }
+    ring.entries = move kept
+}
+
+priv fn clone_entry(entry: LogEntry) -> LogEntry {
+    LogEntry {
+        timestamp: entry.timestamp.clone(),
+        level: entry.level.clone(),
+        host: entry.host.clone(),
+        path: entry.path.clone(),
+        upstream: entry.upstream.clone(),
+        status: entry.status,
+        duration_ms: entry.duration_ms,
+        message: entry.message.clone(),
+        entry_type: entry.entry_type.clone(),
+        protocol: entry.protocol.clone(),
+        encoding: entry.encoding.clone(),
+        method: entry.method.clone(),
+    }
+}
+
+priv fn entry_json(entry: LogEntry) -> str {
+    let out: str = "{"
+    push_json_str(mut out, "timestamp", entry.timestamp, false)
+    push_json_str(mut out, "level", entry.level, true)
+    push_json_opt_str(mut out, "host", entry.host)
+    push_json_opt_str(mut out, "path", entry.path)
+    push_json_opt_str(mut out, "upstream", entry.upstream)
+    push_json_opt_u64(mut out, "status", opt_u16(entry.status))
+    push_json_opt_u64(mut out, "duration_ms", entry.duration_ms)
+    push_json_str(mut out, "message", entry.message, true)
+    push_json_str(mut out, "type", entry.entry_type, true)
+    if entry.protocol is .Some(proto) {
+        push_json_str(mut out, "protocol", proto, true)
+    }
+    if entry.encoding is .Some(enc) {
+        push_json_str(mut out, "encoding", enc, true)
+    }
+    if entry.method is .Some(method) {
+        push_json_str(mut out, "method", method, true)
+    }
+    out.push("}")
+    out
+}
+
+priv fn opt_u16(v: Option<u16>) -> Option<u64> {
+    let .Some(n) = v else { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn push_json_str(mut out: str, key: str, value: str, comma: bool) {
+    if comma { out.push(",") }
+    out.push("\"$key\":")
+    out.push(std.json.encode(value))
+}
+
+priv fn push_json_opt_str(mut out: str, key: str, value: Option<str>) {
+    out.push(",")
+    out.push("\"$key\":")
+    if value is .Some(s) {
+        out.push(std.json.encode(s))
+    } else {
+        out.push("null")
+    }
+}
+
+priv fn push_json_opt_u64(mut out: str, key: str, value: Option<u64>) {
+    out.push(",")
+    out.push("\"$key\":")
+    if value is .Some(n) {
+        std.text.push_u64(mut out, n)
+    } else {
+        out.push("null")
+    }
+}
+
+priv fn push_counter(mut out: str, name: str, help: str, value: u64) {
+    out.push("# HELP $name $help\n")
+    out.push("# TYPE $name counter\n")
+    out.push("$name $value\n")
+}

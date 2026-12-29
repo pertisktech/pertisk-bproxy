@@ -1,0 +1,181 @@
+namespace bp.store
+
+fn testdata(name: str) -> str needs { std.sys.Fs } {
+    let local: str = "testdata/$name"
+    if (try std.sys.Fs.exists(local)).ok() ?? false { return local }
+    "pkg/store/testdata/$name"
+}
+
+test "store package loads" {
+    assert ready()
+}
+
+test "empty db seeds schema admin and settings" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: Store = Store.open(path)?
+            defer Store.close(move store)
+            let hash: Option<str> = store.get_user_password_hash(DEFAULT_ADMIN_USERNAME)?
+            assert hash is .Some(h) && h == DEFAULT_ADMIN_HASH
+            assert store.get_current_config()? is .None
+        }
+        assert store_count(path, "smtp_settings")?
+        assert store_count(path, "s3_settings")?
+        assert store_count(path, "logging_settings")?
+    }
+}
+
+priv fn store_count(path: str, table: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM $table WHERE id = 1")?
+    row_i64(rows, 0, 0) == 1
+}
+
+test "save and reload current config json" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let json: str = "{\"sites\":[],\"http_addr\":\"127.0.0.1:18080\"}"
+        let loaded: Option<str> = {
+            let store: Store = Store.open(path)?
+            defer Store.close(move store)
+            store.save_current_config(json)?
+            store.get_current_config()?
+        }
+        assert loaded is .Some(value) && value == json
+        let db: bsqlite.Database = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let rows: bsqlite.RowSet = db.query("SELECT value FROM proxy_config WHERE key = 'current'")?
+        assert row_text(rows, 0, 0) == json
+    }
+}
+
+test "legacy sites key migrates to current" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let store: Store = Store.open(path)?
+        defer Store.close(move store)
+        store.save_config_json("sites", "{\"legacy\":true}")?
+        let loaded: Option<str> = store.get_current_config()?
+        let current: Option<str> = store.get_config_json(PROXY_CONFIG_KEY)?
+        assert loaded is .Some(value) && value == "{\"legacy\":true}"
+        assert current is .Some(saved) && saved == "{\"legacy\":true}"
+    }
+}
+
+test "sessions honor expiry" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let store: Store = Store.open(path)?
+        defer Store.close(move store)
+        store.insert_session("live", "admin", "2099-01-01T00:00:00Z")?
+        store.insert_session("dead", "admin", "2000-01-01T00:00:00Z")?
+        let live: Option<SessionRow> = store.get_session("live")?
+        let dead: Option<SessionRow> = store.get_session("dead")?
+        let active: Vec<SessionRow> = store.load_active_sessions()?
+        assert live is .Some(row) && row.username == "admin"
+        assert dead is .None
+        assert active.len() == 1
+        assert active[0].token == "live"
+    }
+}
+
+test "certificates write pem files next to the db" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let store: Store = Store.open(path)?
+        defer Store.close(move store)
+        let id: str = store.add_certificate(["app.example.com"], "CERT", "KEY", "uploaded")?
+        let rows: Vec<CertificateRow> = store.list_certificates()?
+        let pem: str = std.sys.Fs.read_text(std.path.join(certs_dir(path), "$id.pem"))?
+        let key: str = std.sys.Fs.read_text(std.path.join(certs_dir(path), "$id.key"))?
+        let deleted: bool = store.delete_certificate(id)?
+        let gone: bool = (try std.sys.Fs.exists(std.path.join(certs_dir(path), "$id.pem"))).ok() ?? true
+        assert rows.len() == 1
+        assert rows[0].hosts[0] == "app.example.com"
+        assert pem == "CERT"
+        assert key == "KEY"
+        assert deleted
+        assert !gone
+    }
+}
+
+test "runtime env allowlist round trip" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let store: Store = Store.open(path)?
+        defer Store.close(move store)
+        let input: Map<str, str> = Map.new()
+        input.insert("PERTISK_PROXY_MODE", " PERFORMANCE ")
+        input.insert("PERTISK_WORKER_THREADS", "4")
+        input.insert("PERTISK_PINGORA_THREADS", "-1")
+        input.insert("PERTISK_NOT_ALLOWED", "x")
+        store.save_runtime_env_overrides(input)?
+        let loaded: Map<str, str> = store.get_runtime_env_overrides()?
+        assert loaded.lookup("PERTISK_PROXY_MODE") is .Some(mode) && mode == "performance"
+        assert loaded.lookup("PERTISK_WORKER_THREADS") is .Some(n) && n == "4"
+        assert loaded.lookup("PERTISK_PINGORA_THREADS") is .None
+        assert loaded.lookup("PERTISK_NOT_ALLOWED") is .None
+    }
+}
+
+test "parse overrides json filters unknown keys" {
+    let parsed: Map<str, str> = parse_overrides_json("{\"PERTISK_PROXY_MODE\":\" performance \",\"PERTISK_WORKER_THREADS\":\"\",\"PERTISK_NOT_ALLOWED\":\"value\"}")
+    assert parsed.len() == 1
+    assert parsed.lookup("PERTISK_PROXY_MODE") is .Some(mode) && mode == "performance"
+    assert parse_overrides_json("not valid json").is_empty()
+}
+
+test "opens a rusqlite fixture and reads current config" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        drop_copy(std.sys.Fs.copy_file(testdata("rust-proxy.sqlite"), path)?)
+        let json: Option<str> = {
+            let store: Store = Store.open(path)?
+            defer Store.close(move store)
+            let hash: Option<str> = store.get_user_password_hash("admin")?
+            assert hash is .Some(h) && h.starts_with("$$2")
+            store.get_current_config()?
+        }
+        assert json is .Some(value) && value.contains("fixture.example.com")
+        assert store_count(path, "logging_settings")?
+    }
+}
+
+test "opens a copy of the live Rust proxy sqlite when present" {
+    provide { std.sys.Host } {
+        let src: str = "/Users/dotnetnat/projects/pertisk-tech/pertisk-proxy/data/proxy.sqlite"
+        if !((try std.sys.Fs.exists(src)).ok() ?? false) { return }
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store-rust")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        drop_copy(std.sys.Fs.copy_file(src, path)?)
+        let store: Store = Store.open(path)?
+        defer Store.close(move store)
+        let json: Option<str> = store.get_current_config()?
+        let .Some(value) = json else {
+            assert false
+            return
+        }
+        assert value.contains("http_addr")
+        store.save_current_config(value)?
+        assert store.get_current_config()? is .Some(saved) && saved.contains("http_addr")
+    }
+}
+
+priv fn drop_copy(_n: u64) {}

@@ -1,0 +1,50 @@
+namespace bp.metrics
+
+test "metrics package loads" {
+    assert ready()
+}
+
+test "prometheus text includes request counters" {
+    let text: str = prometheus_text(Counters { http_requests_total: 3, bytes_sent_total: 12 })
+    assert text.contains("pertisk_http_requests_total 3")
+    assert text.contains("pertisk_https_requests_total 0")
+    assert text.contains("pertisk_upstream_errors_total 0")
+    assert text.contains("pertisk_bytes_sent_total 12")
+}
+
+test "ring keeps newest entries and json uses admin fields" {
+    let ring: Ring = Ring { entries: [], cap: 2 }
+    ring.push(LogEntry { timestamp: "t1", level: "info", host: .Some("a.example"), path: .Some("/"), status: .Some(200), method: .Some("GET") })
+    ring.push(LogEntry { timestamp: "t2", level: "info", host: .Some("a.example"), path: .Some("/x"), status: .Some(200), method: .Some("GET") })
+    ring.push(LogEntry { timestamp: "t3", level: "warn", host: .Some("a.example"), path: .Some("/y"), status: .Some(404), method: .Some("GET") })
+    assert ring.entries.len() == 2
+    let json: str = ring.to_json(10)
+    assert json.contains("\"type\":\"response\"")
+    assert json.contains("\"path\":\"/x\"")
+    assert json.contains("\"path\":\"/y\"")
+    assert !json.contains("\"path\":\"/\"")
+}
+
+test "access line includes operator fields" {
+    provide { std.sys.Host } {
+        let obs: Observation = Observation {
+            host: "app.example.com",
+            path: "/api/x",
+            method: "GET",
+            client: "127.0.0.1",
+            upstream: "127.0.0.1:18081",
+            start_ns: 0,
+            status: 200,
+            bytes_out: 42,
+        }
+        let line: str = access_line(obs, 7)
+        assert line.contains("127.0.0.1")
+        assert line.contains("app.example.com")
+        assert line.contains("GET")
+        assert line.contains("/api/x")
+        assert line.contains("200")
+        assert line.contains("42")
+        assert line.contains("7ms")
+        assert line.contains("127.0.0.1:18081")
+    }
+}

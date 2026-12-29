@@ -1,0 +1,6 @@
+namespace bp.k8s
+
+/// Kubernetes Ingress and Gateway API watch.
+pub fn ready() -> bool {
+    true
+}

@@ -1,0 +1,5 @@
+routes:
+  - host: files.example.com
+    path: /
+    path_type: prefix
+    upstream: file:///tmp/www

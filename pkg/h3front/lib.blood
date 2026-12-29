@@ -1,0 +1,6 @@
+namespace bp.h3front
+
+/// HTTP/3 listener.
+pub fn ready() -> bool {
+    true
+}

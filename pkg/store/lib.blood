@@ -1,0 +1,404 @@
+namespace bp.store
+
+/// Default admin username seeded on an empty user table.
+pub const DEFAULT_ADMIN_USERNAME: str = "admin"
+
+/// Default admin password seeded on an empty user table.
+pub const DEFAULT_ADMIN_PASSWORD: str = "admin"
+
+/// bcrypt `$2y$12$` hash of `admin`, compatible with the Rust verifier.
+pub const DEFAULT_ADMIN_HASH: str = "$$2y$$12$$cCSg7tucTSXmsq6U2ALJ.e1n6cpbgojSvuZxthMgtLgRsOw7rhFBy"
+
+/// `proxy_config` key for the live site/backend JSON.
+pub const PROXY_CONFIG_KEY: str = "current"
+
+/// `proxy_config` key for admin runtime env overrides.
+pub const RUNTIME_ENV_KEY: str = "runtime_env"
+
+/// Why a store operation failed.
+@derive(Show)
+pub struct Error {
+    pub message: str,
+}
+
+/// One certificate row, including PEM material.
+pub struct CertificateRow {
+    pub id: str,
+    pub hosts: Vec<str> = [],
+    pub source_type: str,
+    pub created_at: str,
+    pub expires_at: Option<str> = .None,
+    pub cert_pem: str = "",
+    pub key_pem: str = "",
+}
+
+/// One unexpired admin session.
+pub struct SessionRow {
+    pub token: str,
+    pub username: str,
+    pub expires_at: str,
+}
+
+/// SQLite admin store compatible with the Rust `proxy.sqlite` file.
+pub linear struct Store {
+    path: str,
+    db: bsqlite.Database,
+}
+
+/// Admin SQLite store.
+pub fn ready() -> bool {
+    true
+}
+
+/// Directory that holds `certs/` next to the SQLite file.
+pub fn data_dir(path: str) -> str {
+    (try std.path.parent(path)).ok() ?? "."
+}
+
+/// Directory of PEM files next to the SQLite file.
+pub fn certs_dir(path: str) -> str {
+    std.path.join(data_dir(path), "certs")
+}
+
+/// Open or create `path`, apply schema, and seed the default admin user.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let parent: str = data_dir(path)
+    if parent != "." && parent != "" {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail Error { message: "create db dir failed" },
+        }
+    }
+    let db: bsqlite.Database = match (try bsqlite.Database.open_rw(path)) {
+        .Ok(opened) => opened,
+        .Err(err) => fail Error { message: "open sqlite failed: $err" },
+    }
+    init_opened(Store { path: path.clone(), db })?
+}
+
+/// Close the SQLite handle.
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { path: _, db } = store
+    bsqlite.Database.close(move db)
+}
+
+/// Filesystem path of this store.
+pub fn Store.path(store: Store) -> str {
+    store.path.clone()
+}
+
+/// Read one `proxy_config` JSON value.
+pub fn Store.get_config_json(mut store: Store, key: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows: bsqlite.RowSet = query(mut store.db, "SELECT value FROM proxy_config WHERE key = ?", [bsqlite.OwnedVal.text(key)])?
+    if rows.is_empty() { return .None }
+    .Some(row_text(rows, 0, 0))
+}
+
+/// Insert or replace one `proxy_config` JSON value.
+pub fn Store.save_config_json(mut store: Store, key: str, value: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    drop_changes(exec_params(
+        mut store.db,
+        "INSERT INTO proxy_config (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value), bsqlite.OwnedVal.text(now_rfc3339())],
+    )?)
+}
+
+/// Current proxy config JSON, falling back to the legacy `sites` key.
+pub fn Store.get_current_config(mut store: Store) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if store.get_config_json(PROXY_CONFIG_KEY)? is .Some(json) {
+        return .Some(json)
+    }
+    let .Some(legacy) = store.get_config_json("sites")? else { return .None }
+    store.save_config_json(PROXY_CONFIG_KEY, legacy)?
+    .Some(legacy)
+}
+
+/// Persist the current proxy config JSON.
+pub fn Store.save_current_config(mut store: Store, json: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    store.save_config_json(PROXY_CONFIG_KEY, json)?
+}
+
+/// bcrypt hash for `username`, if the user exists.
+pub fn Store.get_user_password_hash(mut store: Store, username: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows: bsqlite.RowSet = query(mut store.db, "SELECT password_hash FROM users WHERE username = ?", [bsqlite.OwnedVal.text(username)])?
+    if rows.is_empty() { return .None }
+    .Some(row_text(rows, 0, 0))
+}
+
+/// Insert or replace a session token.
+pub fn Store.insert_session(mut store: Store, token: str, username: str, expires_at: str) needs { std.sys.Fs } fails { Error } {
+    drop_changes(exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO sessions (token, username, expires_at) VALUES (?, ?, ?)",
+        [bsqlite.OwnedVal.text(token), bsqlite.OwnedVal.text(username), bsqlite.OwnedVal.text(expires_at)],
+    )?)
+}
+
+/// Load a session that has not expired.
+pub fn Store.get_session(mut store: Store, token: str) -> Option<SessionRow> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let rows: bsqlite.RowSet = query(
+        mut store.db,
+        "SELECT username, expires_at FROM sessions WHERE token = ? AND expires_at > ?",
+        [bsqlite.OwnedVal.text(token), bsqlite.OwnedVal.text(now_rfc3339())],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(SessionRow { token: token.clone(), username: row_text(rows, 0, 0), expires_at: row_text(rows, 0, 1) })
+}
+
+/// Unexpired sessions.
+pub fn Store.load_active_sessions(mut store: Store) -> Vec<SessionRow> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let rows: bsqlite.RowSet = query(mut store.db, "SELECT token, username, expires_at FROM sessions WHERE expires_at > ?", [bsqlite.OwnedVal.text(now_rfc3339())])?
+    let out: Vec<SessionRow> = []
+    for i in 0..rows.len() {
+        out.push(SessionRow { token: row_text(rows, i, 0), username: row_text(rows, i, 1), expires_at: row_text(rows, i, 2) })
+    }
+    out
+}
+
+/// Allowlisted runtime env overrides stored under `runtime_env`.
+pub fn Store.get_runtime_env_overrides(mut store: Store) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let .Some(json) = store.get_config_json(RUNTIME_ENV_KEY)? else { return Map.new() }
+    parse_overrides_json(json)
+}
+
+/// Persist sanitized runtime env overrides.
+pub fn Store.save_runtime_env_overrides(mut store: Store, overrides: Map<str, str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    store.save_config_json(RUNTIME_ENV_KEY, std.json.encode(sanitize_overrides(overrides)))?
+}
+
+/// Insert a certificate row and write `{id}.pem` / `{id}.key` under `certs/`.
+pub fn Store.add_certificate(mut store: Store, hosts: Vec<str>, cert_pem: str, key_pem: str, source_type: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id: str = match (try std.Uuid.v4()) {
+        .Ok(uuid) => uuid.text(),
+        .Err(_) => fail Error { message: "certificate id failed" },
+    }
+    drop_changes(exec_params(
+        mut store.db,
+        "INSERT INTO certificates (id, hosts, cert_pem, key_pem, source_type, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(std.json.encode(hosts)),
+            bsqlite.OwnedVal.text(cert_pem),
+            bsqlite.OwnedVal.text(key_pem),
+            bsqlite.OwnedVal.text(source_type),
+            bsqlite.OwnedVal.text(now_rfc3339()),
+        ],
+    )?)
+    write_cert_files(store.path, id, cert_pem, key_pem)?
+    id
+}
+
+/// Certificate rows plus PEM material.
+pub fn Store.list_certificates(mut store: Store) -> Vec<CertificateRow> needs { std.sys.Fs } fails { Error } {
+    let none: [bsqlite.OwnedVal] = []
+    let rows: bsqlite.RowSet = query(mut store.db, "SELECT id, hosts, source_type, created_at, expires_at, cert_pem, key_pem FROM certificates ORDER BY created_at", none)?
+    let out: Vec<CertificateRow> = []
+    for i in 0..rows.len() {
+        out.push(CertificateRow {
+            id: row_text(rows, i, 0),
+            hosts: parse_hosts(row_text(rows, i, 1)),
+            source_type: row_text(rows, i, 2),
+            created_at: row_text(rows, i, 3),
+            expires_at: row_opt_text(rows, i, 4),
+            cert_pem: row_text(rows, i, 5),
+            key_pem: row_text(rows, i, 6),
+        })
+    }
+    out
+}
+
+/// Delete a certificate row and its PEM files.
+pub fn Store.delete_certificate(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n: i64 = exec_params(mut store.db, "DELETE FROM certificates WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    remove_cert_files(store.path, id)
+    n > 0
+}
+
+/// True when `key` is on the admin Environment allowlist.
+pub fn is_editable_key(key: str) -> bool {
+    key == "PERTISK_PROXY_MODE"
+        || key == "PERTISK_WORKER_THREADS"
+        || key == "PERTISK_PINGORA_THREADS"
+        || key == "PERTISK_H3_WORKER_THREADS"
+        || key == "PERTISK_PINGORA_LISTENER_TASKS"
+        || key == "PERTISK_TCP_LISTEN_BACKLOG"
+        || key == "PERTISK_TCP_KEEPALIVE"
+        || key == "PERTISK_TCP_KEEPALIVE_IDLE_SECS"
+        || key == "PERTISK_TCP_KEEPALIVE_INTERVAL_SECS"
+        || key == "PERTISK_TCP_KEEPALIVE_COUNT"
+        || key == "PERTISK_H3_UPSTREAM_POOL_MAX_IDLE"
+        || key == "PERTISK_H3_UPSTREAM_POOL_IDLE_TIMEOUT_SECS"
+        || key == "PERTISK_H3_UPSTREAM_TCP_KEEPALIVE_SECS"
+        || key == "PERTISK_HTTP3_MAX_STREAMS"
+        || key == "PERTISK_HTTP3_STREAM_RECEIVE_WINDOW"
+        || key == "PERTISK_HTTP3_CONN_RECEIVE_WINDOW"
+        || key == "PERTISK_HTTP3_CC_ALGORITHM"
+}
+
+/// Parse and filter a runtime-env JSON object.
+pub fn parse_overrides_json(json: str) -> Map<str, str> {
+    let raw: Map<str, str> = std.json.decode(json) catch {
+        std.json.Bad { .. } => return Map.new(),
+    }
+    let out: Map<str, str> = Map.new()
+    for key in raw.keys_view() {
+        if raw.lookup(key) is .Some(value) {
+            let trimmed: str = value.trim()
+            if trimmed.is_empty() { continue }
+            if !is_editable_key(key) { continue }
+            out.insert(key.clone(), trimmed)
+        }
+    }
+    out
+}
+
+/// Drop unknown, empty, or invalid override values.
+pub fn sanitize_overrides(input: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for key in input.keys_view() {
+        if input.lookup(key) is .Some(raw) {
+            let value: str = raw.trim()
+            if value.is_empty() { continue }
+            if !is_editable_key(key) { continue }
+            if !override_ok(key, value) { continue }
+            out.insert(key.clone(), normalize_override(key, value))
+        }
+    }
+    out
+}
+
+priv fn init_opened(move store: Store) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let opened: Store = store
+    match (try init_schema(mut opened.db)) {
+        .Ok(_) => (),
+        .Err(err) => {
+            Store.close(move opened)
+            fail Error { message: "init schema failed: $err" }
+        },
+    }
+    match (try seed_admin_user(mut opened.db)) {
+        .Ok(_) => opened,
+        .Err(err) => {
+            Store.close(move opened)
+            fail Error { message: "seed admin failed: $err" }
+        },
+    }
+}
+
+priv fn seed_admin_user(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let rows: bsqlite.RowSet = match (try db.query("SELECT COUNT(*) FROM users")) {
+        .Ok(found) => found,
+        .Err(err) => fail Error { message: "count users failed: $err" },
+    }
+    if row_i64(rows, 0, 0) > 0 { return }
+    let id: str = match (try std.Uuid.v4()) {
+        .Ok(uuid) => uuid.text(),
+        .Err(_) => fail Error { message: "admin id failed" },
+    }
+    drop_changes(match (try db.exec_params(
+        "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+        [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(DEFAULT_ADMIN_USERNAME), bsqlite.OwnedVal.text(DEFAULT_ADMIN_HASH), bsqlite.OwnedVal.text(now_rfc3339())],
+    )) {
+        .Ok(n) => n,
+        .Err(err) => fail Error { message: "seed admin insert failed: $err" },
+    })
+}
+
+priv fn write_cert_files(db_path: str, id: str, cert_pem: str, key_pem: str) needs { std.sys.Fs } fails { Error } {
+    let dir: str = certs_dir(db_path)
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Error { message: "create certs dir failed" },
+    }
+    std.sys.Fs.write(std.path.join(dir, "$id.pem"), std.bytes.of_str(cert_pem)) catch {
+        std.sys.IoError { .. } => fail Error { message: "write cert pem failed" },
+    }
+    std.sys.Fs.write(std.path.join(dir, "$id.key"), std.bytes.of_str(key_pem)) catch {
+        std.sys.IoError { .. } => fail Error { message: "write cert key failed" },
+    }
+}
+
+priv fn remove_cert_files(db_path: str, id: str) needs { std.sys.Fs } {
+    let dir: str = certs_dir(db_path)
+    drop_io(try std.sys.Fs.remove(std.path.join(dir, "$id.pem")))
+    drop_io(try std.sys.Fs.remove(std.path.join(dir, "$id.key")))
+}
+
+priv fn parse_hosts(raw: str) -> Vec<str> {
+    std.json.decode(raw) catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+priv fn override_ok(key: str, value: str) -> bool {
+    if key == "PERTISK_PROXY_MODE" {
+        return eq_opt(value, "auto") || eq_opt(value, "standard") || eq_opt(value, "performance")
+    }
+    if key == "PERTISK_TCP_KEEPALIVE" {
+        return value == "1" || value == "0"
+    }
+    if key == "PERTISK_HTTP3_CC_ALGORITHM" {
+        return eq_opt(value, "bbr") || eq_opt(value, "cubic") || eq_opt(value, "reno")
+    }
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return false,
+    }
+    true
+}
+
+priv fn normalize_override(key: str, value: str) -> str {
+    if key == "PERTISK_PROXY_MODE" {
+        if eq_opt(value, "auto") { return "auto" }
+        if eq_opt(value, "standard") { return "standard" }
+        if eq_opt(value, "performance") { return "performance" }
+    }
+    if key == "PERTISK_HTTP3_CC_ALGORITHM" {
+        if eq_opt(value, "bbr") { return "bbr" }
+        if eq_opt(value, "cubic") { return "cubic" }
+        if eq_opt(value, "reno") { return "reno" }
+    }
+    value.clone()
+}
+
+priv fn eq_opt(value: str, opt: str) -> bool {
+    std.text.eq_ignore_ascii_case(value, opt)
+}
+
+priv fn query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    match (try db.query_params(sql, params)) {
+        .Ok(rows) => rows,
+        .Err(err) => fail Error { message: "sqlite query failed: $err" },
+    }
+}
+
+priv fn exec_params(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    match (try db.exec_params(sql, params)) {
+        .Ok(n) => n,
+        .Err(err) => fail Error { message: "sqlite exec failed: $err" },
+    }
+}
+
+pub fn row_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(view) = rows.cell(row, col) else { return "" }
+    view.as_str() ?? ""
+}
+
+priv fn row_opt_text(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(view) = rows.cell(row, col) else { return .None }
+    if view.is_null() { return .None }
+    let text: str = view.as_str() ?? ""
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn row_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(view) = rows.cell(row, col) else { return 0 }
+    view.as_i64() ?? 0
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn drop_outcome(_outcome: bsqlite.Outcome) {}
+
+pub fn drop_changes(_n: i64) {}
+
+priv fn drop_io(_result: Result<(), std.sys.IoError>) {}

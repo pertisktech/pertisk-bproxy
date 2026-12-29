@@ -1,0 +1,10 @@
+sites:
+  - host: rr.example.com
+    backend: pool
+    routes: []
+backends:
+  - name: pool
+    algorithm: round-robin
+    upstreams:
+      - addr: http://127.0.0.1:18081
+      - addr: http://127.0.0.1:18082

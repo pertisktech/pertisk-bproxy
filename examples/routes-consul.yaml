@@ -1,0 +1,10 @@
+sites:
+  - host: consul.example.com
+    backend: web
+    routes: []
+backends:
+  - name: web
+    upstreams:
+      - addr: consul://web
+consul:
+  address: http://127.0.0.1:18500

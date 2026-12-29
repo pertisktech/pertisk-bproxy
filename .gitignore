@@ -1,0 +1,15 @@
+.blood/
+target/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bproxy
+/apps/proxy/bproxy
+admin/node_modules/
+admin/dist/
+.DS_Store
+*.profdata

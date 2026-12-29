@@ -1,0 +1,5 @@
+namespace bp.edge
+
+test "edge package loads" {
+    assert ready()
+}

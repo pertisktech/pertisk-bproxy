@@ -1,0 +1,374 @@
+namespace bp.proxy
+
+/// One upgraded origin socket waiting for the matching client detach.
+pub struct PendingWs {
+    pub origin_raw: i32,
+    pub leftover: Vec<u8> = [],
+}
+
+/// Mutable process state shared by the Exchange engine and the routes watcher.
+pub struct LiveState {
+    pub table: bp.router.RouteTable,
+    pub path: str,
+    pub watch: bool = true,
+    pub modified_ns: i64 = 0,
+    pub pending: Map<u64, PendingWs> = Map.new(),
+    pub consul: Option<bp.config.ConsulConfig> = .None,
+    pub consul_live: Map<str, Vec<bp.upstream.Endpoint>> = Map.new(),
+    pub consul_rr: Map<str, u64> = Map.new(),
+    pub rr: Map<str, u64> = Map.new(),
+    pub health: Map<str, bool> = Map.new(),
+    pub health_at: Map<str, u64> = Map.new(),
+    pub probes: Map<str, bp.upstream.TlsProbe> = Map.new(),
+    pub last_consul_ns: u64 = 0,
+    pub metrics: bp.metrics.Counters = bp.metrics.Counters {},
+    pub logs: bp.metrics.Ring = bp.metrics.Ring { entries: [], cap: 10_000 },
+    pub pending_obs: Map<u64, bp.metrics.Observation> = Map.new(),
+}
+
+/// Portable splice job: raw fds plus unread prefix bytes from each side.
+pub struct SpliceJob {
+    pub client_raw: i32,
+    pub origin_raw: i32,
+    pub client_pre: Vec<u8> = [],
+    pub origin_pre: Vec<u8> = [],
+}
+
+/// Snapshot used by the ticker so health and Consul IO run outside the mutex.
+pub struct WatchSnap {
+    pub table: bp.router.RouteTable,
+    pub consul: Option<bp.config.ConsulConfig> = .None,
+    pub last_consul_ns: u64 = 0,
+    pub health_at: Map<str, u64> = Map.new(),
+}
+
+/// File mtime in nanoseconds since the Unix epoch.
+pub fn file_mtime_ns(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    st.modified.ns
+}
+
+/// Load a routes file into a table. A missing file yields an empty table.
+pub fn load_routes(path: str) -> bp.router.RouteTable needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bp.config.LoadError, bp.router.BuildError } {
+    if !(std.sys.Fs.exists(path)?) {
+        return bp.router.RouteTable {}
+    }
+    let text: str = std.sys.Fs.read_text(path)?
+    let doc: bp.config.Document = bp.config.load_from_str(text)?
+    bp.router.from_document(doc)?
+}
+
+/// Build live state from the current routes file.
+pub fn live_from_path(path: str, watch: bool) -> LiveState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bp.config.LoadError, bp.router.BuildError } {
+    if !(std.sys.Fs.exists(path)?) {
+        return LiveState { table: bp.router.RouteTable {}, path: path.clone(), watch, modified_ns: 0 }
+    }
+    let text: str = std.sys.Fs.read_text(path)?
+    let doc: bp.config.Document = bp.config.load_from_str(text)?
+    let table: bp.router.RouteTable = bp.router.from_document(doc)?
+    let modified_ns: i64 = file_mtime_ns(path)?
+    LiveState { table, path: path.clone(), watch, modified_ns, consul: clone_consul(doc.consul) }
+}
+
+/// Reload `live` when the routes file mtime changes. A bad file keeps the previous table.
+pub fn reload_if_changed(mut live: LiveState) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !live.watch { return }
+    if live.path.is_empty() { return }
+    let exists: bool = (try std.sys.Fs.exists(live.path)).ok() ?? return
+    if !exists { return }
+    let ns: i64 = (try file_mtime_ns(live.path)).ok() ?? return
+    if ns == live.modified_ns { return }
+    let loaded: LiveState = live_from_path(live.path, live.watch) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("reload skipped: io error on $path: $kind")
+            return
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("reload skipped: malformed routes in ${live.path}")
+            return
+        },
+        bp.config.LoadError { message } => {
+            std.sys.Stdio.eprintln("reload skipped: $message")
+            return
+        },
+        bp.router.BuildError { message } => {
+            std.sys.Stdio.eprintln("reload skipped: $message")
+            return
+        },
+    }
+    let count: u64 = loaded.table.route_count()
+    live.table = loaded.table
+    live.consul = loaded.consul
+    live.modified_ns = ns
+    std.sys.Stdio.write_out("reloaded routes=${count} from ${live.path}\n") catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("reload log failed on $path: $kind"),
+    }
+    live.logs.push(bp.metrics.LogEntry {
+        timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+        level: "info",
+        message: "reloaded routes=${count} from ${live.path}",
+        entry_type: "config_reload",
+    })
+}
+
+/// Admin-shaped JSON for the in-process log ring.
+pub fn logs_json(live: LiveState, limit: u64) -> str {
+    live.logs.to_json(limit)
+}
+
+/// Copy the fields the ticker needs.
+pub fn snapshot_watch(live: LiveState) -> WatchSnap {
+    WatchSnap {
+        table: live.table.clone(),
+        consul: clone_consul(live.consul),
+        last_consul_ns: live.last_consul_ns,
+        health_at: clone_u64_map(live.health_at),
+    }
+}
+
+/// Apply health results from the ticker.
+pub fn apply_health(mut live: LiveState, move key: str, ok: bool, at_ns: u64) {
+    live.health.insert(key.clone(), ok)
+    live.health_at.insert(move key, at_ns)
+}
+
+/// Replace a Consul service live set when the poll returned endpoints.
+pub fn apply_consul(mut live: LiveState, service: str, move endpoints: Vec<bp.upstream.Endpoint>, at_ns: u64) {
+    if !endpoints.is_empty() {
+        live.consul_live.insert(service.clone(), move endpoints)
+    }
+    live.last_consul_ns = at_ns
+}
+
+/// Pick a backend for `hit`, resolving Consul, auto TLS, and weighted round-robin.
+pub fn resolve_hit(mut live: LiveState, move hit: bp.router.Hit) -> Option<bp.router.Hit> needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll } {
+    let picked: bp.router.Hit = pick_member(mut live, move hit) ?? return .None
+    resolve_backend(mut live, move picked)
+}
+
+priv fn pick_member(mut live: LiveState, move hit: bp.router.Hit) -> Option<bp.router.Hit> {
+    if hit.members.len() <= 1 {
+        return .Some(hit)
+    }
+    let weights: Vec<u32> = []
+    let healthy: Vec<bool> = []
+    for m in hit.members {
+        weights.push(m.weight)
+        healthy.push(member_ok(live, m.backend, hit.health_interval_secs))
+    }
+    let key: str = if hit.pool.is_empty() { hit.backend.address.clone() } else { hit.pool.clone() }
+    let cursor: u64 = live.rr.lookup(key) ?? 0
+    let .Some(idx) = bp.upstream.pick_weighted(weights, healthy, cursor) else { return .None }
+    live.rr.insert(key, cursor + 1)
+    let .Some(member) = hit.members.get_cloned(idx) else { return .None }
+    .Some(bp.router.Hit {
+        route_path: hit.route_path.clone(),
+        backend: member.backend.clone(),
+        members: hit.members,
+        pool: hit.pool.clone(),
+        rewrite: hit.rewrite.clone(),
+        strip_prefix: hit.strip_prefix.clone(),
+        forward_client_ip: hit.forward_client_ip,
+        health_path: hit.health_path.clone(),
+        health_interval_secs: hit.health_interval_secs,
+        algorithm: hit.algorithm.clone(),
+    })
+}
+
+priv fn member_ok(live: LiveState, backend: bp.router.Backend, interval: u64) -> bool {
+    if interval == 0 { return true }
+    if bp.upstream.is_file(backend.address) || bp.upstream.is_consul(backend.address) { return true }
+    live.health.lookup(backend.address) ?? true
+}
+
+priv fn resolve_backend(mut live: LiveState, move hit: bp.router.Hit) -> Option<bp.router.Hit> needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll } {
+    if bp.upstream.is_file(hit.backend.address) {
+        return .Some(hit)
+    }
+    if bp.upstream.consul_name(hit.backend.address) is .Some(service) {
+        let .Some(ep) = consul_pick(mut live, service) else { return .None }
+        return .Some(with_backend(move hit, origin_backend(ep.host, ep.port, false)))
+    }
+    if bp.upstream.is_auto(hit.backend.address) {
+        let host: str = hit.backend.host.clone()
+        let port: u16 = hit.backend.port
+        let use_tls: bool = cached_probe(mut live, host, port)
+        return .Some(with_backend(move hit, origin_backend(host, port, use_tls)))
+    }
+    .Some(hit)
+}
+
+priv fn consul_pick(mut live: LiveState, service: str) -> Option<bp.upstream.Endpoint> {
+    let .Some(list) = live.consul_live.get_view(service) else { return .None }
+    if list.is_empty() { return .None }
+    let cursor: u64 = live.consul_rr.lookup(service) ?? 0
+    let idx: u64 = cursor % list.len()
+    live.consul_rr.insert(service.clone(), cursor + 1)
+    list.get_cloned(idx)
+}
+
+priv fn cached_probe(mut live: LiveState, host: str, port: u16) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll } {
+    let key: str = "$host:$port"
+    let now: u64 = std.sys.Clock.now()
+    if live.probes.get_view(key) is .Some(hit) {
+        if now >= hit.at_ns && now - hit.at_ns < 300_000_000_000 {
+            return hit.use_tls
+        }
+    }
+    let use_tls: bool = bp.upstream.probe_tls(host, port)
+    live.probes.insert(key, bp.upstream.TlsProbe { use_tls, at_ns: now })
+    use_tls
+}
+
+priv fn origin_backend(host: str, port: u16, use_tls: bool) -> bp.router.Backend {
+    let address: str = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+    bp.router.Backend { address, host: host.clone(), port, use_tls }
+}
+
+priv fn with_backend(move hit: bp.router.Hit, backend: bp.router.Backend) -> bp.router.Hit {
+    bp.router.Hit {
+        route_path: hit.route_path.clone(),
+        backend: backend.clone(),
+        members: hit.members,
+        pool: hit.pool.clone(),
+        rewrite: hit.rewrite.clone(),
+        strip_prefix: hit.strip_prefix.clone(),
+        forward_client_ip: hit.forward_client_ip,
+        health_path: hit.health_path.clone(),
+        health_interval_secs: hit.health_interval_secs,
+        algorithm: hit.algorithm.clone(),
+    }
+}
+
+priv fn clone_consul(cfg: Option<bp.config.ConsulConfig>) -> Option<bp.config.ConsulConfig> {
+    let .Some(c) = cfg else { return .None }
+    .Some(bp.config.ConsulConfig {
+        address: c.address.clone(),
+        token: c.token.clone(),
+        datacenter: c.datacenter.clone(),
+    })
+}
+
+priv fn clone_u64_map(src: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for key in src.keys_view() {
+        if src.lookup(key) is .Some(v) {
+            out.insert(key.clone(), v)
+        }
+    }
+    out
+}
+
+/// Watch routes mtime, health, and Consul on each server tick.
+pub layer Reloader(move routes: Shared<Mutex<LiveState>>): http.Ticker needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        Shared.with_mutex(routes) { mut live => reload_if_changed(mut live) }
+        let snap: WatchSnap = Shared.with_mutex(routes) { mut live => snapshot_watch(live) }
+        refresh_health(routes, snap)
+        refresh_consul(routes, snap)
+        http.TickAction.Continue
+    }
+}
+
+priv fn refresh_health(routes: Shared<Mutex<LiveState>>, snap: WatchSnap) needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll } {
+    let now: u64 = std.sys.Clock.now()
+    for key in owned_table_keys(snap.table) {
+        if snap.table.routes.get_view(key) is .Some(list) {
+            for route in list {
+                if route.health_interval_secs == 0 { continue }
+                let path: str = health_path_of(route.health_path)
+                for member in route.members {
+                    check_member(routes, snap, member.backend, path, route.health_interval_secs, now)
+                }
+            }
+        }
+    }
+}
+
+priv fn check_member(routes: Shared<Mutex<LiveState>>, snap: WatchSnap, backend: bp.router.Backend, path: str, interval_secs: u64, now: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll } {
+    if bp.upstream.is_file(backend.address) || bp.upstream.is_consul(backend.address) || bp.upstream.is_auto(backend.address) {
+        return
+    }
+    let last: u64 = snap.health_at.lookup(backend.address) ?? 0
+    let wait_ns: u64 = interval_secs * 1_000_000_000
+    if last != 0 && now >= last && now - last < wait_ns { return }
+    let ok: bool = probe_http(backend, path)
+    Shared.with_mutex(routes) { mut live =>
+        apply_health(mut live, backend.address.clone(), ok, now)
+        live.logs.push(bp.metrics.LogEntry {
+            timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+            level: if ok { "info" } else { "warn" },
+            upstream: .Some(backend.address.clone()),
+            message: if ok { "healthy" } else { "unhealthy" },
+            entry_type: "health_check",
+        })
+    }
+}
+
+priv fn probe_http(backend: bp.router.Backend, path: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll } {
+    if backend.use_tls {
+        let addr_ok: bool = (try bp.upstream.resolve_addr(backend.host, backend.port)).is_ok()
+        return addr_ok
+    }
+    let url: str = "http://${backend.host}:${backend.port}$path"
+    let reply: bp.upstream.HttpReply = bp.upstream.http_get(url, .None)
+    reply.status >= 200 && reply.status < 300
+}
+
+priv fn health_path_of(path: Option<str>) -> str {
+    let .Some(raw) = path else { return "/" }
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() { return "/" }
+    if trimmed.starts_with("/") { trimmed } else { "/$trimmed" }
+}
+
+priv fn refresh_consul(routes: Shared<Mutex<LiveState>>, snap: WatchSnap) needs { std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll } {
+    let .Some(cfg) = snap.consul else { return }
+    let now: u64 = std.sys.Clock.now()
+    if snap.last_consul_ns != 0 && now >= snap.last_consul_ns && now - snap.last_consul_ns < 5_000_000_000 {
+        return
+    }
+    let services: Vec<str> = consul_services(snap.table)
+    for service in services {
+        let url: str = bp.upstream.consul_url(cfg.address, service, cfg.datacenter)
+        let reply: bp.upstream.HttpReply = bp.upstream.http_get(url, cfg.token)
+        if reply.status >= 200 && reply.status < 300 {
+            let endpoints: Vec<bp.upstream.Endpoint> = bp.upstream.parse_consul_health(reply.body)
+            Shared.with_mutex(routes) { mut live => apply_consul(mut live, service.clone(), move endpoints, now) }
+        } else {
+            Shared.with_mutex(routes) { mut live => live.last_consul_ns = now }
+        }
+    }
+    if services.is_empty() {
+        Shared.with_mutex(routes) { mut live => live.last_consul_ns = now }
+    }
+}
+
+priv fn consul_services(table: bp.router.RouteTable) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in owned_table_keys(table) {
+        if table.routes.get_view(key) is .Some(list) {
+            for route in list {
+                push_consul_name(mut out, route.backend.address)
+                for member in route.members {
+                    push_consul_name(mut out, member.backend.address)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_consul_name(mut out: Vec<str>, address: str) {
+    let .Some(name) = bp.upstream.consul_name(address) else { return }
+    if out.contains(name) { return }
+    out.push(name)
+}
+
+priv fn owned_table_keys(table: bp.router.RouteTable) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in table.routes.keys_view() {
+        out.push(key.clone())
+    }
+    out
+}

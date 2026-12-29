@@ -1,0 +1,10 @@
+Package {
+    name: "bp.tlsfront"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "bp.config" }
+        Dep { name: "bp.router" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

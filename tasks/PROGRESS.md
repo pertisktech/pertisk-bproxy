@@ -8,21 +8,21 @@ Planning docs:
 
 ## Phase 0 — Spike
 
-- [ ] [T00 Workspace bootstrap](T00-workspace-bootstrap.md)
-- [ ] [T01 Capability spike](T01-capability-spike.md)
+- [x] [T00 Workspace bootstrap](T00-workspace-bootstrap.md)
+- [x] [T01 Capability spike](T01-capability-spike.md)
 
 ## Phase 1 — Data plane
 
-- [ ] [T02 Config and router](T02-config-and-router.md)
+- [x] [T02 Config and router](T02-config-and-router.md)
 - [ ] [T03 HTTP/1 reverse proxy](T03-http1-reverse-proxy.md)
 - [ ] [T04 WebSocket and streaming](T04-websocket-streaming.md)
 - [ ] [T05 TLS, SNI, HTTP/2](T05-tls-sni-http2.md)
-- [ ] [T06 Upstreams, LB, discovery](T06-upstreams-lb-discovery.md)
-- [ ] [T07 Metrics, health, logs](T07-metrics-health-logs.md)
+- [x] [T06 Upstreams, LB, discovery](T06-upstreams-lb-discovery.md)
+- [x] [T07 Metrics, health, logs](T07-metrics-health-logs.md)
 
 ## Phase 2 — Control plane
 
-- [ ] [T08 SQLite store](T08-sqlite-store.md)
+- [x] [T08 SQLite store](T08-sqlite-store.md)
 - [ ] [T09 Admin API](T09-admin-api.md)
 - [ ] [T10 Keep React admin](T10-keep-react-admin.md)
 

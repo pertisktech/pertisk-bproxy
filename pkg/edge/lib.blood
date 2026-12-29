@@ -1,0 +1,6 @@
+namespace bp.edge
+
+/// Route auth, rate limits, and response cache.
+pub fn ready() -> bool {
+    true
+}

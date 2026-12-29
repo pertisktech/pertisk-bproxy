@@ -1,0 +1,115 @@
+namespace bp.proxy
+
+test "proxy package loads" {
+    assert ready()
+}
+
+test "hop-by-hop names are recognized" {
+    assert is_hop_by_hop("Connection")
+    assert is_hop_by_hop("keep-alive")
+    assert is_hop_by_hop("TE")
+    assert is_hop_by_hop("Upgrade")
+    assert is_hop_by_hop("Proxy-Connection")
+    assert !is_hop_by_hop("X-Request-Id")
+}
+
+test "health paths match probes" {
+    assert is_health_path("/healthz")
+    assert is_health_path("/ready")
+    assert !is_health_path("/api/x")
+    assert is_json_health_path("/api/health")
+    assert !is_json_health_path("/healthz")
+    assert is_health_probe(http.Method.Get, "/healthz")
+    assert !is_health_probe(http.Method.Post, "/healthz")
+}
+
+test "json and plain health bodies" {
+    let json: http.Response = health_response("/api/health", http.Method.Get)
+    assert json.status == 200
+    match json.body {
+        .Text(body) => assert body == "{\"status\":\"ok\"}",
+        .Empty | .Bytes(_) | .SizedEmpty(_) => assert false,
+    }
+    let plain: http.Response = health_response("/healthz", http.Method.Get)
+    match plain.body {
+        .Text(body) => assert body == "ok",
+        .Empty | .Bytes(_) | .SizedEmpty(_) => assert false,
+    }
+}
+
+test "in-process log ring json uses admin fields" {
+    let live: LiveState = LiveState { table: bp.router.RouteTable {}, path: "routes.yaml" }
+    live.logs.push(bp.metrics.LogEntry {
+        timestamp: "t1",
+        level: "info",
+        host: .Some("app.example.com"),
+        path: .Some("/api/x"),
+        upstream: .Some("127.0.0.1:18081"),
+        status: .Some(200),
+        duration_ms: .Some(3),
+        method: .Some("GET"),
+    })
+    let json: str = logs_json(live, 10)
+    assert json.contains("\"type\":\"response\"")
+    assert json.contains("\"host\":\"app.example.com\"")
+    assert json.contains("\"path\":\"/api/x\"")
+}
+
+test "rewrite and strip prefix" {
+    let hit: bp.router.Hit = bp.router.Hit {
+        route_path: "/api",
+        backend: bp.router.Backend { address: "127.0.0.1:9", host: "127.0.0.1", port: 9, use_tls: false },
+        rewrite: .Some("/v1"),
+        strip_prefix: .None,
+        forward_client_ip: true,
+        members: [],
+        pool: "",
+        health_path: .None,
+        health_interval_secs: 0,
+        algorithm: "round-robin",
+    }
+    assert upstream_path(hit, "/api/x") == "/v1"
+    let stripped: bp.router.Hit = bp.router.Hit {
+        route_path: "/api",
+        backend: hit.backend,
+        rewrite: .None,
+        strip_prefix: .Some("/api"),
+        forward_client_ip: true,
+        members: [],
+        pool: "",
+        health_path: .None,
+        health_interval_secs: 0,
+        algorithm: "round-robin",
+    }
+    assert upstream_path(stripped, "/api/x") == "/x"
+}
+
+test "origin url keeps query" {
+    let backend: bp.router.Backend = bp.router.Backend {
+        address: "127.0.0.1:8080",
+        host: "127.0.0.1",
+        port: 8080,
+        use_tls: false,
+    }
+    assert origin_url(backend, "/api/x", "a=1") == "http://127.0.0.1:8080/api/x?a=1"
+    let tls_backend: bp.router.Backend = bp.router.Backend {
+        address: "10.1.1.65:8006",
+        host: "10.1.1.65",
+        port: 8006,
+        use_tls: true,
+    }
+    assert origin_url(tls_backend, "/", "") == "https://10.1.1.65:8006/"
+}
+
+test "https redirect keeps path and query" {
+    assert https_redirect_url("app.example.com", "/api/x", "z=1", 443) == "https://app.example.com/api/x?z=1"
+    assert https_redirect_url("app.example.com:8080", "/", "", 8443) == "https://app.example.com:8443/"
+    assert https_redirect_url("", "", "", 443) == "https://localhost/"
+}
+
+test "missing routes file loads an empty table" {
+    provide { std.sys.MemFs } {
+        let table: bp.router.RouteTable = load_routes("no-such-routes.yaml")?
+        assert table.route_count() == 0
+    }
+}

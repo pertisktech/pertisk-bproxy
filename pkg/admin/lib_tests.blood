@@ -1,0 +1,5 @@
+namespace bp.admin
+
+test "admin package loads" {
+    assert ready()
+}

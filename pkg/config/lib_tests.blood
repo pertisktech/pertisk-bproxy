@@ -1,0 +1,105 @@
+namespace bp.config
+
+test "config package loads" {
+    assert ready()
+}
+
+test "loads legacy YAML routes" {
+    let yaml: str = """
+routes:
+  - host: app.example.com
+    path: /api
+    path_type: prefix
+    upstream: http://backend:8080
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert doc.routes.len() == 1
+    assert doc.routes[0].path == "/api"
+    assert doc.routes[0].upstream == "http://backend:8080"
+    assert doc.routes[0].host == .Some("app.example.com")
+}
+
+test "loads sites and backends YAML" {
+    let yaml: str = """
+sites:
+  - host: test.example
+    backend: api
+    routes: []
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:8080"
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert doc.sites.len() == 1
+    assert doc.sites[0].host == "test.example"
+    assert doc.backends[0].name == "api"
+    assert doc.backends[0].upstreams[0].addr == "127.0.0.1:8080"
+}
+
+test "loads JSON routes" {
+    let json: str = "{\"routes\":[{\"host\":\"app.example.com\",\"path\":\"/\",\"upstream\":\"http://backend:8080\"}]}"
+    let doc: Document = load_from_str(json)?
+    assert doc.routes.len() == 1
+    assert doc.routes[0].path == "/"
+}
+
+test "loads tls file entries" {
+    let yaml: str = """
+routes:
+  - host: app.example.com
+    path: /
+    upstream: http://backend:8080
+tls:
+  - hosts: [app.example.com]
+    source:
+      type: file
+      cert: /tmp/cert.pem
+      key: /tmp/key.pem
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert doc.tls.len() == 1
+    assert doc.tls[0].hosts.len() == 1
+    assert doc.tls[0].hosts[0] == "app.example.com"
+    assert doc.tls[0].kind == "file"
+    assert doc.tls[0].cert == .Some("/tmp/cert.pem")
+    assert doc.tls[0].key == .Some("/tmp/key.pem")
+}
+
+test "loads backend algorithm health and consul" {
+    let yaml: str = """
+sites:
+  - host: test.example
+    backend: api
+    routes: []
+backends:
+  - name: api
+    algorithm: round-robin
+    health_path: /healthz
+    health_interval_secs: 5
+    upstreams:
+      - addr: "127.0.0.1:8080"
+        weight: 2
+      - addr: "127.0.0.1:8081"
+consul:
+  address: http://127.0.0.1:8500
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert doc.backends[0].algorithm == "round-robin"
+    assert doc.backends[0].health_path == .Some("/healthz")
+    assert doc.backends[0].health_interval_secs == 5
+    assert doc.backends[0].upstreams[0].weight == 2
+    let .Some(cfg) = doc.consul else {
+        assert false
+        return
+    }
+    assert cfg.address == "http://127.0.0.1:8500"
+}
+
+test "rejects empty document" {
+    let failed: bool = match (try load_from_str("")) {
+        .Err(LoadError { .. }) => true,
+        .Ok(_) => false,
+    }
+    assert failed
+}

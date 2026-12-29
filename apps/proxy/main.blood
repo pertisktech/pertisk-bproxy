@@ -1,0 +1,621 @@
+namespace bproxy
+
+pub fn banner() -> str {
+    "pertisk-b-proxy\n"
+}
+
+/// Parse `LISTEN_HTTP` into a socket address, including `[::]` dual-stack binds.
+pub fn parse_listen_addr(raw: str) -> std.sys.SocketAddr {
+    let s: str = raw.trim().clone()
+    if s.is_empty() {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 8080)
+    }
+    if s.starts_with(":") {
+        let port: u16 = std.num.parse_u16(s[1..s.len()].clone()) ?? 8080
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+    }
+    if s == "[::]" || s == "::" {
+        return std.sys.SocketAddr.unspecified_v6(8080)
+    }
+    if s.starts_with("[::]:") {
+        let port: u16 = std.num.parse_u16(s[5..s.len()].clone()) ?? 8080
+        return std.sys.SocketAddr.unspecified_v6(port)
+    }
+    std.sys.SocketAddr.parse(s) catch {
+        std.Malformed { .. } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 8080),
+    }
+}
+
+/// Listen on IPv4 or IPv6. IPv6 binds request dual-stack (`IPV6_V6ONLY=0`).
+pub fn bind_listen(raw: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = parse_listen_addr(raw)
+    let v6_only: Option<bool> = if addr.is_v6() { .Some(false) } else { .None }
+    std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128, v6_only })?
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+fn env_flag(name: str, default_on: bool) -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return default_on }
+    let v: str = std.text.ascii_lower_str(raw.trim())
+    if v == "0" || v == "false" || v == "off" || v == "no" { return false }
+    if v == "1" || v == "true" || v == "on" || v == "yes" { return true }
+    default_on
+}
+
+fn default_deny_enabled() -> bool needs { std.sys.Env } {
+    env_flag("PERTISK_DEFAULT_DENY", true)
+}
+
+fn routes_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("ROUTES_CONFIG") ?? std.sys.Env.var("PERTISK_ROUTES_CONFIG") ?? "routes.yaml"
+}
+
+fn https_port() -> u16 needs { std.sys.Env } {
+    let raw: str = env_or("LISTEN_HTTPS", env_or("PERTISK_HTTPS_ADDR", "0.0.0.0:443"))
+    parse_listen_addr(raw).port()
+}
+
+fn load_live(path: str, watch: bool) -> bp.proxy.LiveState needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bp.config.LoadError, bp.router.BuildError } {
+    if !(std.sys.Fs.exists(path)?) {
+        std.sys.Stdio.write_out("no routes file at $path; serving health only\n")?
+    }
+    bp.proxy.live_from_path(path, watch)?
+}
+
+fn tls_entries(path: str) -> Vec<bp.config.TlsEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bp.config.LoadError } {
+    if !(std.sys.Fs.exists(path)?) { return [] }
+    let text: str = std.sys.Fs.read_text(path)?
+    let doc: bp.config.Document = bp.config.load_from_str(text)?
+    doc.tls
+}
+
+fn listen_https_addr() -> str needs { std.sys.Env } {
+    env_or("LISTEN_HTTPS", env_or("PERTISK_HTTPS_ADDR", "0.0.0.0:443"))
+}
+
+fn pipe_config() -> http.PipeConfig {
+    http.PipeConfig {
+        client: http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+            .with_max_idle_per_host(8)
+            .with_max_idle_total(64)
+            .with_idle_pool_timeout_ms(30_000),
+        max_in_flight: 256,
+    }
+}
+
+fn drain_ms() -> u64 needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("PERTISK_GRACE_PERIOD_SECONDS") ?? "15"
+    let secs: u64 = std.num.parse_u64(raw.trim().clone()) ?? 15
+    if secs == 0 { 15_000 } else { secs * 1_000 }
+}
+
+fn http_config() -> http.Config {
+    http.Config { max_body: 33_554_432, idle_ms: 300_000, write_ms: 300_000 }
+}
+
+fn server_config(port: u16, drain: u64) -> http.ServerConfig {
+    http.ServerConfig {
+        port,
+        config: http_config(),
+        tick_ms: .Some(500),
+        drain_ms: drain,
+    }
+}
+
+fn metrics_enabled() -> bool needs { std.sys.Env } {
+    env_flag("PERTISK_METRICS_ENABLED", true)
+}
+
+fn metrics_listen() -> str needs { std.sys.Env } {
+    env_or("PERTISK_METRICS_ADDR", "0.0.0.0:9990")
+}
+
+fn open_stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+}
+
+fn close_signals(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    std.sys.Signals.close(move watcher) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("signal watcher close failed on $path: $kind"),
+    }
+}
+
+fn log_route_conflict() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("route conflict")
+}
+
+priv fn serve_http_exchange(
+    move listener: std.os.Fd,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    move reload: Shared<Mutex<bp.proxy.LiveState>>,
+    move sink: std.sync.Sink<bp.proxy.SpliceJob>,
+    deny: bool,
+    auto_https: bool,
+    https: u16,
+    drain: u64,
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, http.PipeLane } {
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("http nonblocking failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move reload)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let port: u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("http local port failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move reload)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let (bound, handle) = http.BoundServer.from_listener(
+        move listener,
+        http.BoundAddr.Tcp { addr: 0, port },
+        server_config(port, drain),
+    )
+    let watcher: std.sys.SignalWatcher = open_stop_signals() catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("http signals failed on $path: $kind")
+            http.BoundServer.close(move bound)
+            http.ServerHandle.release(move handle)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move reload)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let served: u8 = 0
+    try {
+        provide {
+            bp.proxy.Engine(move routes, sink, deny, auto_https, https, false),
+            bp.proxy.Reloader(move reload),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.DnsLookup,
+        } {
+            http.BoundServer.run_on_signals(move bound, watcher)?
+        }
+    } catch {
+        std.sys.IoError { path: io_path, kind } => {
+            std.sys.Stdio.eprintln("http io error on $io_path: $kind")
+            served = 1
+        },
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            log_route_conflict()
+            served = 1
+        },
+    }
+    close_signals(move watcher)
+    http.ServerHandle.release(move handle)
+    std.sync.Sink.release(move sink)
+    served
+}
+
+priv fn serve_metrics(
+    move listener: std.os.Fd,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    drain: u64,
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("metrics nonblocking failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            return 1
+        },
+    }
+    let port: u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("metrics local port failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            return 1
+        },
+    }
+    let (bound, handle) = http.BoundServer.from_listener(
+        move listener,
+        http.BoundAddr.Tcp { addr: 0, port },
+        http.ServerConfig { port, drain_ms: drain },
+    )
+    let watcher: std.sys.SignalWatcher = open_stop_signals() catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("metrics signals failed on $path: $kind")
+            http.BoundServer.close(move bound)
+            http.ServerHandle.release(move handle)
+            Shared.release_mutex(move routes)
+            return 1
+        },
+    }
+    let served: u8 = 0
+    try {
+        provide {
+            bp.proxy.MetricsFront(move routes),
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            http.BoundServer.run_on_signals(move bound, watcher)?
+        }
+    } catch {
+        std.sys.IoError { path: io_path, kind } => {
+            std.sys.Stdio.eprintln("metrics io error on $io_path: $kind")
+            served = 1
+        },
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            log_route_conflict()
+            served = 1
+        },
+    }
+    close_signals(move watcher)
+    http.ServerHandle.release(move handle)
+    served
+}
+
+priv fn serve_https(
+    move listener: std.os.Fd,
+    move https_fd: std.os.Fd,
+    https_listen: str,
+    move tls_server: tls.TlsServer,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    move sink: std.sync.Sink<bp.proxy.SpliceJob>,
+    deny: bool,
+    auto_https: bool,
+    https: u16,
+    drain: u64,
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, http.PipeLane } {
+    std.sys.Net.set_nonblocking(https_fd, true) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("https nonblocking failed on $path: $kind")
+            std.sys.Net.close_quiet(move https_fd)
+            std.sys.Net.close_quiet(move listener)
+            tls.TlsServer.close(move tls_server)
+            Shared.release_mutex(move routes)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let https_bind_port: u16 = std.sys.Net.local_port(https_fd) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("https local port failed on $path: $kind")
+            std.sys.Net.close_quiet(move https_fd)
+            std.sys.Net.close_quiet(move listener)
+            tls.TlsServer.close(move tls_server)
+            Shared.release_mutex(move routes)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let (bound, handle) = http.BoundServer.from_listener(
+        move https_fd,
+        http.BoundAddr.Tcp { addr: 0, port: https_bind_port },
+        server_config(https_bind_port, drain),
+    )
+    std.sys.Stdio.write_out("listening tls on $https_listen alpn=http/1.1 tls=1.3\n") catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tls listen log failed on $path: $kind"),
+    }
+    let http_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let http_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let http_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
+    let https_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let https_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let https_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
+    let served: u8 = 0
+    let http_raw: i32 = std.os.into_raw(move listener)
+    scope {
+        let http_task = fork {
+            serve_http_exchange(
+                std.os.from_raw(http_raw),
+                http_routes.share(),
+                http_reload.share(),
+                http_sink.share(),
+                deny,
+                auto_https,
+                https,
+                drain,
+            )
+        }
+        let watcher: std.sys.SignalWatcher = open_stop_signals() catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("https signals failed on $path: $kind")
+                http.BoundServer.close(move bound)
+                tls.TlsServer.close(move tls_server)
+                http.ServerHandle.release(move handle)
+                match std.tasks.Task.join(move http_task) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+                std.sync.Sink.release(move https_sink)
+                std.sync.Sink.release(move http_sink)
+                std.sync.Sink.release(move sink)
+                Shared.release_mutex(move http_routes)
+                Shared.release_mutex(move http_reload)
+                Shared.release_mutex(move https_routes)
+                Shared.release_mutex(move https_reload)
+                Shared.release_mutex(move routes)
+                return 1
+            },
+        }
+        try {
+            provide {
+                bp.proxy.Engine(move https_routes, https_sink, deny, false, https, true),
+                bp.proxy.Reloader(move https_reload),
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.Live(pipe_config()),
+                http.DnsLookup,
+            } {
+                http.BoundServer.run_tls_on_signals(move bound, move tls_server, watcher)?
+            }
+        } catch {
+            std.sys.IoError { path: io_path, kind } => {
+                std.sys.Stdio.eprintln("https io error on $io_path: $kind")
+                served = 1
+            },
+            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                log_route_conflict()
+                served = 1
+            },
+        }
+        close_signals(move watcher)
+        http.ServerHandle.release(move handle)
+        match std.tasks.Task.join(move http_task) {
+            .Ok(code) => { if code != 0 { served = code } },
+            .Err(_) => { served = 1 },
+        }
+        std.sync.Sink.release(move https_sink)
+    }
+    std.sync.Sink.release(move http_sink)
+    std.sync.Sink.release(move sink)
+    Shared.release_mutex(move http_routes)
+    Shared.release_mutex(move http_reload)
+    Shared.release_mutex(move routes)
+    served
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            std.sys.Stdio.write_out(banner())?
+            let path: str = routes_path()
+            let watch: bool = env_flag("ROUTES_WATCH", true)
+            let live: bp.proxy.LiveState = load_live(path, watch)?
+            let listen: str = env_or("LISTEN_HTTP", env_or("PERTISK_HTTP_ADDR", "0.0.0.0:8080"))
+            let deny: bool = default_deny_enabled()
+            let auto_https: bool = env_flag("AUTO_HTTPS", false)
+            let https: u16 = https_port()
+            let count: u64 = live.table.route_count()
+            let entries: Vec<bp.config.TlsEntry> = tls_entries(path)?
+            let cert_path: Option<str> = std.sys.Env.var("TLS_CERT_PATH")
+            let key_path: Option<str> = std.sys.Env.var("TLS_KEY_PATH")
+            let want_tls: bool = bp.tlsfront.has_file_certs(entries, cert_path, key_path)
+            std.sys.Stdio.write_out("listening on $listen routes=$count\n")?
+            let listener: std.os.Fd = bind_listen(listen)?
+            let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+            let jobs: std.sync.Channel<bp.proxy.SpliceJob> = std.sync.Channel.new(0)
+            let sink: std.sync.Sink<bp.proxy.SpliceJob> = jobs.sink()
+            let drain: u64 = drain_ms()
+            let want_metrics: bool = metrics_enabled()
+            let metrics_addr: str = metrics_listen()
+            bp.log.info("starting data plane listen=$listen metrics=$metrics_addr")
+            let served: u8 = 0
+            provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup } {
+                scope {
+                    let splicer = fork { bp.proxy.run_splicer(jobs) }
+                    if want_metrics {
+                        match (try bind_listen(metrics_addr)) {
+                            .Err(std.sys.IoError { path: io_path, kind }) => {
+                                bp.log.warn("metrics port unavailable on $io_path: $kind")
+                                if want_tls {
+                                    match (try bp.tlsfront.load_server(entries, cert_path, key_path)) {
+                                        .Err(bp.tlsfront.LoadError { message }) => {
+                                            std.sys.Stdio.eprintln("tls: $message")
+                                            std.sys.Net.close_quiet(move listener)
+                                            served = 1
+                                        },
+                                        .Ok(tls_server) => {
+                                            let https_listen: str = listen_https_addr()
+                                            match (try bind_listen(https_listen)) {
+                                                .Err(std.sys.IoError { path: https_path, kind: https_kind }) => {
+                                                    std.sys.Stdio.eprintln("https bind failed on $https_path: $https_kind")
+                                                    tls.TlsServer.close(move tls_server)
+                                                    std.sys.Net.close_quiet(move listener)
+                                                    served = 1
+                                                },
+                                                .Ok(https_fd) => {
+                                                    served = serve_https(
+                                                        move listener,
+                                                        move https_fd,
+                                                        https_listen,
+                                                        move tls_server,
+                                                        routes.share(),
+                                                        sink.share(),
+                                                        deny,
+                                                        auto_https,
+                                                        https,
+                                                        drain,
+                                                    )
+                                                },
+                                            }
+                                        },
+                                    }
+                                } else {
+                                    served = serve_http_exchange(
+                                        move listener,
+                                        routes.share(),
+                                        routes.share(),
+                                        sink.share(),
+                                        deny,
+                                        auto_https,
+                                        https,
+                                        drain,
+                                    )
+                                }
+                            },
+                            .Ok(metrics_fd) => {
+                                let metrics_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+                                let metrics_raw: i32 = std.os.into_raw(move metrics_fd)
+                                let metrics_task = fork {
+                                    serve_metrics(std.os.from_raw(metrics_raw), metrics_routes.share(), drain)
+                                }
+                                if want_tls {
+                                    match (try bp.tlsfront.load_server(entries, cert_path, key_path)) {
+                                        .Err(bp.tlsfront.LoadError { message }) => {
+                                            std.sys.Stdio.eprintln("tls: $message")
+                                            std.sys.Net.close_quiet(move listener)
+                                            served = 1
+                                        },
+                                        .Ok(tls_server) => {
+                                            let https_listen: str = listen_https_addr()
+                                            match (try bind_listen(https_listen)) {
+                                                .Err(std.sys.IoError { path: io_path, kind }) => {
+                                                    std.sys.Stdio.eprintln("https bind failed on $io_path: $kind")
+                                                    tls.TlsServer.close(move tls_server)
+                                                    std.sys.Net.close_quiet(move listener)
+                                                    served = 1
+                                                },
+                                                .Ok(https_fd) => {
+                                                    served = serve_https(
+                                                        move listener,
+                                                        move https_fd,
+                                                        https_listen,
+                                                        move tls_server,
+                                                        routes.share(),
+                                                        sink.share(),
+                                                        deny,
+                                                        auto_https,
+                                                        https,
+                                                        drain,
+                                                    )
+                                                },
+                                            }
+                                        },
+                                    }
+                                } else {
+                                    served = serve_http_exchange(
+                                        move listener,
+                                        routes.share(),
+                                        routes.share(),
+                                        sink.share(),
+                                        deny,
+                                        auto_https,
+                                        https,
+                                        drain,
+                                    )
+                                }
+                                match std.tasks.Task.join(move metrics_task) {
+                                    .Ok(code) => { if code != 0 { served = code } },
+                                    .Err(_) => { served = 1 },
+                                }
+                                Shared.release_mutex(move metrics_routes)
+                            },
+                        }
+                    } else if want_tls {
+                        match (try bp.tlsfront.load_server(entries, cert_path, key_path)) {
+                            .Err(bp.tlsfront.LoadError { message }) => {
+                                std.sys.Stdio.eprintln("tls: $message")
+                                std.sys.Net.close_quiet(move listener)
+                                served = 1
+                            },
+                            .Ok(tls_server) => {
+                                let https_listen: str = listen_https_addr()
+                                match (try bind_listen(https_listen)) {
+                                    .Err(std.sys.IoError { path: io_path, kind }) => {
+                                        std.sys.Stdio.eprintln("https bind failed on $io_path: $kind")
+                                        tls.TlsServer.close(move tls_server)
+                                        std.sys.Net.close_quiet(move listener)
+                                        served = 1
+                                    },
+                                    .Ok(https_fd) => {
+                                        served = serve_https(
+                                            move listener,
+                                            move https_fd,
+                                            https_listen,
+                                            move tls_server,
+                                            routes.share(),
+                                            sink.share(),
+                                            deny,
+                                            auto_https,
+                                            https,
+                                            drain,
+                                        )
+                                    },
+                                }
+                            },
+                        }
+                    } else {
+                        served = serve_http_exchange(
+                            move listener,
+                            routes.share(),
+                            routes.share(),
+                            sink.share(),
+                            deny,
+                            auto_https,
+                            https,
+                            drain,
+                        )
+                    }
+                    std.sync.Channel.close(jobs)
+                    std.tasks.Task.join_ok(move splicer)
+                }
+            }
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move jobs)
+            Shared.release_mutex(move routes)
+            served
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("io error on $path: $kind")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("malformed routes or listen address")
+                1
+            },
+            bp.config.LoadError { message } => {
+                std.sys.Stdio.eprintln("config: $message")
+                1
+            },
+            bp.router.BuildError { message } => {
+                std.sys.Stdio.eprintln("router: $message")
+                1
+            },
+        }
+    }
+}
+
+test "prints binary name" {
+    assert banner() == "pertisk-b-proxy\n"
+}
+
+test "parses listen addresses" {
+    let a1: std.sys.SocketAddr = parse_listen_addr("0.0.0.0:8080")
+    assert a1.port() == 8080
+    assert a1.is_v4()
+    let a2: std.sys.SocketAddr = parse_listen_addr("127.0.0.1:18080")
+    assert a2.port() == 18080
+    assert a2.text() == "127.0.0.1:18080"
+    let a3: std.sys.SocketAddr = parse_listen_addr(":9090")
+    assert a3.port() == 9090
+    assert a3.is_v4()
+}
+
+test "parses ipv6 listen addresses" {
+    let a: std.sys.SocketAddr = parse_listen_addr("[::]:18080")
+    assert a.is_v6()
+    assert a.port() == 18080
+    let b: std.sys.SocketAddr = parse_listen_addr("[::1]:9090")
+    assert b.is_v6()
+    assert b.port() == 9090
+}

@@ -1,0 +1,5 @@
+namespace bp.security
+
+test "security package loads" {
+    assert ready()
+}

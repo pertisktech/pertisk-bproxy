@@ -1,0 +1,5 @@
+namespace bp.log
+
+test "log package loads" {
+    assert ready()
+}

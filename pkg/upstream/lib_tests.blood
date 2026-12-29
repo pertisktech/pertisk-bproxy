@@ -1,0 +1,66 @@
+namespace bp.upstream
+
+test "upstream package loads" {
+    assert ready()
+}
+
+test "safe_file serves index and blocks traversal" {
+    let index: str = safe_file("/var/www", "/") ?? ""
+    assert index == "/var/www/index.html"
+    let css: str = safe_file("/var/www", "/css/app.css") ?? ""
+    assert css == "/var/www/css/app.css"
+    assert safe_file("/var/www", "/../etc/passwd").is_none()
+    assert safe_file("/var/www", "/css/../../etc/passwd").is_none()
+}
+
+test "guess_mime maps common extensions" {
+    assert guess_mime("/var/www/index.html") == "text/html; charset=utf-8"
+    assert guess_mime("/var/www/app.js") == "text/javascript; charset=utf-8"
+    assert guess_mime("/var/www/blob.bin") == "application/octet-stream"
+}
+
+test "weighted round-robin follows weights" {
+    let weights: Vec<u32> = [2, 1]
+    let healthy: Vec<bool> = [true, true]
+    assert pick_weighted(weights, healthy, 0) == .Some(0)
+    assert pick_weighted(weights, healthy, 1) == .Some(0)
+    assert pick_weighted(weights, healthy, 2) == .Some(1)
+    assert pick_weighted(weights, healthy, 3) == .Some(0)
+}
+
+test "weighted pick skips unhealthy members" {
+    let weights: Vec<u32> = [1, 1]
+    let healthy: Vec<bool> = [false, true]
+    assert pick_weighted(weights, healthy, 0) == .Some(1)
+    assert pick_weighted(weights, [false, false], 0).is_none()
+}
+
+test "parses consul health json" {
+    let body: str = """
+[
+  {"Node":{"Address":"10.0.0.8"},"Service":{"Address":"10.0.0.9","Port":8088}},
+  {"Node":{"Address":"10.0.0.7"},"Service":{"Address":"","Port":9090}}
+]
+"""
+    let eps: Vec<Endpoint> = parse_consul_health(body)
+    assert eps.len() == 2
+    assert eps[0].host == "10.0.0.9"
+    assert eps[0].port == 8088
+    assert eps[1].host == "10.0.0.7"
+    assert eps[1].port == 9090
+}
+
+test "consul url includes datacenter" {
+    assert consul_url("http://127.0.0.1:8500/", "web", .None) == "http://127.0.0.1:8500/v1/health/service/web?passing=true"
+    assert consul_url("http://127.0.0.1:8500", "web", .Some("dc1")) == "http://127.0.0.1:8500/v1/health/service/web?passing=true&dc=dc1"
+}
+
+test "reads a static file from memfs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/www")?
+        std.sys.write_text("/www/index.html", "hello-static")?
+        let path: str = safe_file("/www", "/") ?? ""
+        let text: str = std.sys.Fs.read_text(path)?
+        assert text == "hello-static"
+    }
+}

@@ -1,0 +1,96 @@
+namespace bp.tlsfront
+
+fn testdata(name: str) -> str needs { std.sys.Fs } {
+    let local: str = "testdata/$name"
+    if (try std.sys.Fs.exists(local)).ok() ?? false { return local }
+    "pkg/tlsfront/testdata/$name"
+}
+
+test "tlsfront package loads" {
+    assert ready()
+}
+
+test "SNI prefers exact names then the longest wildcard" {
+    let store: NameStore = NameStore {
+        slots: [
+            HostSlot { host: "app.example.com", index: 0 },
+            HostSlot { host: "*.example.com", index: 1 },
+            HostSlot { host: "*.apps.example.com", index: 2 },
+        ],
+        default_index: .Some(0),
+    }
+    assert lookup_sni(store, "app.example.com") == .Some(0)
+    assert lookup_sni(store, "git.example.com") == .Some(1)
+    assert lookup_sni(store, "git.apps.example.com") == .Some(2)
+    assert lookup_sni(store, "unknown.test") == .None
+    assert select_identity(store, .None) == .Some(0)
+    assert select_identity(store, .Some("unknown.test")) == .None
+}
+
+test "loads a matching PEM pair" {
+    provide { std.sys.Host } {
+        let cert: str = testdata("app.example.com.crt")
+        let key: str = testdata("app.example.com.key")
+        let identity: tls.ServerIdentity = load_identity(cert, key, ["app.example.com"])?
+        identity.wipe()
+    }
+}
+
+test "rejects a mismatched cert and key" {
+    provide { std.sys.Host } {
+        let cert: str = testdata("app.example.com.crt")
+        let key: str = testdata("mismatch.example.com.key")
+        let failed: bool = match (try load_identity(cert, key, ["app.example.com"])) {
+            .Err(LoadError { message }) => message.contains("do not match"),
+            .Ok(identity) => {
+                identity.wipe()
+                false
+            },
+        }
+        assert failed
+    }
+}
+
+test "rejects an encrypted private key" {
+    provide { std.sys.Host } {
+        let cert: str = testdata("app.example.com.crt")
+        let key: str = testdata("app.encrypted.key")
+        let failed: bool = match (try load_identity(cert, key, ["app.example.com"])) {
+            .Err(LoadError { message }) => message.contains("encrypted"),
+            .Ok(identity) => {
+                identity.wipe()
+                false
+            },
+        }
+        assert failed
+    }
+}
+
+test "leaf SAN names are read from a PEM cert" {
+    provide { std.sys.Host } {
+        let pem: str = std.sys.Fs.read_text(testdata("wild.example.com.crt"))?
+        let names: Vec<str> = leaf_dns_names(pem)
+        assert names.contains("*.example.com") || names.contains("example.com")
+    }
+}
+
+test "loads two host identities into a TLS server" {
+    provide { std.sys.Host } {
+        let entries: Vec<bp.config.TlsEntry> = [
+            bp.config.TlsEntry {
+                hosts: ["app.example.com"],
+                kind: "file",
+                cert: .Some(testdata("app.example.com.crt")),
+                key: .Some(testdata("app.example.com.key")),
+            },
+            bp.config.TlsEntry {
+                hosts: ["other.example.com"],
+                kind: "file",
+                cert: .Some(testdata("other.example.com.crt")),
+                key: .Some(testdata("other.example.com.key")),
+            },
+        ]
+        let server: tls.TlsServer = load_server(entries, .None, .None)?
+        tls.TlsServer.close(move server)
+    }
+}

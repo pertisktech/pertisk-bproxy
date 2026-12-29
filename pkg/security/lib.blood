@@ -1,0 +1,6 @@
+namespace bp.security
+
+/// GeoIP, WAF, bot scoring, and captcha.
+pub fn ready() -> bool {
+    true
+}

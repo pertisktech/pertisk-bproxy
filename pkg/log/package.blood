@@ -1,0 +1,5 @@
+Package {
+    name: "bp.log"
+    version: "0.1.0"
+    caps: [.Clock, .Stdio]
+}

@@ -1,0 +1,5 @@
+namespace bp.k8s
+
+test "k8s package loads" {
+    assert ready()
+}

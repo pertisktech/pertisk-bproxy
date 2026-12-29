@@ -1,0 +1,157 @@
+namespace bp.router
+
+fn sample_backend(addr: str) -> Backend {
+    parse_upstream(addr) ?? Backend { address: addr.clone(), host: "x", port: 80, use_tls: false }
+}
+
+fn table_one(move host: str, move path: str, path_type: bp.config.PathMatchType, addr: str) -> RouteTable {
+    let by_host: Map<str, Vec<Route>> = Map.new()
+    let routes: Vec<Route> = [
+        Route {
+            path: move path,
+            path_type,
+            backend: sample_backend(addr),
+        rewrite: .None,
+        strip_prefix: .None,
+        forward_client_ip: false,
+        members: [],
+        pool: "",
+        health_path: .None,
+        health_interval_secs: 0,
+        algorithm: "round-robin",
+        },
+    ]
+    by_host.insert(move host, move routes)
+    RouteTable { routes: move by_host }
+}
+
+test "router package loads" {
+    assert ready()
+}
+
+test "parse_upstream localhost uses ipv4" {
+    let backend: Backend = parse_upstream("http://localhost:9080") ?? sample_backend("missing")
+    assert backend.address == "127.0.0.1:9080"
+    assert backend.port == 9080
+}
+
+test "prefix matching" {
+    let table: RouteTable = table_one("app.example.com", "/api", .Prefix, "api:8080")
+    assert table.match_hit("app.example.com", "/api/v1").is_some()
+    assert table.match_hit("app.example.com", "/health").is_none()
+}
+
+test "exact path matching" {
+    let table: RouteTable = table_one("app.example.com", "/api", .Exact, "api:8080")
+    assert table.match_hit("app.example.com", "/api").is_some()
+    assert table.match_hit("app.example.com", "/api/v1").is_none()
+}
+
+test "catch-all wildcard host" {
+    let table: RouteTable = table_one("*", "/", .Prefix, "catch:80")
+    assert table.match_hit("unknown.host", "/any").is_some()
+}
+
+test "subdomain wildcard host routes" {
+    let table: RouteTable = table_one("*.orion.example.com", "/", .Prefix, "10.1.1.183:443")
+    assert table.match_hit("app.orion.example.com", "/").is_some()
+    assert table.has_host("app.orion.example.com")
+    assert table.match_hit("orion.example.com", "/").is_none()
+    assert table.match_hit("a.b.orion.example.com", "/").is_none()
+}
+
+test "host header strips port and lowercases" {
+    assert normalize_host("App.Example.COM:8443") == "app.example.com"
+    assert normalize_host("[::1]:8080") == "::1"
+    assert normalize_host("") == ""
+}
+
+test "loads legacy yaml into a table" {
+    let yaml: str = """
+routes:
+  - host: app.example.com
+    path: /api
+    path_type: prefix
+    upstream: http://backend:8080
+"""
+    let doc: bp.config.Document = bp.config.load_from_str(yaml)?
+    let table: RouteTable = from_document(doc)?
+    assert table.match_hit("app.example.com", "/api/v1").is_some()
+}
+
+test "loads sites yaml into a table" {
+    let yaml: str = """
+sites:
+  - host: test.example
+    backend: api
+    routes: []
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:8080"
+"""
+    let doc: bp.config.Document = bp.config.load_from_str(yaml)?
+    let table: RouteTable = from_document(doc)?
+    let hit: Hit = table.match_hit("test.example", "/hello") ?? Hit {
+        route_path: "",
+        backend: sample_backend("x"),
+        rewrite: .None,
+        strip_prefix: .None,
+        forward_client_ip: false,
+        members: [],
+        pool: "",
+        health_path: .None,
+        health_interval_secs: 0,
+        algorithm: "round-robin",
+    }
+    assert hit.backend.address == "127.0.0.1:8080"
+}
+
+test "parses auto consul and file upstreams" {
+    let auto: Backend = parse_upstream("auto://localhost") ?? sample_backend("missing")
+    assert auto.address == "auto:127.0.0.1:443"
+    let consul: Backend = parse_upstream("consul://web") ?? sample_backend("missing")
+    assert consul.address == "consul:web"
+    assert parse_upstream("consul://").is_none()
+    let file: Backend = parse_upstream("file:///var/www") ?? sample_backend("missing")
+    assert file.address == "file:/var/www"
+}
+
+test "sites keep every backend upstream" {
+    let yaml: str = """
+sites:
+  - host: test.example
+    backend: api
+    routes: []
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:8080"
+        weight: 2
+      - addr: "127.0.0.1:8081"
+"""
+    let doc: bp.config.Document = bp.config.load_from_str(yaml)?
+    let table: RouteTable = from_document(doc)?
+    let hit: Hit = table.match_hit("test.example", "/") ?? Hit {
+        route_path: "",
+        backend: sample_backend("x"),
+        rewrite: .None,
+        strip_prefix: .None,
+        forward_client_ip: false,
+        members: [],
+        pool: "",
+        health_path: .None,
+        health_interval_secs: 0,
+        algorithm: "round-robin",
+    }
+    assert hit.members.len() == 2
+    assert hit.members[0].weight == 2
+    assert hit.pool == "api"
+}
+
+test "unknown host is denied by has_host" {
+    let table: RouteTable = table_one("app.example.com", "/", .Prefix, "up:80")
+    assert table.has_host("app.example.com")
+    assert !table.has_host("other.example.com")
+    assert !table.has_host("")
+}

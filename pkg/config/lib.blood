@@ -1,0 +1,417 @@
+namespace bp.config
+
+/// Why a routes document failed to load.
+@derive(Show)
+pub struct LoadError {
+    pub message: str,
+}
+
+/// Path match type for routing (Kubernetes Ingress-style).
+@derive(Copy, Eq, Show)
+pub enum PathMatchType {
+    Exact,
+    Prefix,
+    ImplementationSpecific,
+}
+
+/// One origin address for a named backend.
+pub struct Upstream {
+    pub addr: str,
+    pub weight: u32 = 1,
+}
+
+/// Named backend with one or more upstreams.
+pub struct Backend {
+    pub name: str,
+    pub upstreams: Vec<Upstream> = [],
+    pub algorithm: str = "round-robin",
+    pub health_path: Option<str> = .None,
+    pub health_interval_secs: u64 = 0,
+}
+
+/// Consul HTTP API used by `consul://service` upstreams.
+pub struct ConsulConfig {
+    pub address: str,
+    pub token: Option<str> = .None,
+    pub datacenter: Option<str> = .None,
+}
+
+/// Path rewrite: path pattern -> optional upstream path or per-route origin.
+pub struct PathRewrite {
+    pub path_type: PathMatchType = .Prefix,
+    pub path: str = "/",
+    pub rewrite: Option<str> = .None,
+    pub upstream: Option<str> = .None,
+}
+
+/// Host + path routes + backend name.
+pub struct Site {
+    pub host: str,
+    pub backend: str,
+    pub routes: Vec<PathRewrite> = [],
+    pub forward_client_ip: bool = true,
+}
+
+/// Legacy `routes:` list entry used by `routes.yaml`.
+pub struct LegacyRoute {
+    pub host: Option<str> = .None,
+    pub hosts: Vec<str> = [],
+    pub path: str,
+    pub path_type: str = "prefix",
+    pub upstream: str,
+}
+
+/// One TLS identity from a routes document `tls:` list.
+pub struct TlsEntry {
+    pub hosts: Vec<str> = [],
+    pub kind: str = "file",
+    pub cert: Option<str> = .None,
+    pub key: Option<str> = .None,
+}
+
+/// Parsed routes document: sites/backends and/or the legacy `routes:` list.
+pub struct Document {
+    pub sites: Vec<Site> = [],
+    pub backends: Vec<Backend> = [],
+    pub routes: Vec<LegacyRoute> = [],
+    pub tls: Vec<TlsEntry> = [],
+    pub consul: Option<ConsulConfig> = .None,
+}
+
+/// Site, backend, and routes document types.
+pub fn ready() -> bool {
+    true
+}
+
+/// Parse a path match string from YAML or JSON.
+pub fn parse_path_type(raw: str) -> PathMatchType {
+    let t: str = std.text.ascii_lower_str(raw.trim())
+    if t == "exact" {
+        .Exact
+    } else if t == "implementationspecific" || t == "implementation_specific" {
+        .ImplementationSpecific
+    } else {
+        .Prefix
+    }
+}
+
+/// Load YAML or JSON routes text. JSON is detected by a leading `{`.
+pub fn load_from_str(content: str) -> Document fails { LoadError } {
+    let trimmed: str = content.trim()
+    if trimmed.is_empty() {
+        fail LoadError { message: "empty routes document" }
+    }
+    let json_text: str = if trimmed.starts_with("{") {
+        content
+    } else {
+        yaml_to_json(content)?
+    }
+    let root: std.json.Value = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail LoadError { message: "invalid JSON routes document" },
+    }
+    parse_document(root)?
+}
+
+priv fn parse_document(root: std.json.Value) -> Document fails { LoadError } {
+    if !root.is_object() {
+        fail LoadError { message: "routes document must be an object" }
+    }
+    let sites: Vec<Site> = parse_sites(root)
+    let backends: Vec<Backend> = parse_backends(root)
+    let routes: Vec<LegacyRoute> = parse_legacy_routes(root)
+    let tls: Vec<TlsEntry> = parse_tls(root)
+    let consul: Option<ConsulConfig> = parse_consul(root)
+    if sites.is_empty() && routes.is_empty() {
+        fail LoadError { message: "routes document needs sites or routes" }
+    }
+    Document { sites: move sites, backends: move backends, routes: move routes, tls: move tls, consul }
+}
+
+priv fn parse_sites(root: std.json.Value) -> Vec<Site> {
+    let out: Vec<Site> = []
+    let .Some(list) = root.get_view("sites") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let host: str = json_str(item, "host") ?? ""
+        let backend: str = json_str(item, "backend") ?? ""
+        let forward: bool = json_bool(item, "forward_client_ip") ?? true
+        let routes: Vec<PathRewrite> = parse_path_rewrites(item)
+        out.push(Site {
+            host: move host,
+            backend: move backend,
+            routes: move routes,
+            forward_client_ip: forward,
+        })
+    }
+    out
+}
+
+priv fn parse_path_rewrites(site: view std.json.Value) -> Vec<PathRewrite> {
+    let out: Vec<PathRewrite> = []
+    let .Some(list) = site.get_view("routes") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let path: str = json_str(item, "path") ?? "/"
+        let path_type: PathMatchType = match json_str(item, "path_type") {
+            .Some(raw) => parse_path_type(raw),
+            .None => .Prefix,
+        }
+        out.push(PathRewrite {
+            path_type,
+            path: move path,
+            rewrite: json_str(item, "rewrite"),
+            upstream: json_str(item, "upstream"),
+        })
+    }
+    out
+}
+
+priv fn parse_backends(root: std.json.Value) -> Vec<Backend> {
+    let out: Vec<Backend> = []
+    let .Some(list) = root.get_view("backends") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let name: str = json_str(item, "name") ?? ""
+        let ups: Vec<Upstream> = parse_upstreams(item)
+        let algorithm: str = json_str(item, "algorithm") ?? "round-robin"
+        let interval: u64 = match item.get_view("health_interval_secs") {
+            .Some(v) => v.as_u64() ?? 0,
+            .None => 0,
+        }
+        out.push(Backend {
+            name: move name,
+            upstreams: move ups,
+            algorithm: move algorithm,
+            health_path: json_str(item, "health_path"),
+            health_interval_secs: interval,
+        })
+    }
+    out
+}
+
+priv fn parse_upstreams(backend: view std.json.Value) -> Vec<Upstream> {
+    let out: Vec<Upstream> = []
+    let .Some(list) = backend.get_view("upstreams") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if item.is_str() {
+            let addr: str = item.as_str() ?? ""
+            out.push(Upstream { addr: move addr, weight: 1 })
+            continue
+        }
+        if !item.is_object() { continue }
+        let addr: str = json_str(item, "addr") ?? ""
+        let raw_weight: u32 = match item.get_view("weight") {
+            .Some(w) => (w.as_u64() ?? 1).to_u32(),
+            .None => 1,
+        }
+        let weight: u32 = if raw_weight == 0 { 1 } else { raw_weight }
+        out.push(Upstream { addr: move addr, weight })
+    }
+    out
+}
+
+priv fn parse_consul(root: std.json.Value) -> Option<ConsulConfig> {
+    let .Some(item) = root.get_view("consul") else { return .None }
+    if !item.is_object() { return .None }
+    let address: str = json_str(item, "address") ?? ""
+    if address.trim().is_empty() { return .None }
+    .Some(ConsulConfig {
+        address: address.trim().clone(),
+        token: json_str(item, "token"),
+        datacenter: json_str(item, "datacenter"),
+    })
+}
+
+priv fn parse_tls(root: std.json.Value) -> Vec<TlsEntry> {
+    let out: Vec<TlsEntry> = []
+    let .Some(list) = root.get_view("tls") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let hosts: Vec<str> = json_str_list(item, "hosts")
+        let .Some(source) = item.get_view("source") else {
+            out.push(TlsEntry { hosts: move hosts, kind: "file", cert: json_str(item, "cert"), key: json_str(item, "key") })
+            continue
+        }
+        if !source.is_object() { continue }
+        let kind: str = json_str(source, "type") ?? "file"
+        out.push(TlsEntry {
+            hosts: move hosts,
+            kind: move kind,
+            cert: json_str(source, "cert"),
+            key: json_str(source, "key"),
+        })
+    }
+    out
+}
+
+priv fn parse_legacy_routes(root: std.json.Value) -> Vec<LegacyRoute> {
+    let out: Vec<LegacyRoute> = []
+    let .Some(list) = root.get_view("routes") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let path: str = json_str(item, "path") ?? "/"
+        let upstream: str = json_str(item, "upstream") ?? ""
+        let path_type: str = json_str(item, "path_type") ?? "prefix"
+        out.push(LegacyRoute {
+            host: json_str(item, "host"),
+            hosts: json_str_list(item, "hosts"),
+            path: move path,
+            path_type: move path_type,
+            upstream: move upstream,
+        })
+    }
+    out
+}
+
+priv fn json_str(obj: view std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    v.as_str()
+}
+
+priv fn json_bool(obj: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn json_str_list(obj: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = obj.get_view(key) else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if item.as_str() is .Some(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn yaml_to_json(input: str) -> str fails { LoadError } {
+    let doc: yaml.Doc = yaml.Doc.parse(input) catch {
+        yaml.Error { msg, .. } => fail LoadError { message: "invalid YAML: $msg" },
+    }
+    let .Some(root) = doc.root_id() else {
+        fail LoadError { message: "empty YAML document" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_yaml_json(doc, root, 0, mut out)?
+    out.to_str() catch {
+        std.Malformed { .. } => fail LoadError { message: "YAML produced invalid UTF-8 JSON" },
+    }
+}
+
+priv fn write_yaml_json(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut out: std.bytes.Bytes) fails { LoadError } {
+    if depth > 32 {
+        fail LoadError { message: "YAML nesting exceeds 32" }
+    }
+    let kind: yaml.NodeKind = doc.kind(id)
+    if kind is .Doc {
+        let .Some(child) = doc.first_child(id) else {
+            out.push_str("null")
+            return
+        }
+        write_yaml_json(doc, child, depth + 1, mut out)?
+        return
+    }
+    if kind is .Alias {
+        fail LoadError { message: "YAML aliases are not supported" }
+    }
+    if kind is .Scalar {
+        write_yaml_scalar(doc.as_str(id) ?? "", mut out)
+        return
+    }
+    if kind is .Seq {
+        out.push_byte('[')
+        let n: u64 = doc.child_count(id)
+        for i in 0..n {
+            if i > 0 { out.push_byte(',') }
+            let .Some(child) = doc.at(id, i) else {
+                fail LoadError { message: "YAML sequence child missing" }
+            }
+            write_yaml_json(doc, child, depth + 1, mut out)?
+        }
+        out.push_byte(']')
+        return
+    }
+    if kind is .Map {
+        out.push_byte('{')
+        let n: u64 = doc.pair_count(id)
+        for i in 0..n {
+            if i > 0 { out.push_byte(',') }
+            let .Some(key_id) = doc.at(id, i * 2) else {
+                fail LoadError { message: "YAML map key missing" }
+            }
+            let .Some(val_id) = doc.at(id, i * 2 + 1) else {
+                fail LoadError { message: "YAML map value missing" }
+            }
+            let key: str = doc.as_str(key_id) ?? ""
+            out.push_str(std.json.encode(key))
+            out.push_byte(':')
+            write_yaml_json(doc, val_id, depth + 1, mut out)?
+        }
+        out.push_byte('}')
+        return
+    }
+    fail LoadError { message: "unsupported YAML node" }
+}
+
+priv fn write_yaml_scalar(s: str, mut out: std.bytes.Bytes) {
+    if s == "true" || s == "True" || s == "TRUE" {
+        out.push_str("true")
+        return
+    }
+    if s == "false" || s == "False" || s == "FALSE" {
+        out.push_str("false")
+        return
+    }
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" || s.is_empty() {
+        out.push_str("null")
+        return
+    }
+    if looks_json_number(s) {
+        out.push_str(s)
+        return
+    }
+    out.push_str(std.json.encode(s))
+}
+
+priv fn looks_json_number(s: str) -> bool {
+    if s.is_empty() { return false }
+    let n: u64 = s.len()
+    let i: u64 = 0
+    if s.byte(0) == '-' {
+        if n == 1 { return false }
+        i = 1
+    }
+    if s.byte(i) == '0' {
+        if i + 1 == n { return true }
+        if s.byte(i + 1) != '.' { return false }
+    }
+    let saw_digit: bool = false
+    let saw_dot: bool = false
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+        } else if b == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    saw_digit
+}

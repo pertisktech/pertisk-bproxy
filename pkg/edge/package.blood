@@ -1,0 +1,4 @@
+Package {
+    name: "bp.edge"
+    version: "0.1.0"
+}

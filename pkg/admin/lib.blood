@@ -1,0 +1,6 @@
+namespace bp.admin
+
+/// Management API and admin static files.
+pub fn ready() -> bool {
+    true
+}

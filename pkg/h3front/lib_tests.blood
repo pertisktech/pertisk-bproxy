@@ -1,0 +1,5 @@
+namespace bp.h3front
+
+test "h3front package loads" {
+    assert ready()
+}

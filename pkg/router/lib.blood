@@ -1,0 +1,495 @@
+namespace bp.router
+
+/// Why a route table could not be built.
+@derive(Show)
+pub struct BuildError {
+    pub message: str,
+}
+
+/// One origin host/port after URL parse.
+pub struct Backend {
+    pub address: str,
+    pub host: str,
+    pub port: u16,
+    pub use_tls: bool = false,
+}
+
+/// One load-balanced origin plus weight.
+pub struct Member {
+    pub backend: Backend,
+    pub weight: u32 = 1,
+}
+
+/// Compiled host/path route.
+pub struct Route {
+    pub path: str,
+    pub path_type: bp.config.PathMatchType,
+    pub backend: Backend,
+    pub members: Vec<Member> = [],
+    pub pool: str = "",
+    pub rewrite: Option<str> = .None,
+    pub strip_prefix: Option<str> = .None,
+    pub forward_client_ip: bool = true,
+    pub health_path: Option<str> = .None,
+    pub health_interval_secs: u64 = 0,
+    pub algorithm: str = "round-robin",
+}
+
+/// Result of a host + path match.
+pub struct Hit {
+    pub route_path: str,
+    pub backend: Backend,
+    pub members: Vec<Member> = [],
+    pub pool: str = "",
+    pub rewrite: Option<str> = .None,
+    pub strip_prefix: Option<str> = .None,
+    pub forward_client_ip: bool = true,
+    pub health_path: Option<str> = .None,
+    pub health_interval_secs: u64 = 0,
+    pub algorithm: str = "round-robin",
+}
+
+/// Host (lowercase) -> routes, longest prefix first.
+pub struct RouteTable {
+    pub routes: Map<str, Vec<Route>> = Map.new(),
+}
+
+/// Host and path matching.
+pub fn ready() -> bool {
+    true
+}
+
+/// Lowercase host and strip a trailing port. IPv6 literals keep the address.
+pub fn normalize_host(host: str) -> str {
+    let h: str = host.trim().clone()
+    if h.is_empty() { return "" }
+    if h.starts_with("[") {
+        if find_opt(h, "]") is .Some(end) {
+            return std.text.ascii_lower_str(owned_slice(h, 1, end))
+        }
+        return std.text.ascii_lower_str(h)
+    }
+    let colons: u64 = count_byte(h, ':')
+    if colons == 1 {
+        if find_opt(h, ":") is .Some(at) {
+            return std.text.ascii_lower_str(owned_slice(h, 0, at))
+        }
+    }
+    std.text.ascii_lower_str(h)
+}
+
+/// True when `*.suffix` covers `host` as a single extra label.
+pub fn wildcard_covers_host(wildcard: str, host: str) -> bool {
+    let w: str = wildcard.trim().clone()
+    let h: str = std.text.ascii_lower_str(host.trim().clone())
+    if w.is_empty() || h.is_empty() { return false }
+    if !w.starts_with("*") {
+        return std.text.eq_ignore_ascii_case(w, h)
+    }
+    let suffix: str = if w.len() > 1 { w[1..w.len()] } else { "" }
+    if suffix.is_empty() { return false }
+    if !h.ends_with(suffix) || h.len() <= suffix.len() { return false }
+    let prefix: str = h[0..h.len() - suffix.len()]
+    !prefix.is_empty() && !prefix.contains(".")
+}
+
+/// Parse `http://host:port`, `https://…`, or `host:port` into a backend.
+pub fn parse_upstream(raw: str) -> Option<Backend> {
+    let trimmed: str = trim_semi(raw.trim().clone())
+    if trimmed.is_empty() { return .None }
+    if trimmed.contains("://") {
+        return parse_url_upstream(trimmed)
+    }
+    parse_host_port(trimmed)
+}
+
+/// Build a table from a loaded document. Sites win when present.
+pub fn from_document(doc: bp.config.Document) -> RouteTable fails { BuildError } {
+    if !doc.sites.is_empty() {
+        from_sites(doc)?
+    } else {
+        from_legacy(doc.routes)?
+    }
+}
+
+pub fn RouteTable.has_host(table: RouteTable, host: str) -> bool {
+    let h: str = normalize_host(host)
+    if h.is_empty() { return false }
+    table.routes_for_host(h).is_some()
+}
+
+pub fn RouteTable.match_hit(table: RouteTable, host: str, path: str) -> Option<Hit> {
+    let .Some(routes) = table.routes_for_host(normalize_host(host)) else { return .None }
+    for route in routes {
+        if path_matches(route.path_type, route.path, path) {
+            return .Some(Hit {
+                route_path: route.path.clone(),
+                backend: route.backend.clone(),
+                members: clone_members(route.members),
+                pool: route.pool.clone(),
+                rewrite: route.rewrite.clone(),
+                strip_prefix: route.strip_prefix.clone(),
+                forward_client_ip: route.forward_client_ip,
+                health_path: route.health_path.clone(),
+                health_interval_secs: route.health_interval_secs,
+                algorithm: route.algorithm.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn RouteTable.route_count(table: RouteTable) -> u64 {
+    let n: u64 = 0
+    for key in owned_keys(table.routes) {
+        if table.routes.get_view(key) is .Some(routes) {
+            n += routes.len()
+        }
+    }
+    n
+}
+
+priv fn RouteTable.routes_for_host(table: RouteTable, host: str) -> Option<view Vec<Route>> {
+    if host.is_empty() { return .None }
+    if table.routes.get_view(host) is .Some(routes) {
+        return .Some(routes)
+    }
+    let best_score: u64 = 0
+    let best_key: str = ""
+    for key in owned_keys(table.routes) {
+        if key.starts_with("*.") && wildcard_covers_host(key, host) {
+            let suffix_len: u64 = if key.len() > 1 { key.len() - 1 } else { 0 }
+            if suffix_len > best_score {
+                best_score = suffix_len
+                best_key = key.clone()
+            }
+        }
+    }
+    if best_score > 0 {
+        return table.routes.get_view(best_key)
+    }
+    table.routes.get_view("*")
+}
+
+priv fn from_sites(doc: bp.config.Document) -> RouteTable fails { BuildError } {
+    let backends: Map<str, bp.config.Backend> = Map.new()
+    for b in doc.backends {
+        backends.insert(b.name.clone(), b.clone())
+    }
+    let by_host: Map<str, Vec<Route>> = Map.new()
+    for site in doc.sites {
+        let host: str = std.text.ascii_lower_str(site.host.trim())
+        if host.is_empty() { continue }
+        let .Some(backend) = backends.get_view(site.backend) else {
+            fail BuildError { message: "site $host references unknown backend '${site.backend}'" }
+        }
+        if backend.upstreams.is_empty() {
+            fail BuildError { message: "backend '${site.backend}' has no upstreams" }
+        }
+        let .Some(first) = backend.upstreams.get_view(0) else {
+            fail BuildError { message: "backend '${site.backend}' has no upstreams" }
+        }
+        let .Some(default_target) = parse_upstream(first.addr) else {
+            fail BuildError { message: "invalid upstream '${first.addr}' for backend '${site.backend}'" }
+        }
+        let members: Vec<Member> = parse_members(backend.upstreams, site.backend)?
+        if site.routes.is_empty() {
+            push_route(mut by_host, host, make_pool_route("/", .Prefix, .None, default_target, members, site.backend, site.forward_client_ip, backend.health_path, backend.health_interval_secs, backend.algorithm))
+        } else {
+            for r in site.routes {
+                let target: Backend = resolve_route_target(r, default_target, host)?
+                let route_members: Vec<Member> = if route_overrides_upstream(r) {
+                    [Member { backend: target.clone(), weight: 1 }]
+                } else {
+                    clone_members(members)
+                }
+                push_route(mut by_host, host, make_pool_route(r.path, r.path_type, path_only_rewrite(r.rewrite), target, route_members, site.backend, site.forward_client_ip, backend.health_path, backend.health_interval_secs, backend.algorithm))
+            }
+        }
+    }
+    from_routes(move by_host)
+}
+
+priv fn from_legacy(specs: Vec<bp.config.LegacyRoute>) -> RouteTable fails { BuildError } {
+    let by_host: Map<str, Vec<Route>> = Map.new()
+    for spec in specs {
+        let .Some(backend) = parse_upstream(spec.upstream) else {
+            fail BuildError { message: "invalid upstream '${spec.upstream}'" }
+        }
+        let path_type: bp.config.PathMatchType = bp.config.parse_path_type(spec.path_type)
+        let hosts: Vec<str> = []
+        for h in spec.hosts { hosts.push(h.clone()) }
+        if spec.host is .Some(h) { hosts.push(h.clone()) }
+        if hosts.is_empty() { hosts.push("*") }
+        for host in hosts {
+            let pool: str = "${host}${spec.path}"
+            push_route(
+                mut by_host,
+                std.text.ascii_lower_str(host),
+                make_pool_route(spec.path, path_type, .None, backend, [Member { backend: backend.clone(), weight: 1 }], pool, false, .None, 0, "round-robin"),
+            )
+        }
+    }
+    from_routes(move by_host)
+}
+
+priv fn from_routes(move by_host: Map<str, Vec<Route>>) -> RouteTable {
+    let sorted: Map<str, Vec<Route>> = Map.new()
+    for key in owned_keys(by_host) {
+        if by_host.get_cloned(key) is .Some(routes) {
+            routes.sort_by { a, b =>
+                if a.path.len() > b.path.len() { .Less }
+                else if a.path.len() < b.path.len() { .Greater }
+                else { .Equal }
+            }
+            sorted.insert(key.clone(), move routes)
+        }
+    }
+    RouteTable { routes: move sorted }
+}
+
+priv fn resolve_route_target(route: bp.config.PathRewrite, default_target: Backend, host: str) -> Backend fails { BuildError } {
+    if route.upstream is .Some(raw) {
+        let trimmed: str = raw.trim()
+        if !trimmed.is_empty() {
+            let .Some(parsed) = parse_upstream(trimmed) else {
+                fail BuildError { message: "invalid per-route upstream '$trimmed' for site $host path '${route.path}'" }
+            }
+            return parsed
+        }
+    }
+    if route.rewrite is .Some(raw) {
+        let trimmed: str = raw.trim()
+        if looks_like_upstream_url(trimmed) {
+            let .Some(parsed) = parse_upstream(trimmed) else {
+                fail BuildError { message: "invalid rewrite-as-upstream '$trimmed' for site $host path '${route.path}'" }
+            }
+            return parsed
+        }
+    }
+    default_target.clone()
+}
+
+priv fn path_only_rewrite(rewrite: Option<str>) -> Option<str> {
+    let .Some(raw) = rewrite else { return .None }
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() || looks_like_upstream_url(trimmed) { return .None }
+    .Some(trimmed)
+}
+
+priv fn make_route(path: str, path_type: bp.config.PathMatchType, rewrite: Option<str>, backend: Backend, forward_client_ip: bool) -> Route {
+    make_pool_route(path, path_type, rewrite, backend, [Member { backend: backend.clone(), weight: 1 }], "", forward_client_ip, .None, 0, "round-robin")
+}
+
+priv fn make_pool_route(
+    path: str,
+    path_type: bp.config.PathMatchType,
+    rewrite: Option<str>,
+    backend: Backend,
+    members: Vec<Member>,
+    pool: str,
+    forward_client_ip: bool,
+    health_path: Option<str>,
+    health_interval_secs: u64,
+    algorithm: str,
+) -> Route {
+    let strip: Option<str> = .None
+    let stored_rewrite: Option<str> = rewrite.clone()
+    if rewrite is .Some(rw) {
+        if rw == "/" && path != "/" {
+            strip = .Some(trim_trailing_slash(path))
+            stored_rewrite = .None
+        }
+    }
+    Route {
+        path: path.clone(),
+        path_type,
+        backend: backend.clone(),
+        members: clone_members(members),
+        pool: pool.clone(),
+        rewrite: stored_rewrite,
+        strip_prefix: strip,
+        forward_client_ip,
+        health_path: health_path.clone(),
+        health_interval_secs,
+        algorithm: algorithm.clone(),
+    }
+}
+
+priv fn parse_members(upstreams: Vec<bp.config.Upstream>, backend_name: str) -> Vec<Member> fails { BuildError } {
+    let out: Vec<Member> = []
+    for up in upstreams {
+        let .Some(parsed) = parse_upstream(up.addr) else {
+            fail BuildError { message: "invalid upstream '${up.addr}' for backend '$backend_name'" }
+        }
+        let weight: u32 = if up.weight == 0 { 1 } else { up.weight }
+        out.push(Member { backend: parsed, weight })
+    }
+    out
+}
+
+priv fn clone_members(members: Vec<Member>) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for m in members {
+        out.push(Member { backend: m.backend.clone(), weight: m.weight })
+    }
+    out
+}
+
+priv fn route_overrides_upstream(route: bp.config.PathRewrite) -> bool {
+    if route.upstream is .Some(raw) {
+        if !raw.trim().is_empty() { return true }
+    }
+    if route.rewrite is .Some(raw) {
+        if looks_like_upstream_url(raw.trim()) { return true }
+    }
+    false
+}
+
+priv fn path_matches(path_type: bp.config.PathMatchType, rule_path: str, request_path: str) -> bool {
+    if path_type is .Exact {
+        return rule_path == request_path
+    }
+    if path_type is .Prefix {
+        if request_path == rule_path { return true }
+        if rule_path.ends_with("/") {
+            return request_path.starts_with(rule_path)
+        }
+        return request_path == rule_path || request_path.starts_with("$rule_path/")
+    }
+    request_path.starts_with(rule_path)
+}
+
+priv fn parse_url_upstream(raw: str) -> Option<Backend> {
+    let .Some(sep) = find_opt(raw, "://") else { return .None }
+    let scheme: str = std.text.ascii_lower_str(owned_slice(raw, 0, sep))
+    let rest: str = owned_slice(raw, sep + 3, raw.len())
+    if scheme == "file" {
+        let path: str = if rest.starts_with("/") { rest.clone() } else { "/$rest" }
+        return .Some(Backend { address: "file:$path", host: "file:$path", port: 0, use_tls: false })
+    }
+    if scheme == "consul" {
+        let name: str = consul_service_name(rest)
+        if name.is_empty() { return .None }
+        return .Some(Backend { address: "consul:$name", host: name.clone(), port: 0, use_tls: false })
+    }
+    if scheme == "auto" {
+        let authority: str = if find_opt(rest, "/") is .Some(at) { owned_slice(rest, 0, at) } else { rest.clone() }
+        if authority.is_empty() { return .None }
+        let parsed: Backend = parse_host_port(authority) ?? return .None
+        let port: u16 = if authority_has_port(authority) { parsed.port } else { 443 }
+        let host: str = parsed.host
+        return .Some(Backend { address: "auto:$host:$port", host, port, use_tls: false })
+    }
+    if scheme != "http" && scheme != "https" { return .None }
+    let authority: str = if find_opt(rest, "/") is .Some(at) { owned_slice(rest, 0, at) } else { rest.clone() }
+    if authority.is_empty() { return .None }
+    let use_tls: bool = scheme == "https"
+    let default_port: u16 = if use_tls { 443 } else { 80 }
+    let parsed: Backend = parse_host_port(authority) ?? return .None
+    let port: u16 = if authority_has_port(authority) { parsed.port } else { default_port }
+    let host: str = parsed.host
+    let address: str = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+    .Some(Backend { address, host, port, use_tls })
+}
+
+priv fn authority_has_port(authority: str) -> bool {
+    if authority.starts_with("[") {
+        if find_opt(authority, "]") is .Some(end) {
+            return end + 1 < authority.len() && authority.byte(end + 1) == ':'
+        }
+        return false
+    }
+    count_byte(authority, ':') == 1
+}
+
+priv fn parse_host_port(raw: str) -> Option<Backend> {
+    let without_path: str = if find_opt(raw, "/") is .Some(at) { owned_slice(raw, 0, at) } else { raw.clone() }
+    if without_path.starts_with("[") {
+        if find_opt(without_path, "]") is .Some(end) {
+            let host: str = normalize_upstream_host(owned_slice(without_path, 1, end))
+            let port: u16 = 80
+            if end + 1 < without_path.len() && without_path.byte(end + 1) == ':' {
+                port = std.num.parse_u16(owned_slice(without_path, end + 2, without_path.len())) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .None,
+                }
+            }
+            return .Some(Backend { address: "[$host]:$port", host: move host, port, use_tls: false })
+        }
+    }
+    if count_byte(without_path, ':') == 1 {
+        if find_opt(without_path, ":") is .Some(at) {
+            let host: str = normalize_upstream_host(owned_slice(without_path, 0, at))
+            let port: u16 = std.num.parse_u16(owned_slice(without_path, at + 1, without_path.len())) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            return .Some(Backend { address: "$host:$port", host: move host, port, use_tls: false })
+        }
+    }
+    let host: str = normalize_upstream_host(without_path)
+    if host.is_empty() { return .None }
+    .Some(Backend { address: "$host:80", host: move host, port: 80, use_tls: false })
+}
+
+priv fn normalize_upstream_host(host: str) -> str {
+    if std.text.eq_ignore_ascii_case(host, "localhost") { "127.0.0.1" } else { host.clone() }
+}
+
+priv fn consul_service_name(rest: str) -> str {
+    let trimmed: str = rest.trim().clone()
+    if trimmed.starts_with("/") {
+        return owned_slice(trimmed, 1, trimmed.len()).trim().clone()
+    }
+    if find_opt(trimmed, "/") is .Some(at) {
+        return owned_slice(trimmed, 0, at)
+    }
+    trimmed
+}
+
+priv fn looks_like_upstream_url(value: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(value)
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("localhost:")
+        || lower.starts_with("127.0.0.1:")
+        || lower.starts_with("[::1]:")
+}
+
+priv fn push_route(mut by_host: Map<str, Vec<Route>>, host: str, move route: Route) {
+    let routes: Vec<Route> = by_host.lookup(host) ?? []
+    routes.push(move route)
+    by_host.insert(host.clone(), move routes)
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    (try s.find(needle)).ok()
+}
+
+priv fn owned_slice(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() { return "" }
+    s[from..to].clone()
+}
+
+priv fn owned_keys(m: Map<str, Vec<Route>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in m.keys_view() {
+        out.push(key.clone())
+    }
+    out
+}
+
+priv fn count_byte(s: str, needle: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == needle { n += 1 }
+    }
+    n
+}
+
+priv fn trim_semi(s: str) -> str {
+    if s.ends_with(";") { owned_slice(s, 0, s.len() - 1).trim() } else { s.clone() }
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    if s.len() > 1 && s.ends_with("/") { owned_slice(s, 0, s.len() - 1) } else { s.clone() }
+}

@@ -1,0 +1,6 @@
+namespace bp.acme
+
+/// ACME HTTP-01 and DNS-01.
+pub fn ready() -> bool {
+    true
+}

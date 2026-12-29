@@ -2,7 +2,7 @@
 
 Target: rewrite [pertisk-proxy](/Users/dotnetnat/projects/pertisk-tech/pertisk-proxy) (Rust + Pingora) as a Blood reverse proxy in this repo.
 
-Status of this folder: planning only. Implementation has not started.
+Status of this folder: T00–T02 and T06–T08 are done. T03 still needs socket client-IP / `Host` override. T04 has WebSocket splice and SSE; inbound request streaming is still buffered. T05 has TLS 1.3 HTTP/1.1 and SNI; HTTP/2 waits on Blood `run_tls` ALPN. HTTPS origins verify against system roots; Blood has no skip-verify switch.
 
 ## Read first
 

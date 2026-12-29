@@ -1,0 +1,5 @@
+routes:
+  - host: app.example.com
+    path: /
+    path_type: prefix
+    upstream: http://127.0.0.1:18081

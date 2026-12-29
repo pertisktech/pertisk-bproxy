@@ -1,0 +1,317 @@
+namespace bp.proxy
+
+/// True for an HTTP/1.1 GET that asks to upgrade to WebSocket.
+pub fn is_websocket_upgrade(req: http.Request) -> bool {
+    if req.method() != http.Method.Get { return false }
+    if !req.head.is_upgrade() { return false }
+    let proto: str = req.head.upgrade_protocol(req.rx.view_of()) ?? ""
+    std.text.eq_ignore_ascii_case(proto, "websocket")
+}
+
+/// `https://host[:port]/path?query` redirect target for `AUTO_HTTPS`.
+pub fn https_redirect_url(host: str, path: str, query: str, https_port: u16) -> str {
+    let bare: str = bp.router.normalize_host(host)
+    let h: str = if bare.is_empty() {
+        "localhost"
+    } else if bare.contains(":") {
+        "[$bare]"
+    } else {
+        bare
+    }
+    let p: str = if path.is_empty() { "/" } else { path.clone() }
+    let port_suffix: str = if https_port == 443 { "" } else { ":$https_port" }
+    if query.is_empty() {
+        "https://$h$port_suffix$p"
+    } else {
+        "https://$h$port_suffix$p?$query"
+    }
+}
+
+/// 308 response that sends the client to the HTTPS URL.
+pub fn https_redirect_response(host: str, path: str, query: str, https_port: u16) -> http.Response {
+    let url: str = https_redirect_url(host, path, query, https_port)
+    http.Response.empty(308).with_header("Location", url)
+}
+
+/// Handshake the origin, returning the origin fd and bytes already read past the 101 head.
+pub fn origin_websocket_handshake(req: http.Request, hit: bp.router.Hit) -> (i32, Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = origin_socket(hit.backend)?
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 10, nsec: 0 }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout))?
+    let wire: Vec<u8> = websocket_request_bytes(req, hit)
+    let sent: bool = (try std.sys.Net.send(fd, wire.view_of())) is .Ok(())
+    if !sent {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io_of(std.os.ECONNRESET, hit.backend.address)
+    }
+    let (ok, leftover) = read_origin_101(fd)
+    if !ok {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io_of(std.os.EPROTO, hit.backend.address)
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("origin nonblocking failed on $path: $kind"),
+    }
+    let raw: i32 = std.os.into_raw(move fd)
+    (raw, leftover)
+}
+
+/// Close a raw origin descriptor stored in the pending map.
+pub fn close_raw(raw: i32) needs { std.sys.Net } {
+    if raw < 0 { return }
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+/// Drain splice jobs until the channel closes.
+///
+/// Blood `fork` cannot take a non-`Shareable` `SpliceJob`, so splices run on this worker.
+/// HTTP `Outcome.Pipe` traffic stays on the reactor; a second WebSocket waits in `jobs`.
+pub fn run_splicer(jobs: std.sync.Channel<SpliceJob>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    loop {
+        let job: SpliceJob = jobs.recv() catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        splice_job(move job)
+    }
+}
+
+priv fn splice_job(move job: SpliceJob) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let client_fd: std.os.Fd = std.os.from_raw(job.client_raw)
+    let origin_fd: std.os.Fd = std.os.from_raw(job.origin_raw)
+    std.sys.Net.set_nonblocking(client_fd, true) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("client nonblocking failed on $path: $kind"),
+    }
+    std.sys.Net.set_nonblocking(origin_fd, true) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("origin nonblocking failed on $path: $kind"),
+    }
+    let id_c: http.ConnId = http.ConnId { slot: 1, gen: 1 }
+    let id_o: http.ConnId = http.ConnId { slot: 2, gen: 1 }
+    let client: http.Duplex = http.Duplex.from_fd(id_c, move client_fd, std.bytes.Bytes.from_vec(job.client_pre))
+    let origin: http.Duplex = http.Duplex.from_fd(id_o, move origin_fd, std.bytes.Bytes.from_vec(job.origin_pre))
+    splice_duplex(move client, move origin)
+}
+
+priv fn splice_duplex(move client0: http.Duplex, move origin0: http.Duplex) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            client0.close()
+            origin0.close()
+            return
+        },
+    }
+    let client_tok: std.sys.Token = std.sys.Token { raw: 1 }
+    let origin_tok: std.sys.Token = std.sys.Token { raw: 2 }
+    let readable: std.sys.Interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poller, client0.fd(), client_tok, readable) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("poll client failed on $path: $kind"),
+    }
+    std.sys.Poll.register(mut poller, origin0.fd(), origin_tok, readable) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("poll origin failed on $path: $kind"),
+    }
+    let client: http.Duplex = move client0
+    let origin: http.Duplex = move origin0
+    let client_open: bool = true
+    let origin_open: bool = true
+    let events: Vec<std.sys.PollEvent> = []
+    while client_open || origin_open {
+        if client.buffered_len() > 0 && origin_open {
+            let (c2, o2, ok) = pump(move client, move origin)
+            client = move c2
+            origin = move o2
+            if !ok { break }
+        }
+        if origin.buffered_len() > 0 && client_open {
+            let (o2, c2, ok) = pump(move origin, move client)
+            origin = move o2
+            client = move c2
+            if !ok { break }
+        }
+        events.clear()
+        let n: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(30_000_000_000)) catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("poll wait failed on $path: $kind")
+                0
+            },
+        }
+        if n == 0 { continue }
+        for ev in events {
+            if ev.token.raw == 1 && client_open {
+                let (c2, o2, alive, peer_alive) = pump_ready(move client, move origin, ev.hangup || ev.error)
+                client = move c2
+                origin = move o2
+                client_open = alive
+                if !peer_alive { origin_open = false }
+            }
+            if ev.token.raw == 2 && origin_open {
+                let (o2, c2, alive, peer_alive) = pump_ready(move origin, move client, ev.hangup || ev.error)
+                origin = move o2
+                client = move c2
+                origin_open = alive
+                if !peer_alive { client_open = false }
+            }
+        }
+        if !client_open || !origin_open { break }
+    }
+    std.sys.Poll.close(mut poller) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("poll close failed on $path: $kind"),
+    }
+    client.close()
+    origin.close()
+}
+
+priv fn pump_ready(move from: http.Duplex, move to: http.Duplex, hangup: bool) -> (http.Duplex, http.Duplex, bool, bool) needs { std.sys.Net } {
+    let (f2, t2, ok) = pump(move from, move to)
+    if !ok { return (move f2, move t2, false, false) }
+    if hangup && f2.buffered_len() == 0 {
+        return (move f2, move t2, false, true)
+    }
+    (move f2, move t2, true, true)
+}
+
+priv fn pump(move from: http.Duplex, move to: http.Duplex) -> (http.Duplex, http.Duplex, bool) needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let (f1, flow) = from.read(mut buf, 16_384)
+    match flow {
+        http.DuplexFlow.Moved { n } => {
+            if n == 0 { return (move f1, move to, true) }
+            write_all_duplex(move f1, move to, buf.view_of())
+        },
+        http.DuplexFlow.Blocked => (move f1, move to, true),
+        http.DuplexFlow.Ended => (move f1, move to, false),
+        http.DuplexFlow.Failed { .. } => (move f1, move to, false),
+    }
+}
+
+priv fn write_all_duplex(move from: http.Duplex, move to0: http.Duplex, data: [u8]) -> (http.Duplex, http.Duplex, bool) needs { std.sys.Net } {
+    let to: http.Duplex = move to0
+    let off: u64 = 0
+    while off < data.len() {
+        let (t1, flow) = to.write(data[off..data.len()])
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                if n == 0 { return finish_write(move from, move t1, false) }
+                off += n
+                to = move t1
+            },
+            http.DuplexFlow.Blocked => {
+                to = move t1
+            },
+            http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. } => {
+                return finish_write(move from, move t1, false)
+            },
+        }
+    }
+    finish_write(move from, move to, true)
+}
+
+priv fn finish_write(move from: http.Duplex, move to: http.Duplex, ok: bool) -> (http.Duplex, http.Duplex, bool) needs { std.sys.Net } {
+    let (t1, _flushed) = to.flush()
+    (move from, move t1, ok)
+}
+
+priv fn origin_socket(backend: bp.router.Backend) -> std.sys.SocketAddr fails { std.sys.IoError } {
+    std.sys.SocketAddr.parse_ip(backend.host, backend.port) catch {
+        std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, backend.address),
+    }
+}
+
+priv fn websocket_request_bytes(req: http.Request, hit: bp.router.Hit) -> Vec<u8> {
+    let path_bytes: [u8] = req.path()
+    let path: str = std.text.from_utf8_slice(path_bytes) ?? "/"
+    let query_bytes: [u8] = req.query()
+    let query: str = std.text.from_utf8_slice(query_bytes) ?? ""
+    let fwd_path: str = upstream_path(hit, path)
+    let target: str = if query.is_empty() { fwd_path } else { "$fwd_path?$query" }
+    let host: str = if hit.backend.host.contains(":") && !hit.backend.host.starts_with("[") {
+        "[${hit.backend.host}]:${hit.backend.port}"
+    } else {
+        "${hit.backend.host}:${hit.backend.port}"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("GET $target HTTP/1.1\r\n")
+    out.push_str("Host: $host\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    let public_host: str = req.header("Host") ?? ""
+    if !public_host.is_empty() {
+        out.push_str("X-Forwarded-Host: $public_host\r\n")
+    }
+    out.push_str("X-Forwarded-Proto: http\r\n")
+    copy_ws_headers(req, mut out)
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn copy_ws_headers(req: http.Request, mut out: std.bytes.Bytes) {
+    let rx: [u8] = req.rx.view_of()
+    let start: u64 = req.head.headers.off.to_u64()
+    let end: u64 = start + req.head.headers.len.to_u64()
+    if end > rx.len() { return }
+    let pos: u64 = start
+    while pos < end {
+        let colon: u64 = find_byte_from(rx, pos, end, ':')
+        if colon >= end { break }
+        let line_end: u64 = find_byte_from(rx, colon, end, '\r')
+        if line_end >= end { break }
+        let name: str = slice_text(rx, pos, colon) ?? ""
+        let value: str = trim_ows(rx, colon + 1, line_end)
+        if keep_ws_header(name) {
+            out.push_str("$name: $value\r\n")
+        }
+        pos = line_end + 1
+        if pos < end && rx[pos] == '\n' { pos += 1 }
+    }
+}
+
+priv fn keep_ws_header(name: str) -> bool {
+    if name.is_empty() { return false }
+    if std.text.eq_ignore_ascii_case(name, "host") { return false }
+    if std.text.eq_ignore_ascii_case(name, "upgrade") { return false }
+    if std.text.eq_ignore_ascii_case(name, "connection") { return false }
+    if std.text.eq_ignore_ascii_case(name, "content-length") { return false }
+    if std.text.eq_ignore_ascii_case(name, "transfer-encoding") { return false }
+    if std.text.eq_ignore_ascii_case(name, "x-forwarded-host") { return false }
+    if std.text.eq_ignore_ascii_case(name, "x-forwarded-proto") { return false }
+    if std.text.eq_ignore_ascii_case(name, "x-real-ip") { return false }
+    true
+}
+
+priv fn read_origin_101(fd: std.os.Fd) -> (bool, Vec<u8>) needs { std.sys.Net, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: u64 = std.sys.Clock.now()
+    while buf.len() < 65_536 {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 1024) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { return (false, []) }
+        if find_headers_end(buf.view_of()) is .Some(at) {
+            let head: [u8] = buf.view_of()[0..at]
+            let ok: bool = status_is_101(head)
+            let rest: Vec<u8> = []
+            let view: [u8] = buf.view_of()
+            let i: u64 = at
+            while i < view.len() {
+                rest.push(view[i])
+                i += 1
+            }
+            return (ok, rest)
+        }
+        if std.sys.Clock.now() - start > 10_000_000_000 { return (false, []) }
+    }
+    (false, [])
+}
+
+priv fn find_headers_end(rx: [u8]) -> Option<u64> {
+    if rx.len() < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < rx.len() {
+        if rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' && rx[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn status_is_101(head: [u8]) -> bool {
+    let text: str = std.text.from_utf8_slice(head) ?? ""
+    text.starts_with("HTTP/1.1 101") || text.starts_with("HTTP/1.0 101")
+}

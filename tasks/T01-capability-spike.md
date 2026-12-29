@@ -21,11 +21,11 @@ Prove Blood can reverse-proxy before investing in admin, ACME, or Kubernetes.
 
 ## Work
 
-- [ ] Minimal proxy in `apps/proxy` or a throwaway `apps/spike`.
-- [ ] Local origin (`python -m http.server` or a tiny Blood origin).
-- [ ] Script: `curl`, `curl --http2`, large body, refused upstream.
-- [ ] Write `docs/spike-http.md` with API choices, limits (`max_head`, timeouts), and benchmark numbers.
-- [ ] List blockers (IPv6 dual-stack, TLS 1.2, H2 streaming reverse proxy, client default `allow_private_ips`).
+- [x] Minimal proxy in `apps/proxy` or a throwaway `apps/spike`.
+- [x] Local origin (`python -m http.server` or a tiny Blood origin).
+- [x] Script: `curl`, `curl --http2`, large body, refused upstream.
+- [x] Write `docs/spike-http.md` with API choices, limits (`max_head`, timeouts), and benchmark numbers.
+- [x] List blockers (IPv6 dual-stack, TLS 1.2, H2 streaming reverse proxy, client default `allow_private_ips`).
 
 ## Acceptance
 
@@ -35,3 +35,7 @@ Prove Blood can reverse-proxy before investing in admin, ACME, or Kubernetes.
 ## Out of scope
 
 Admin UI, SQLite, ACME, HTTP/3.
+
+## Spike result
+
+Go for HTTP/1.1 Phase 1. HTTPS/H2 and WebSocket stay on T04/T05. See [docs/spike-http.md](../docs/spike-http.md).

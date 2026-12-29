@@ -1,0 +1,568 @@
+namespace bp.proxy
+
+/// Hop-by-hop and framing headers that must not be forwarded.
+pub fn is_hop_by_hop(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "connection")
+        || std.text.eq_ignore_ascii_case(name, "keep-alive")
+        || std.text.eq_ignore_ascii_case(name, "proxy-connection")
+        || std.text.eq_ignore_ascii_case(name, "proxy-authenticate")
+        || std.text.eq_ignore_ascii_case(name, "proxy-authorization")
+        || std.text.eq_ignore_ascii_case(name, "te")
+        || std.text.eq_ignore_ascii_case(name, "trailer")
+        || std.text.eq_ignore_ascii_case(name, "transfer-encoding")
+        || std.text.eq_ignore_ascii_case(name, "upgrade")
+        || std.text.eq_ignore_ascii_case(name, "content-length")
+        || std.text.eq_ignore_ascii_case(name, "host")
+}
+
+/// True for kube/load-balancer probe paths answered on the proxy itself.
+pub fn is_health_path(path: str) -> bool {
+    path == "/healthz" || path == "/health" || path == "/readyz" || path == "/live" || path == "/ready" || path == "/api/health"
+}
+
+/// JSON probe bodies used by k6 and the admin health endpoints.
+pub fn is_json_health_path(path: str) -> bool {
+    path == "/api/health" || path == "/health" || path == "/live" || path == "/ready"
+}
+
+/// GET/HEAD probes short-circuit before routing.
+pub fn is_health_probe(method: http.Method, path: str) -> bool {
+    if method != http.Method.Get && method != http.Method.Head { return false }
+    is_health_path(path)
+}
+
+/// Probe response: JSON on `/api/health`/`/health`/`/live`/`/ready`, plain `ok` otherwise.
+pub fn health_response(path: str, method: http.Method) -> http.Response {
+    let json: bool = is_json_health_path(path)
+    if method == http.Method.Head {
+        if json {
+            return http.Response.empty(200).with_content_type("application/json")
+        }
+        return http.Response.empty(200)
+    }
+    if json {
+        return http.Response.text(200, "{\"status\":\"ok\"}").with_content_type("application/json")
+    }
+    http.Response.text(200, "ok")
+}
+
+/// Prometheus scrape response.
+pub fn metrics_response(c: bp.metrics.Counters) -> http.Response {
+    http.Response.text(200, bp.metrics.prometheus_text(c)).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
+/// Apply rewrite or strip-prefix, then keep a leading slash.
+pub fn upstream_path(hit: bp.router.Hit, request_path: str) -> str {
+    if hit.rewrite is .Some(rw) {
+        if rw.starts_with("/") { return rw.clone() }
+        return "/$rw"
+    }
+    if hit.strip_prefix is .Some(prefix) {
+        if request_path == prefix || request_path == "$prefix/" {
+            return "/"
+        }
+        if request_path.starts_with("$prefix/") {
+            return request_path[prefix.len()..request_path.len()].clone()
+        }
+    }
+    if request_path.is_empty() { "/" } else { request_path.clone() }
+}
+
+/// Build `scheme://host:port/path?query` for an `http` origin.
+pub fn origin_url(backend: bp.router.Backend, path: str, query: str) -> str {
+    let scheme: str = if backend.use_tls { "https" } else { "http" }
+    let host: str = if backend.host.contains(":") && !backend.host.starts_with("[") { "[${backend.host}]" } else { backend.host }
+    if query.is_empty() {
+        "$scheme://$host:${backend.port}$path"
+    } else {
+        "$scheme://$host:${backend.port}$path?$query"
+    }
+}
+
+/// Copy inbound headers onto `creq`, dropping hop-by-hop names and Connection tokens.
+pub fn copy_request_headers(req: http.Request, mut creq: http.ClientRequest) fails { http.InvalidHeader } {
+    let nominated: Vec<str> = connection_tokens(req)
+    let rx: [u8] = req.rx.view_of()
+    let start: u64 = req.head.headers.off.to_u64()
+    let end: u64 = start + req.head.headers.len.to_u64()
+    if end > rx.len() { return }
+    let pos: u64 = start
+    while pos < end {
+        let colon: u64 = find_byte_from(rx, pos, end, ':')
+        if colon >= end { break }
+        let line_end: u64 = find_byte_from(rx, colon, end, '\r')
+        if line_end >= end { break }
+        let name: str = slice_text(rx, pos, colon) ?? ""
+        let value: str = trim_ows(rx, colon + 1, line_end)
+        if !name.is_empty() && !skip_header(name, nominated) {
+            creq.headers.append(name, value)?
+        }
+        pos = line_end + 1
+        if pos < end && rx[pos] == '\n' { pos += 1 }
+    }
+}
+
+/// Inject forwarded headers used by origin apps.
+pub fn inject_forwarded(req: http.Request, mut creq: http.ClientRequest, host: str, proto: str, forward_client_ip: bool) fails { http.InvalidHeader } {
+    // Blood's HTTP client writes `Host` from the origin URL and rejects a caller `Host`.
+    // Keep the public hostname on `X-Forwarded-Host` until that client allows an override.
+    if !host.is_empty() {
+        creq.headers.set("X-Forwarded-Host", host)?
+    }
+    creq.headers.set("X-Forwarded-Proto", proto)?
+    if !forward_client_ip { return }
+    // Socket peer is not on RequestMeta yet, so keep a trusted inbound chain and drop
+    // spoofable X-Real-IP until the peer address is available.
+    if req.header("X-Forwarded-For") is .Some(existing) {
+        if !existing.trim().is_empty() {
+            creq.headers.set("X-Forwarded-For", existing)?
+        }
+    }
+}
+
+/// Build the origin request for a matched route.
+pub fn build_upstream(req: http.Request, hit: bp.router.Hit, proto: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let path_bytes: [u8] = req.path()
+    let path: str = std.text.from_utf8_slice(path_bytes) ?? "/"
+    let query_bytes: [u8] = req.query()
+    let query: str = std.text.from_utf8_slice(query_bytes) ?? ""
+    let fwd_path: str = upstream_path(hit, path)
+    let url: str = origin_url(hit.backend, fwd_path, query)
+    let creq: http.ClientRequest = http.ClientRequest.new(req.method(), url)
+    copy_request_headers(req, mut creq)?
+    let host: str = req.header("Host") ?? ""
+    inject_forwarded(req, mut creq, host, proto, hit.forward_client_ip)?
+    let body: [u8] = req.body_bytes()
+    if body.len() > 0 {
+        creq = creq.with_bytes_body(copy_bytes(body))
+    }
+    creq.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 0, idle_ms: 0 })
+}
+
+/// HTTP reverse-proxy engine.
+pub fn ready() -> bool {
+    true
+}
+
+/// Reverse-proxy Exchange: health, default deny, AUTO_HTTPS, WebSocket, then `Outcome.Pipe`.
+pub layer Engine(
+    move routes: Shared<Mutex<LiveState>>,
+    jobs: std.sync.Sink<SpliceJob>,
+    default_deny: bool,
+    auto_https: bool,
+    https_port: u16,
+    downstream_https: bool,
+): http.Exchange needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add_all_methods(mut b, "/*rest", 1)?
+        b.add_with_plan(http.Method.Get, "/healthz", 2, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Head, "/healthz", 3, http.BodyPlan.Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let path: str = std.text.from_utf8_slice(req.path()) ?? "/"
+        let host: str = req.header("Host") ?? ""
+        begin_obs(routes, meta, req, host, path, downstream_https)
+        if http.unmatched_response(req) is .Some(res) {
+            return reply_obs(routes, meta.request_id, move res)
+        }
+        if is_health_probe(req.method(), path) {
+            return reply_obs(routes, meta.request_id, health_response(path, req.method()))
+        }
+        if path == "/metrics" {
+            let counters: bp.metrics.Counters = Shared.with_mutex(routes) { mut live => clone_counters(live.metrics) }
+            return reply_obs(routes, meta.request_id, metrics_response(counters))
+        }
+        let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+        if default_deny && !table.has_host(host) {
+            return reply_obs(routes, meta.request_id, http.Response.text(404, "not found"))
+        }
+        if auto_https && !downstream_https {
+            let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+            return reply_obs(routes, meta.request_id, https_redirect_response(host, path, query, https_port))
+        }
+        let .Some(matched) = table.match_hit(host, path) else {
+            return reply_obs(routes, meta.request_id, http.Response.text(404, "not found"))
+        }
+        let resolved: Option<bp.router.Hit> = Shared.with_mutex(routes) { mut live => resolve_hit(mut live, move matched) }
+        let .Some(hit) = resolved else {
+            mark_upstream(routes, meta.request_id, "-")
+            return reply_obs(routes, meta.request_id, http.Response.text(503, "no healthy upstream"))
+        }
+        mark_upstream(routes, meta.request_id, hit.backend.address)
+        if bp.upstream.file_root(hit.backend.address) is .Some(root) {
+            return reply_obs(routes, meta.request_id, serve_file(root, path, req.method()))
+        }
+        if is_websocket_upgrade(req) {
+            if hit.backend.use_tls {
+                return reply_obs(routes, meta.request_id, http.Response.text(502, "tls websocket origin not available"))
+            }
+            return upgrade_websocket(routes, meta, req, hit)
+        }
+        let proto: str = if downstream_https { "https" } else { "http" }
+        let built: http.ClientRequest = build_upstream(req, hit, proto) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+                return reply_obs(routes, meta.request_id, http.Response.text(400, "invalid header"))
+            },
+        }
+        http.Outcome.Pipe { upstream: move built, flight: http.FlightId.new(meta.request_id) }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        set_obs_status(routes, meta.request_id, head.status)
+        if head.status == 101 {
+            finish_obs(routes, meta.request_id)
+        }
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        add_obs_bytes(routes, meta.request_id, chunk.len())
+        out.push_bytes(chunk)
+        if done { http.PullStep.Done } else { http.PullStep.More }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        finish_obs(routes, meta.request_id)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let pending: Option<PendingWs> = Shared.with_mutex(routes) { mut live => live.pending.shift_remove(meta.request_id) }
+        let (cfd, cbuf) = http.DetachedConn.into_fd(move detached)
+        let .Some(up) = pending else {
+            std.sys.Net.close_quiet(move cfd)
+            return .None
+        }
+        let job: SpliceJob = SpliceJob {
+            client_raw: std.os.into_raw(move cfd),
+            origin_raw: up.origin_raw,
+            client_pre: bytes_to_vec(move cbuf),
+            origin_pre: up.leftover,
+        }
+        match jobs.send(move job) {
+            .Ok(()) => .None,
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                close_raw(item.client_raw)
+                close_raw(item.origin_raw)
+                .None
+            },
+        }
+    }
+}
+
+/// Dedicated Prometheus Exchange: `/metrics` and `/health`.
+pub layer MetricsFront(move routes: Shared<Mutex<LiveState>>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/metrics", 1, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Head, "/metrics", 2, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/health", 3, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Head, "/health", 4, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/*rest", 5, http.BodyPlan.Discard)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(move res)
+        }
+        let path: str = std.text.from_utf8_slice(req.path()) ?? "/"
+        if path == "/metrics" {
+            let counters: bp.metrics.Counters = Shared.with_mutex(routes) { mut live => clone_counters(live.metrics) }
+            return http.Outcome.Reply(metrics_response(counters))
+        }
+        if path == "/health" {
+            return http.Outcome.Reply(http.Response.text(200, "OK"))
+        }
+        http.Outcome.Reply(http.Response.text(404, "not found"))
+    }
+}
+
+priv fn serve_file(root: str, path: str, method: http.Method) -> http.Response needs { std.sys.Fs } {
+    let .Some(file_path) = bp.upstream.safe_file(root, path) else {
+        return http.Response.text(404, "not found")
+    }
+    let st: std.sys.Stat = std.sys.Fs.stat(file_path) catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "not found"),
+    }
+    let target: str = if st.kind is .Dir { std.path.join(file_path, "index.html") } else { file_path }
+    let bytes: Vec<u8> = std.sys.Fs.read(target) catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "not found"),
+    }
+    let mime: str = bp.upstream.guess_mime(target)
+    if method == http.Method.Head {
+        return http.Response.empty(200).with_content_type(mime)
+    }
+    http.Response.bytes(200, move bytes).with_content_type(mime)
+}
+
+priv fn upgrade_websocket(routes: Shared<Mutex<LiveState>>, meta: http.RequestMeta, req: http.Request, hit: bp.router.Hit) -> http.Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let key: str = req.header("Sec-WebSocket-Key") ?? ""
+    let accept: str = http.websocket_accept_key(key)
+    if accept.is_empty() {
+        return http.Outcome.Reply(http.Response.text(400, "invalid websocket key"))
+    }
+    let hs: (i32, Vec<u8>) = origin_websocket_handshake(req, hit) catch {
+        std.sys.IoError { .. } => return http.Outcome.Reply(http.Response.text(502, "bad gateway")),
+    }
+    Shared.with_mutex(routes) { mut live =>
+        live.pending.insert(meta.request_id, PendingWs { origin_raw: hs.0, leftover: hs.1.clone() })
+    }
+    let head: http.ResponseHead = websocket_head(accept, req) catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            close_raw(hs.0)
+            Shared.with_mutex(routes) { mut live => live.pending.shift_remove(meta.request_id) }
+            return http.Outcome.Reply(http.Response.text(500, "upgrade failed"))
+        },
+    }
+    http.Outcome.Upgrade { head, flight: http.FlightId.new(meta.request_id) }
+}
+
+priv fn websocket_head(accept: str, req: http.Request) -> http.ResponseHead fails { http.InvalidHeader } {
+    let head: http.ResponseHead = http.ResponseHead.new(101)
+        .with_header("Upgrade", "websocket")?
+        .with_header("Connection", "Upgrade")?
+        .with_header("Sec-WebSocket-Accept", accept)?
+    if req.header("Sec-WebSocket-Protocol") is .Some(proto) {
+        if !proto.trim().is_empty() {
+            return head.with_header("Sec-WebSocket-Protocol", proto)?
+        }
+    }
+    head
+}
+
+priv fn bytes_to_vec(move buf: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn add_all_methods(mut b: http.RouterBuilder, pattern: str, base: u32) fails { http.RouteConflict } {
+    let plan: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: .Some(33_554_432) }
+    b.add_with_plan(http.Method.Get, pattern, base, plan)?
+    b.add_with_plan(http.Method.Head, pattern, base + 10, plan)?
+    b.add_with_plan(http.Method.Post, pattern, base + 20, plan)?
+    b.add_with_plan(http.Method.Put, pattern, base + 30, plan)?
+    b.add_with_plan(http.Method.Patch, pattern, base + 40, plan)?
+    b.add_with_plan(http.Method.Delete, pattern, base + 50, plan)?
+    b.add_with_plan(http.Method.Options, pattern, base + 60, plan)?
+}
+
+priv fn skip_header(name: str, nominated: Vec<str>) -> bool {
+    if is_hop_by_hop(name) { return true }
+    if std.text.eq_ignore_ascii_case(name, "x-forwarded-proto") { return true }
+    if std.text.eq_ignore_ascii_case(name, "x-forwarded-host") { return true }
+    if std.text.eq_ignore_ascii_case(name, "x-forwarded-for") { return true }
+    if std.text.eq_ignore_ascii_case(name, "x-real-ip") { return true }
+    for tok in nominated {
+        if std.text.eq_ignore_ascii_case(name, tok) { return true }
+    }
+    false
+}
+
+priv fn connection_tokens(req: http.Request) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(raw) = req.header("Connection") else { return out }
+    for part in raw.split(",") {
+        let tok: str = part.trim()
+        if !tok.is_empty() { out.push(tok) }
+    }
+    out
+}
+
+priv fn find_byte_from(rx: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let i: u64 = from
+    while i < to {
+        if rx[i] == needle { return i }
+        i += 1
+    }
+    to
+}
+
+priv fn slice_text(rx: [u8], from: u64, to: u64) -> Option<str> {
+    if from >= to || to > rx.len() { return .None }
+    (try std.text.from_utf8_slice(rx[from..to])).ok()
+}
+
+priv fn trim_ows(rx: [u8], from: u64, to: u64) -> str {
+    let a: u64 = from
+    let b: u64 = to
+    while a < b && (rx[a] == ' ' || rx[a] == '\t') { a += 1 }
+    while b > a && (rx[b - 1] == ' ' || rx[b - 1] == '\t') { b -= 1 }
+    slice_text(rx, a, b) ?? ""
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in src { out.push(b) }
+    out
+}
+
+priv fn reply_obs(routes: Shared<Mutex<LiveState>>, request_id: u64, move res: http.Response) -> http.Outcome {
+    let n: u64 = body_len(res)
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            live.pending_obs.insert(request_id, with_bytes_out(obs, n))
+        }
+    }
+    http.Outcome.Reply(move res)
+}
+
+priv fn begin_obs(routes: Shared<Mutex<LiveState>>, meta: http.RequestMeta, req: http.Request, host: str, path: str, https: bool) needs { std.sys.Clock } {
+    let probe: bool = is_health_probe(req.method(), path) || path == "/metrics"
+    let obs: bp.metrics.Observation = bp.metrics.Observation {
+        host: host.clone(),
+        path: path.clone(),
+        method: method_name(req.method()),
+        client: client_ip(req),
+        upstream: "-",
+        start_ns: std.sys.Clock.now(),
+        https,
+        probe,
+        bytes_in: req.body_bytes().len(),
+    }
+    Shared.with_mutex(routes) { mut live =>
+        live.pending_obs.insert(meta.request_id, move obs)
+        if !probe {
+            live.metrics.active_connections += 1
+        }
+    }
+}
+
+priv fn mark_upstream(routes: Shared<Mutex<LiveState>>, request_id: u64, upstream: str) {
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            live.pending_obs.insert(request_id, with_upstream(obs, upstream))
+        }
+    }
+}
+
+priv fn set_obs_status(routes: Shared<Mutex<LiveState>>, request_id: u64, status: u16) {
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            live.pending_obs.insert(request_id, with_status(obs, status))
+        }
+    }
+}
+
+priv fn add_obs_bytes(routes: Shared<Mutex<LiveState>>, request_id: u64, n: u64) {
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            live.pending_obs.insert(request_id, with_bytes_out(obs, obs.bytes_out + n))
+        }
+    }
+}
+
+priv fn finish_obs(routes: Shared<Mutex<LiveState>>, request_id: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    Shared.with_mutex(routes) { mut live =>
+        let .Some(obs) = live.pending_obs.shift_remove(request_id) else { return }
+        if !obs.probe && live.metrics.active_connections > 0 {
+            live.metrics.active_connections -= 1
+        }
+        if obs.https {
+            live.metrics.https_requests_total += 1
+        } else {
+            live.metrics.http_requests_total += 1
+        }
+        live.metrics.bytes_received_total += obs.bytes_in
+        live.metrics.bytes_sent_total += obs.bytes_out
+        if obs.status == 502 || obs.status == 503 || obs.status == 504 {
+            live.metrics.upstream_errors_total += 1
+        }
+        if obs.probe { return }
+        let now: u64 = std.sys.Clock.now()
+        let duration_ms: u64 = if now >= obs.start_ns { (now - obs.start_ns) / 1_000_000 } else { 0 }
+        live.logs.push(bp.metrics.response_entry(obs, duration_ms))
+        let line: str = bp.metrics.access_line(obs, duration_ms)
+        std.sys.Stdio.write_out("$line\n") catch {
+            std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("access log failed on $path: $kind"),
+        }
+    }
+}
+
+priv fn clone_counters(c: bp.metrics.Counters) -> bp.metrics.Counters {
+    bp.metrics.Counters {
+        http_requests_total: c.http_requests_total,
+        https_requests_total: c.https_requests_total,
+        h2_requests_total: c.h2_requests_total,
+        h3_requests_total: c.h3_requests_total,
+        upstream_errors_total: c.upstream_errors_total,
+        bytes_sent_total: c.bytes_sent_total,
+        bytes_received_total: c.bytes_received_total,
+        active_connections: c.active_connections,
+    }
+}
+
+priv fn with_status(obs: bp.metrics.Observation, status: u16) -> bp.metrics.Observation {
+    bp.metrics.Observation {
+        host: obs.host.clone(),
+        path: obs.path.clone(),
+        method: obs.method.clone(),
+        client: obs.client.clone(),
+        upstream: obs.upstream.clone(),
+        start_ns: obs.start_ns,
+        https: obs.https,
+        probe: obs.probe,
+        bytes_in: obs.bytes_in,
+        bytes_out: obs.bytes_out,
+        status,
+    }
+}
+
+priv fn with_bytes_out(obs: bp.metrics.Observation, bytes_out: u64) -> bp.metrics.Observation {
+    bp.metrics.Observation {
+        host: obs.host.clone(),
+        path: obs.path.clone(),
+        method: obs.method.clone(),
+        client: obs.client.clone(),
+        upstream: obs.upstream.clone(),
+        start_ns: obs.start_ns,
+        https: obs.https,
+        probe: obs.probe,
+        bytes_in: obs.bytes_in,
+        bytes_out,
+        status: obs.status,
+    }
+}
+
+priv fn with_upstream(obs: bp.metrics.Observation, upstream: str) -> bp.metrics.Observation {
+    bp.metrics.Observation {
+        host: obs.host.clone(),
+        path: obs.path.clone(),
+        method: obs.method.clone(),
+        client: obs.client.clone(),
+        upstream: upstream.clone(),
+        start_ns: obs.start_ns,
+        https: obs.https,
+        probe: obs.probe,
+        bytes_in: obs.bytes_in,
+        bytes_out: obs.bytes_out,
+        status: obs.status,
+    }
+}
+
+priv fn body_len(res: http.Response) -> u64 {
+    match res.body {
+        .Empty => 0,
+        .Text(text) => text.len(),
+        .Bytes(bytes) => bytes.len(),
+        .SizedEmpty(n) => n,
+    }
+}
+
+priv fn method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+priv fn client_ip(req: http.Request) -> str {
+    let .Some(raw) = req.header("X-Forwarded-For") else { return "-" }
+    let first: str = raw.split(",").get_cloned(0) ?? raw
+    let trimmed: str = first.trim().clone()
+    if trimmed.is_empty() { "-" } else { trimmed }
+}
