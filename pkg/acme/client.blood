@@ -1,0 +1,222 @@
+namespace bp.acme
+
+/// ACME directory URLs used by one order.
+pub struct Directory {
+    pub new_nonce: str,
+    pub new_account: str,
+    pub new_order: str,
+}
+
+/// Obtain a certificate for `order`. HTTP-01 publishes through the two closures.
+pub fn obtain(order: Order, account: [u8; 32], cert_key: [u8; 32], set_http01: (str, str) -> (), clear_http01: (str) -> (), set_txt: (str, str) -> str) -> Issued needs { http.Client, std.sys.Clock } fails { Error } {
+    let email: str = order.email.trim().clone()
+    if email.is_empty() || email.contains("@example.com") {
+        fail Error { message: "ACME requires a valid contact email" }
+    }
+    let hosts: Vec<str> = order_hosts(order.hosts, order.challenge)
+    if hosts.is_empty() {
+        fail Error { message: if is_dns01(order.challenge) { "no domains for ACME order" } else { "no non-wildcard domains for HTTP-01" } }
+    }
+    let dir_url: str = if order.directory.trim().is_empty() { fail Error { message: "ACME directory URL required" } } else { order.directory.trim().clone() }
+    let dir: Directory = fetch_directory(dir_url)?
+    let nonce0: str = fetch_nonce(dir.new_nonce)?
+    let (kid, nonce1) = ensure_account(dir.new_account, account, email, nonce0)?
+    let ids: str = identifiers_json(hosts)
+    let (order_body, nonce2, order_loc) = post_kid(account, kid, nonce1, dir.new_order, "{\"identifiers\":$ids}")?
+    let order_url: str = order_loc ?? fail Error { message: "ACME newOrder missing Location" }
+    let order_json: std.json.Value = parse_json(order_body)?
+    let nonce3: str = wait_authorizations(order_json, account, kid, nonce2, order.challenge, set_http01, clear_http01, set_txt)?
+    let finalize: str = json_str(order_json, "finalize") ?? fail Error { message: "ACME order missing finalize" }
+    let csr: Vec<u8> = csr_p256(cert_key, hosts.clone()) catch {
+        DerError { message } => fail Error { message },
+    }
+    let (_, nonce4, _) = post_kid(account, kid, nonce3, finalize, "{\"csr\":\"${b64url(csr.view_of())}\"}")?
+    let (ready, nonce5) = poll_order(order_url, account, kid, nonce4)?
+    let cert_url: str = json_str(ready, "certificate") ?? fail Error { message: "ACME order missing certificate URL" }
+    let (cert_pem, _, _) = post_kid(account, kid, nonce5, cert_url, "")?
+    let key_pem: str = p256_key_pem(cert_key) catch {
+        JoseError { message } => fail Error { message },
+    }
+    Issued { hosts: move hosts, cert_pem, key_pem }
+}
+
+priv fn fetch_directory(url: str) -> Directory needs { http.Client } fails { Error } {
+    let res: http.ClientResponse = http.Client.get(url) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Error { message: "ACME directory GET failed" },
+    }
+    if res.status < 200 || res.status >= 300 { fail Error { message: "ACME directory status ${res.status}" } }
+    let body: str = res.text() catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Error { message: "ACME directory body" },
+    }
+    let json: std.json.Value = parse_json(body)?
+    Directory {
+        new_nonce: json_str(json, "newNonce") ?? fail Error { message: "directory missing newNonce" },
+        new_account: json_str(json, "newAccount") ?? fail Error { message: "directory missing newAccount" },
+        new_order: json_str(json, "newOrder") ?? fail Error { message: "directory missing newOrder" },
+    }
+}
+
+priv fn fetch_nonce(url: str) -> str needs { http.Client } fails { Error } {
+    let res: http.ClientResponse = http.Client.head(url) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Error { message: "ACME newNonce failed" },
+    }
+    res.header("Replay-Nonce") ?? fail Error { message: "ACME newNonce missing Replay-Nonce" }
+}
+
+priv fn ensure_account(url: str, account: [u8; 32], email: str, nonce: str) -> (str, str) needs { http.Client } fails { Error } {
+    let payload: str = "{\"termsOfServiceAgreed\":true,\"contact\":[\"mailto:$email\"]}"
+    let jws: str = jws_jwk(account, nonce, url, payload) catch {
+        JoseError { message } => fail Error { message },
+    }
+    let res: http.ClientResponse = post_jose(url, jws)?
+    let kid: str = res.header("Location") ?? fail Error { message: "ACME newAccount missing Location" }
+    let next: str = res.header("Replay-Nonce") ?? nonce.clone()
+    if res.status != 200 && res.status != 201 {
+        fail Error { message: "ACME newAccount status ${res.status}" }
+    }
+    (kid, next)
+}
+
+priv fn post_kid(account: [u8; 32], kid: str, nonce: str, url: str, payload: str) -> (str, str, Option<str>) needs { http.Client } fails { Error } {
+    let jws: str = jws_kid(account, kid, nonce, url, payload) catch {
+        JoseError { message } => fail Error { message },
+    }
+    let res: http.ClientResponse = post_jose(url, jws)?
+    let body: str = res.text() catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Error { message: "ACME response body" },
+    }
+    let next: str = res.header("Replay-Nonce") ?? nonce.clone()
+    let location: Option<str> = res.header("Location")
+    if res.status < 200 || res.status >= 300 {
+        fail Error { message: "ACME POST $url status ${res.status}: $body" }
+    }
+    (body, next, location)
+}
+
+priv fn post_jose(url: str, jws: str) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let req: http.ClientRequest = http.ClientRequest.post(url).with_text_body(jws).with_header("Content-Type", "application/jose+json").with_header("User-Agent", "pertisk-b-proxy") catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            fail Error { message: "ACME request header failed" }
+        },
+    }
+    http.Client.execute(req) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Error { message: "ACME POST failed: $url" },
+    }
+}
+
+priv fn wait_authorizations(order: std.json.Value, account: [u8; 32], kid: str, start_nonce: str, challenge: str, set_http01: (str, str) -> (), clear_http01: (str) -> (), set_txt: (str, str) -> str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let .Some(list) = order.get_view("authorizations") else { fail Error { message: "ACME order missing authorizations" } }
+    if !list.is_array() { fail Error { message: "ACME authorizations must be a list" } }
+    let nonce: str = start_nonce.clone()
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let url: str = item.as_str() ?? continue
+        let (body, next, _) = post_kid(account, kid, nonce, url, "")?
+        nonce = next
+        let auth: std.json.Value = parse_json(body)?
+        let status: str = json_str(auth, "status") ?? ""
+        if status == "valid" { continue }
+        let domain: str = auth_domain(auth)?
+        if is_dns01(challenge) {
+            let (token, chall_url) = find_challenge(auth, "dns-01")?
+            let proof: str = dns01_value(key_authorization(token, account))
+            let err: str = set_txt("_acme-challenge.$domain", proof)
+            if !err.is_empty() { fail Error { message: err } }
+            std.sys.Clock.sleep(std.time.seconds(45))
+            let (_, next2, _) = post_kid(account, kid, nonce, chall_url, "{}")?
+            nonce = next2
+        } else {
+            let (token, chall_url) = find_challenge(auth, "http-01")?
+            set_http01(token.clone(), key_authorization(token, account))
+            let posted: str = match (try post_kid(account, kid, nonce, chall_url, "{}")) {
+                .Ok((_, next2, _)) => next2,
+                .Err(err) => {
+                    clear_http01(token)
+                    fail err
+                },
+            }
+            clear_http01(token)
+            nonce = posted
+        }
+        nonce = poll_authz(url, account, kid, nonce)?
+    }
+    nonce
+}
+
+priv fn poll_authz(url: str, account: [u8; 32], kid: str, start_nonce: str) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    let nonce: str = start_nonce.clone()
+    let tries: u64 = 0
+    while tries < 30 {
+        let (body, next, _) = post_kid(account, kid, nonce, url, "")?
+        nonce = next
+        let auth: std.json.Value = parse_json(body)?
+        let status: str = json_str(auth, "status") ?? ""
+        if status == "valid" { return nonce }
+        if status == "invalid" { fail Error { message: "ACME authorization invalid" } }
+        std.sys.Clock.sleep(std.time.seconds(1))
+        tries += 1
+    }
+    fail Error { message: "ACME authorization timed out" }
+}
+
+priv fn poll_order(url: str, account: [u8; 32], kid: str, start_nonce: str) -> (std.json.Value, str) needs { http.Client, std.sys.Clock } fails { Error } {
+    let nonce: str = start_nonce.clone()
+    let tries: u64 = 0
+    while tries < 30 {
+        let (body, next, _) = post_kid(account, kid, nonce, url, "")?
+        nonce = next
+        let order: std.json.Value = parse_json(body)?
+        let status: str = json_str(order, "status") ?? ""
+        if status == "valid" { return (order, nonce) }
+        if status == "invalid" { fail Error { message: "ACME order invalid" } }
+        std.sys.Clock.sleep(std.time.seconds(1))
+        tries += 1
+    }
+    fail Error { message: "ACME order timed out" }
+}
+
+priv fn find_challenge(auth: std.json.Value, kind: str) -> (str, str) fails { Error } {
+    let .Some(list) = auth.get_view("challenges") else { fail Error { message: "authorization missing challenges" } }
+    if !list.is_array() { fail Error { message: "challenges must be a list" } }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if json_str_view(item, "type") == .Some(kind.clone()) {
+            let token: str = json_str_view(item, "token") ?? fail Error { message: "$kind token missing" }
+            let url: str = json_str_view(item, "url") ?? fail Error { message: "$kind url missing" }
+            return (token, url)
+        }
+    }
+    fail Error { message: "challenge $kind missing" }
+}
+
+priv fn auth_domain(auth: std.json.Value) -> str fails { Error } {
+    let .Some(id) = auth.get_view("identifier") else { fail Error { message: "authorization missing identifier" } }
+    json_str_view(id, "value") ?? fail Error { message: "authorization identifier missing value" }
+}
+
+priv fn identifiers_json(hosts: Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0
+    while i < hosts.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"type\":\"dns\",\"value\":${std.json.encode(hosts[i])}}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn parse_json(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail Error { message: "ACME JSON parse failed" },
+    }
+}
+
+priv fn json_str(obj: std.json.Value, key: str) -> Option<str> {
+    json_str_view(obj, key)
+}
+
+priv fn json_str_view(obj: view std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}

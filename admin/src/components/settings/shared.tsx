@@ -50,7 +50,7 @@ export function ProxyDeploymentGuide() {
       <ol className="list-decimal space-y-3 pl-5 text-sm text-text-secondary">
         <li>
           Install the RPM/DEB; it installs and applies{' '}
-          <code>/etc/sysctl.d/99-pertisk-proxy.conf</code>.
+          <code>/etc/sysctl.d/99-pertisk-b-proxy.conf</code>.
         </li>
         <li>
           Set <code>PERTISK_PROXY_MODE=performance</code> in the service environment file.
@@ -60,7 +60,7 @@ export function ProxyDeploymentGuide() {
           and choose valid CPU IDs.
         </li>
         <li>
-          Run <code>systemctl daemon-reload &amp;&amp; systemctl restart pertisk-proxy</code>.
+          Run <code>systemctl daemon-reload &amp;&amp; systemctl restart pertisk-b-proxy</code>.
         </li>
         <li>
           Return here and confirm all effective values. Benchmark from the same network region and
@@ -68,11 +68,11 @@ export function ProxyDeploymentGuide() {
         </li>
       </ol>
       <pre className="mt-4 overflow-x-auto rounded-lg border border-border bg-bg p-4 text-xs text-text-secondary">
-{`mkdir -p /etc/systemd/system/pertisk-proxy.service.d
-cp /usr/share/pertisk-proxy/cpu-affinity.conf.example \\
-  /etc/systemd/system/pertisk-proxy.service.d/cpu-affinity.conf
+{`mkdir -p /etc/systemd/system/pertisk-b-proxy.service.d
+cp /usr/share/pertisk-b-proxy/cpu-affinity.conf.example \\
+  /etc/systemd/system/pertisk-b-proxy.service.d/cpu-affinity.conf
 systemctl daemon-reload
-systemctl restart pertisk-proxy`}
+systemctl restart pertisk-b-proxy`}
       </pre>
     </Card>
   );

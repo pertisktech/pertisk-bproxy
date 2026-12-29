@@ -43,6 +43,46 @@ pub struct LiveState {
     pub rates: bp.edge.RateState = bp.edge.RateState {},
     pub cache: bp.edge.CacheState = bp.edge.CacheState {},
     pub pending_edge: Map<u64, PendingEdge> = Map.new(),
+    pub security: bp.security.Runtime = bp.security.Runtime {},
+    pub http01: Map<str, str> = Map.new(),
+    pub tls_generation: u64 = 0,
+    pub acme_kick: u64 = 0,
+    pub acme_stage: u64 = 0,
+    pub acme_boot_ms: u64 = 0,
+    pub acme_last_ms: u64 = 0,
+    pub acme_seen_kick: u64 = 0,
+    pub stop: bool = false,
+}
+
+/// Publish an HTTP-01 token for `/.well-known/acme-challenge/{token}`.
+pub fn set_http01(mut live: LiveState, move token: str, move key_auth: str) {
+    live.http01.insert(move token, move key_auth)
+}
+
+/// Drop a published HTTP-01 token.
+pub fn clear_http01(mut live: LiveState, token: str) {
+    let _ = live.http01.shift_remove(token)
+}
+
+/// Look up a published HTTP-01 key authorization.
+pub fn http01_value(live: LiveState, token: str) -> Option<str> {
+    live.http01.get_cloned(token)
+}
+
+/// Ask the HTTPS loop to reload identities.
+pub fn bump_tls(mut live: LiveState) {
+    live.tls_generation += 1
+}
+
+/// Ask Auto-SSL to run another obtain/renew pass.
+pub fn kick_acme(mut live: LiveState) {
+    live.acme_kick += 1
+}
+
+/// Ask background loops to exit after a stop signal.
+pub fn request_stop(mut live: LiveState) {
+    live.stop = true
+    live.tls_generation += 1
 }
 
 /// Portable splice job: raw fds plus unread prefix bytes from each side.

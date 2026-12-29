@@ -95,7 +95,7 @@ export function Login() {
           <div className={styles.brand}>
             <Logo className={styles.brandLogo} alt="" />
             <div>
-              <h1 className={styles.title}>Pertisk-Proxy</h1>
+              <h1 className={styles.title}>Pertisk BProxy</h1>
               <p className={styles.subtitle}>Management console</p>
               {version ? <p className={styles.version}>v{version}</p> : null}
             </div>

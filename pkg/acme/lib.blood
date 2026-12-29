@@ -1,6 +1,132 @@
 namespace bp.acme
 
+/// Why an ACME, JOSE, or DNS-01 step failed.
+@derive(Show)
+pub struct Error {
+    pub message: str,
+}
+
+/// Issued certificate chain and private key PEM.
+pub struct Issued {
+    pub hosts: Vec<str> = [],
+    pub cert_pem: str,
+    pub key_pem: str,
+}
+
+/// HTTP-01 / DNS-01 order inputs.
+pub struct Order {
+    pub hosts: Vec<str> = [],
+    pub email: str,
+    pub challenge: str = "http01",
+    pub directory: str = "",
+    pub account_key_path: str = "",
+}
+
 /// ACME HTTP-01 and DNS-01.
 pub fn ready() -> bool {
     true
+}
+
+/// Let's Encrypt directory, staging by default until T20.
+pub fn directory_url() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("PERTISK_ACME_DIRECTORY") is .Some(raw) {
+        let trimmed: str = raw.trim().clone()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if staging_enabled() {
+        return "https://acme-staging-v02.api.letsencrypt.org/directory"
+    }
+    "https://acme-v02.api.letsencrypt.org/directory"
+}
+
+/// True when `PERTISK_ACME_STAGING` is unset or truthy. Production needs an explicit `0`.
+pub fn staging_enabled() -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("PERTISK_ACME_STAGING") else { return true }
+    let v: str = std.text.ascii_lower_str(raw.trim())
+    !(v == "0" || v == "false" || v == "off" || v == "no")
+}
+
+/// Strip empty names. HTTP-01 drops wildcards. DNS-01 orders only wildcards when any are present.
+pub fn order_hosts(hosts: Vec<str>, challenge: str) -> Vec<str> {
+    let dns01: bool = is_dns01(challenge)
+    let wild: Vec<str> = []
+    let rest: Vec<str> = []
+    for host in hosts {
+        let name: str = host.trim().clone()
+        if name.is_empty() { continue }
+        if name.starts_with("*.") {
+            if dns01 && !wild.contains(name) { wild.push(name) }
+            continue
+        }
+        if !rest.contains(name) { rest.push(name) }
+    }
+    if dns01 && !wild.is_empty() { return wild }
+    rest
+}
+
+/// True for `dns01` / `dns-01`.
+pub fn is_dns01(challenge: str) -> bool {
+    let v: str = std.text.ascii_lower_str(challenge.trim())
+    v == "dns01" || v == "dns-01"
+}
+
+/// Token from `/.well-known/acme-challenge/{token}`.
+pub fn challenge_token(path: str) -> Option<str> {
+    let prefix: str = "/.well-known/acme-challenge/"
+    if !path.starts_with(prefix) { return .None }
+    let token: str = path[prefix.len()..path.len()].clone()
+    let trimmed: str = strip_slash(token)
+    if trimmed.is_empty() || trimmed.contains("/") { return .None }
+    .Some(trimmed)
+}
+
+/// Load or create the account P-256 scalar at `path`.
+pub fn load_account_key(path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    if (try std.sys.Fs.exists(path)).ok() ?? false {
+        let text: str = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { path: io_path, kind } => fail Error { message: "read account key $io_path: $kind" },
+            std.Malformed { .. } => fail Error { message: "account key is not UTF-8" },
+        }
+        let hex: str = text.trim().clone()
+        let raw: Vec<u8> = std.text.from_hex(hex) catch {
+            std.Malformed { .. } => fail Error { message: "account key is not hex" },
+        }
+        return vec32_err(raw)?
+    }
+    let parent: str = (try std.path.parent(path)).ok() ?? "."
+    if parent != "." && parent != "" {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail Error { message: "create ACME cache dir failed" },
+        }
+    }
+    let scalar: [u8; 32] = generate_p256() catch {
+        JoseError { message } => fail Error { message },
+    }
+    std.sys.write_text(path, std.text.to_hex(scalar_vec(scalar))) catch {
+        std.sys.IoError { .. } => fail Error { message: "write account key failed" },
+    }
+    scalar
+}
+
+priv fn strip_slash(token: str) -> str {
+    if token.ends_with("/") && token.len() > 0 {
+        return token[0..token.len() - 1].clone()
+    }
+    token.clone()
+}
+
+priv fn vec32_err(bytes: Vec<u8>) -> [u8; 32] fails { Error } {
+    if bytes.len() != 32 { fail Error { message: "account key must be 32 bytes" } }
+    [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+    ]
+}
+
+priv fn scalar_vec(scalar: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..32 { out.push(scalar[i]) }
+    out
 }

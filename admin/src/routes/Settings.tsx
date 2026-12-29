@@ -221,7 +221,7 @@ export function Settings() {
           <Card>
             <h2 className="mb-3 text-lg font-semibold">About</h2>
             <p className="text-text-secondary">
-              Pertisk-Proxy management UI{isIngress ? ' (ingress mode)' : ' (proxy mode)'}
+              Pertisk BProxy management UI{isIngress ? ' (ingress mode)' : ' (proxy mode)'}
             </p>
             <p className="mt-2 font-mono text-sm">Version {version || info?.version || '…'}</p>
           </Card>
@@ -336,7 +336,7 @@ export function Settings() {
                 <option value="medium">Medium</option>
                 <option value="unsafe">Unsafe</option>
               </select>
-              <span className="mt-1 block text-xs">Takes effect after pertisk-proxy restarts.</span>
+              <span className="mt-1 block text-xs">Takes effect after pertisk-b-proxy restarts.</span>
             </label>
             <label className="text-sm text-text-secondary">
               JWT secret

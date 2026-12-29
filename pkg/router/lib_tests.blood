@@ -214,6 +214,37 @@ routes:
     assert hit.response_headers[0].name == "X-Edge"
 }
 
+test "site geoip and waf policy compile onto the hit" {
+    let yaml: str = """
+sites:
+  - host: app.example.com
+    backend: api
+    geoip:
+      enabled: true
+      deny_countries: [US]
+    security:
+      waf:
+        enabled: true
+        use_builtin_rules: true
+    routes: []
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:8080"
+"""
+    let doc: bp.config.Document = bp.config.load_from_str(yaml)?
+    let table: RouteTable = from_document(doc)?
+    let hit: Hit = table.match_hit("app.example.com", "/") ?? Hit {
+        route_path: "",
+        backend: sample_backend("x"),
+    }
+    assert hit.geoip.enabled
+    assert hit.geoip.deny_countries.len() == 1
+    assert hit.geoip.deny_countries[0] == "US"
+    assert hit.security.waf.enabled
+    assert hit.security.waf.use_builtin_rules
+}
+
 test "unknown host is denied by has_host" {
     let table: RouteTable = table_one("app.example.com", "/", .Prefix, "up:80")
     assert table.has_host("app.example.com")

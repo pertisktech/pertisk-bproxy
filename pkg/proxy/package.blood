@@ -1,13 +1,14 @@
 Package {
     name: "bp.proxy"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bp.config" }
         Dep { name: "bp.router" }
         Dep { name: "bp.upstream", caps: [.Clock, .Fs, .Net, .Stdio] }
         Dep { name: "bp.metrics", caps: [.Clock, .Stdio] }
         Dep { name: "bp.edge", caps: [.Clock, .Net] }
+        Dep { name: "bp.security", caps: [.Clock, .Env, .Fs, .Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

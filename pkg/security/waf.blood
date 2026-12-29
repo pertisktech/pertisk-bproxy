@@ -1,0 +1,111 @@
+namespace bp.security
+
+/// One WAF match.
+pub struct WafHit {
+    pub rule_id: str,
+    pub action: bp.config.WafAction,
+}
+
+/// Built-in SQLi / XSS / path-traversal signatures.
+pub fn builtin_rules() -> Vec<bp.config.WafRule> {
+    [
+        bp.config.WafRule { id: "builtin-path-traversal", path_contains: .Some("../") },
+        bp.config.WafRule { id: "builtin-path-traversal-encoded", path_contains: .Some("..%2f") },
+        bp.config.WafRule { id: "builtin-null-byte-path", path_contains: .Some("%00") },
+        bp.config.WafRule { id: "builtin-null-byte-query", query_contains: .Some("%00") },
+        bp.config.WafRule { id: "builtin-sqli-union", query_contains: .Some("union select") },
+        bp.config.WafRule { id: "builtin-sqli-or", query_contains: .Some("' or ") },
+        bp.config.WafRule { id: "builtin-xss-script", query_contains: .Some("<script") },
+    ]
+}
+
+/// First matching custom or builtin rule.
+pub fn waf_hit(policy: bp.config.WafPolicy, req: RequestView) -> Option<WafHit> {
+    if !bp.config.waf_active(policy) { return .None }
+    for rule in policy.rules {
+        if !rule.enabled { continue }
+        if rule_matches(rule, req) {
+            return .Some(WafHit { rule_id: rule.id.clone(), action: rule.action })
+        }
+    }
+    if policy.use_builtin_rules {
+        for rule in builtin_rules() {
+            if rule_matches(rule, req) {
+                return .Some(WafHit { rule_id: rule.id.clone(), action: rule.action })
+            }
+        }
+    }
+    .None
+}
+
+priv fn rule_matches(rule: bp.config.WafRule, req: RequestView) -> bool {
+    let method: str = std.text.ascii_upper_str(req.method)
+    if !rule.methods.is_empty() && !rule.methods.contains(method.clone()) { return false }
+    let any: bool = false
+    let matched: bool = false
+    if rule.path_contains is .Some(needle) {
+        if !needle.is_empty() {
+            any = true
+            let decoded: str = percent_decode(req.path)
+            if contains_ci(req.path, needle) || contains_ci(decoded, needle) { matched = true }
+        }
+    }
+    if rule.query_contains is .Some(needle) {
+        if !needle.is_empty() {
+            any = true
+            let decoded: str = percent_decode(req.query)
+            if contains_ci(req.query, needle) || contains_ci(decoded, needle) { matched = true }
+        }
+    }
+    if rule.ua_contains is .Some(needle) {
+        if !needle.is_empty() {
+            any = true
+            let ua: str = req.user_agent ?? ""
+            if contains_ci(ua, needle) { matched = true }
+        }
+    }
+    any && matched
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return false }
+    std.text.ascii_lower_str(haystack).contains(std.text.ascii_lower_str(needle))
+}
+
+priv fn percent_decode(input: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < input.len() {
+        let b: u8 = input.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < input.len() {
+            let .Some(hi) = from_hex(input.byte(i + 1)) else {
+                out.push_byte(b)
+                i += 1
+                continue
+            }
+            let .Some(lo) = from_hex(input.byte(i + 2)) else {
+                out.push_byte(b)
+                i += 1
+                continue
+            }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => input.clone(),
+    }
+}
+
+priv fn from_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}

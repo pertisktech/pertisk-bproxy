@@ -12,7 +12,7 @@ Install and run the Blood proxy the same way operators install the Rust proxy.
 
 - [ ] Release build: `blood build … --opt 3` (and LTO/PGO later).
 - [ ] Linux amd64 and arm64 artifacts.
-- [ ] systemd unit + env file (`LISTEN_*`, `PERTISK_DB_PATH`, `PERTISK_MANAGEMENT_ADDR`).
+- [x] systemd unit + env file (`LISTEN_*`, `PERTISK_DB_PATH`, `PERTISK_MANAGEMENT_ADDR`). Lab RPM: `pertisk-b-proxy`.
 - [ ] Docker image that contains the Blood binary, admin dist, and CA certs. H3 images also need ngtcp2/OpenSSL as linked by Blood.
 - [ ] Helm chart: swap image, keep values for GeoIP mounts, Ingress class, management service.
 - [ ] Install script equivalent to `get.sh` only after cutover criteria pass.

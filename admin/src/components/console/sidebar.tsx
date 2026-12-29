@@ -41,7 +41,7 @@ export function Sidebar({
           <>
             <Logo className="size-8 shrink-0" alt="" />
             <div className="flex min-w-0 flex-1 flex-col leading-none">
-              <span className="truncate text-sm font-semibold tracking-tight">Pertisk Proxy</span>
+              <span className="truncate text-sm font-semibold tracking-tight">Pertisk BProxy</span>
               {version ? (
                 <span className="font-mono text-[10px] text-muted-foreground">v{version}</span>
               ) : null}

@@ -1,0 +1,129 @@
+namespace bp.security
+
+/// Bot score verdict.
+@derive(Copy, Eq, Show)
+pub enum BotVerdict {
+    Allow,
+    Challenge,
+    Block,
+}
+
+/// Score plus reasons.
+pub struct BotScore {
+    pub score: u32,
+    pub verdict: BotVerdict,
+    pub reasons: str,
+}
+
+/// Score a request from UA, headers, and per-IP rate.
+pub fn score_bot(mut runtime: Runtime, policy: bp.config.BotPolicy, req: RequestView, now_sec: u64) -> BotScore {
+    let score: u32 = 0
+    let reasons: str = ""
+    match req.user_agent {
+        .Some(ua) => {
+            let trimmed: str = ua.trim().clone()
+            if trimmed.is_empty() {
+                score += 45
+                reasons = push_reason(reasons, "missing-ua")
+            } else {
+                let lower: str = std.text.ascii_lower_str(trimmed)
+                if automation_ua(lower.clone()) {
+                    score += 30
+                    reasons = push_reason(reasons, "automation-ua")
+                }
+                if lower.len() < 12 {
+                    score += 15
+                    reasons = push_reason(reasons, "short-ua")
+                }
+            }
+        },
+        .None => {
+            score += 45
+            reasons = push_reason(reasons, "missing-ua")
+        },
+    }
+    if missing_header(req.accept) {
+        score += 15
+        reasons = push_reason(reasons, "missing-accept")
+    }
+    if missing_header(req.accept_language) {
+        score += 10
+        reasons = push_reason(reasons, "missing-accept-language")
+    }
+    if req.client_ip is .Some(ip) {
+        let trimmed: str = ip.trim().clone()
+        if !trimmed.is_empty() {
+            let over: u32 = record_rate(mut runtime, trimmed, policy.rate_limit_per_min, now_sec)
+            if over > 0 {
+                let extra: u32 = if over / 10 > 40 { 40 } else { over / 10 }
+                score += 25 + extra
+                reasons = push_reason(reasons, "rate")
+            }
+        }
+    }
+    let verdict: BotVerdict = if score >= policy.block_score {
+        .Block
+    } else if score >= policy.challenge_score {
+        .Challenge
+    } else {
+        .Allow
+    }
+    BotScore { score, verdict, reasons }
+}
+
+priv fn automation_ua(ua: str) -> bool {
+    ua.contains("curl/")
+        || ua.contains("wget/")
+        || ua.contains("python-requests")
+        || ua.contains("python-urllib")
+        || ua.contains("go-http-client")
+        || ua.contains("scrapy")
+        || ua.contains("httpclient")
+        || ua.contains("libwww-perl")
+        || ua.contains("java/")
+        || ua.contains("okhttp")
+        || ua.contains("headlesschrome")
+        || ua.contains("phantomjs")
+}
+
+priv fn missing_header(value: Option<str>) -> bool {
+    let .Some(raw) = value else { return true }
+    raw.trim().is_empty()
+}
+
+priv fn push_reason(reasons: str, item: str) -> str {
+    if reasons.is_empty() { item.clone() } else { "$reasons,$item" }
+}
+
+priv fn record_rate(mut runtime: Runtime, ip: str, limit: u32, now_sec: u64) -> u32 {
+    if runtime.bot_windows.len() > 10_000 {
+        prune_windows(mut runtime, now_sec)
+    }
+    let window: BotWindow = runtime.bot_windows.shift_remove(ip) ?? BotWindow { start_sec: now_sec, count: 0 }
+    if now_sec >= window.start_sec + 60 {
+        window.start_sec = now_sec
+        window.count = 0
+    }
+    window.count = window.count + 1
+    let over: u32 = if window.count > limit { window.count - limit } else { 0 }
+    runtime.bot_windows.insert(ip.clone(), window)
+    over
+}
+
+priv fn prune_windows(mut runtime: Runtime, now_sec: u64) {
+    let keep: Map<str, BotWindow> = Map.new()
+    for key in window_keys(runtime.bot_windows) {
+        if runtime.bot_windows.get_cloned(key) is .Some(window) {
+            if now_sec < window.start_sec + 120 {
+                keep.insert(key.clone(), window)
+            }
+        }
+    }
+    runtime.bot_windows = keep
+}
+
+priv fn window_keys(windows: Map<str, BotWindow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in windows.keys_view() { out.push(key.clone()) }
+    out
+}

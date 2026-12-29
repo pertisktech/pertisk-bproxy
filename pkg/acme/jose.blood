@@ -1,0 +1,129 @@
+namespace bp.acme
+
+/// Why JOSE encoding or P-256 key handling failed.
+@derive(Show)
+pub struct JoseError {
+    pub message: str,
+}
+
+/// URL-safe Base64 without padding.
+pub fn b64url(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.UrlNoPad)
+}
+
+/// Decode URL-safe Base64, with or without padding.
+pub fn b64url_decode(text: str) -> Vec<u8> fails { JoseError } {
+    let der: buf<u8> = std.buf.new<u8>()
+    std.enc.base64_decode(std.bytes.of_str(text), std.enc.Base64.UrlNoPad, mut der) catch {
+        std.Malformed { .. } => {
+            let padded: buf<u8> = std.buf.new<u8>()
+            std.enc.base64_decode(std.bytes.of_str(text), std.enc.Base64.Url, mut padded) catch {
+                std.Malformed { .. } => fail JoseError { message: "invalid base64url" },
+            }
+            return Vec { items: padded }
+        },
+    }
+    Vec { items: der }
+}
+
+/// Fresh P-256 private scalar.
+pub fn generate_p256() -> [u8; 32] needs { std.sys.Random } fails { JoseError } {
+    let tries: u64 = 0
+    while tries < 16 {
+        let raw: Vec<u8> = std.sys.Random.bytes(32) catch {
+            std.os.Errno { .. } => fail JoseError { message: "random bytes failed" },
+        }
+        let scalar: [u8; 32] = vec32(raw)?
+        if tls.p256_scalar_valid(scalar) { return scalar }
+        tries += 1
+    }
+    fail JoseError { message: "P-256 keygen failed" }
+}
+
+/// Uncompressed SEC1 public point for `scalar`.
+pub fn p256_public_bytes(scalar: [u8; 32]) -> [u8; 65] {
+    let public: [u8; 65] = [0; 65]
+    tls.p256_public_into(scalar, mut public)
+    public
+}
+
+/// Canonical JWK JSON for the P-256 public key.
+pub fn jwk_json(scalar: [u8; 32]) -> str {
+    let public: [u8; 65] = p256_public_bytes(scalar)
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    for i in 1..33 { x.push(public[i]) }
+    for i in 33..65 { y.push(public[i]) }
+    "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${b64url(x.view_of())}\",\"y\":\"${b64url(y.view_of())}\"}"
+}
+
+/// RFC 7638 JWK thumbprint.
+pub fn jwk_thumbprint(scalar: [u8; 32]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(jwk_json(scalar)).view_of())
+    b64url(digest)
+}
+
+/// HTTP-01 key authorization: `token.thumbprint`.
+pub fn key_authorization(token: str, scalar: [u8; 32]) -> str {
+    "$token.${jwk_thumbprint(scalar)}"
+}
+
+/// DNS-01 TXT value for a key authorization.
+pub fn dns01_value(key_auth: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(key_auth).view_of())
+    b64url(digest)
+}
+
+/// ES256 JWS with an embedded JWK, used for `newAccount`.
+pub fn jws_jwk(scalar: [u8; 32], nonce: str, url: str, payload: str) -> str fails { JoseError } {
+    let protected: str = "{\"alg\":\"ES256\",\"nonce\":${std.json.encode(nonce)},\"url\":${std.json.encode(url)},\"jwk\":${jwk_json(scalar)}}"
+    jws_sign(scalar, protected, payload)?
+}
+
+/// ES256 JWS with a key id, used after the account exists.
+pub fn jws_kid(scalar: [u8; 32], kid: str, nonce: str, url: str, payload: str) -> str fails { JoseError } {
+    let protected: str = "{\"alg\":\"ES256\",\"kid\":${std.json.encode(kid)},\"nonce\":${std.json.encode(nonce)},\"url\":${std.json.encode(url)}}"
+    jws_sign(scalar, protected, payload)?
+}
+
+priv fn jws_sign(scalar: [u8; 32], protected: str, payload: str) -> str fails { JoseError } {
+    let p64: str = b64url(std.bytes.of_str(protected).view_of())
+    let y64: str = if payload.is_empty() { "" } else { b64url(std.bytes.of_str(payload).view_of()) }
+    let signing: str = "$p64.$y64"
+    let key: tls.ServerKey = tls.ServerKey.p256(scalar) catch {
+        tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.EncryptedKey | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.KeyMismatch | tls.ServerConfigError.BadChain { .. } | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => {
+            fail JoseError { message: "invalid P-256 scalar" }
+        },
+    }
+    let der: Vec<u8> = key.sign(std.bytes.of_str(signing).view_of()) catch {
+        tls.BadSignature {} => {
+            key.wipe()
+            fail JoseError { message: "ES256 sign failed" }
+        },
+    }
+    key.wipe()
+    let raw: Vec<u8> = ecdsa_der_to_raw(der) catch {
+        DerError { message } => fail JoseError { message },
+    }
+    "{\"protected\":\"$p64\",\"payload\":\"$y64\",\"signature\":\"${b64url(raw.view_of())}\"}"
+}
+
+/// PKCS#8 PEM for a P-256 scalar.
+pub fn p256_key_pem(scalar: [u8; 32]) -> str fails { JoseError } {
+    let pem: Vec<u8> = tls.p256_pkcs8_pem(scalar) catch {
+        tls.CertWriteError.EmptyName | tls.CertWriteError.InvalidValidity | tls.CertWriteError.LongName | tls.CertWriteError.InvalidNameEncoding | tls.CertWriteError.NameNul | tls.CertWriteError.InvalidSerial | tls.CertWriteError.BadKey | tls.CertWriteError.BadHost | tls.CertWriteError.BadUri | tls.CertWriteError.BadCa { .. } | tls.CertWriteError.CaKeyMismatch => {
+            fail JoseError { message: "P-256 PEM encode failed" }
+        },
+    }
+    std.text.from_utf8(pem) ?? ""
+}
+
+priv fn vec32(bytes: Vec<u8>) -> [u8; 32] fails { JoseError } {
+    if bytes.len() != 32 { fail JoseError { message: "expected 32 random bytes" } }
+    [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+    ]
+}

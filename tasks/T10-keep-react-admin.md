@@ -26,8 +26,8 @@ Operators use the existing UI against the Blood process. No Blood UI rewrite.
 | Sites | Works. Lists YAML-converted sites; add site swaps the data plane. |
 | Certificates | Works. Empty list until certs are imported. |
 | DnsProviders | Empty list. Create/update still 404 until T13. |
-| AccessLists | Empty list. Create/update still 404 until T12. |
-| WafPolicies | Empty list. Create/update still 404 until T12. |
+| AccessLists | `/api/access-lists` CRUD. |
+| WafPolicies | `/api/waf-policies` CRUD. |
 | Logs | Works. HTTP entries from the data plane. |
 | Metrics | Works. Protocol totals; per-site map is empty. |
 | Settings | Works. Performance tab reports no live tuning. |

@@ -43,6 +43,78 @@ pub enum RouteAuth {
     Forward { url: str },
 }
 
+/// Per-site GeoIP allow/deny policy.
+pub struct GeoIpPolicy {
+    pub enabled: bool = false,
+    pub allow_countries: Vec<str> = [],
+    pub deny_countries: Vec<str> = [],
+    pub allow_asns: Vec<u32> = [],
+    pub deny_asns: Vec<u32> = [],
+}
+
+/// WAF rule action.
+@derive(Copy, Eq, Show)
+pub enum WafAction {
+    Block,
+    Log,
+    Challenge,
+}
+
+/// One WAF match rule.
+pub struct WafRule {
+    pub id: str,
+    pub enabled: bool = true,
+    pub action: WafAction = .Block,
+    pub methods: Vec<str> = [],
+    pub path_contains: Option<str> = .None,
+    pub query_contains: Option<str> = .None,
+    pub ua_contains: Option<str> = .None,
+}
+
+/// Per-site WAF policy.
+pub struct WafPolicy {
+    pub enabled: bool = false,
+    pub use_builtin_rules: bool = false,
+    pub rules: Vec<WafRule> = [],
+}
+
+/// Per-site bot score policy.
+pub struct BotPolicy {
+    pub enabled: bool = false,
+    pub challenge_score: u32 = 40,
+    pub block_score: u32 = 80,
+    pub rate_limit_per_min: u32 = 120,
+}
+
+/// Per-site captcha policy.
+pub struct CaptchaPolicy {
+    pub enabled: bool = false,
+    pub cookie_ttl_secs: u64 = 86_400,
+}
+
+/// Combined WAF, bot, and captcha policy.
+pub struct SecurityPolicy {
+    pub waf: WafPolicy = WafPolicy {},
+    pub bot: BotPolicy = BotPolicy {},
+    pub captcha: CaptchaPolicy = CaptchaPolicy {},
+}
+
+/// Named GeoIP access list.
+pub struct AccessList {
+    pub id: str,
+    pub name: str,
+    pub description: Option<str> = .None,
+    pub geoip: GeoIpPolicy = GeoIpPolicy {},
+}
+
+/// Named WAF / bot / captcha policy.
+pub struct NamedWafPolicy {
+    pub id: str,
+    pub name: str,
+    pub description: Option<str> = .None,
+    pub security: SecurityPolicy = SecurityPolicy {},
+}
+
 /// Traefik-style middleware on a legacy `routes:` entry.
 pub enum Middleware {
     StripPrefix { prefix: str },
@@ -84,6 +156,10 @@ pub struct Site {
     pub routes: Vec<PathRewrite> = [],
     pub forward_client_ip: bool = true,
     pub security_headers: Option<Vec<HeaderPair>> = .None,
+    pub access_list_id: Option<str> = .None,
+    pub waf_policy_id: Option<str> = .None,
+    pub geoip: GeoIpPolicy = GeoIpPolicy {},
+    pub security: SecurityPolicy = SecurityPolicy {},
 }
 
 /// Legacy `routes:` list entry used by `routes.yaml`.
@@ -106,6 +182,11 @@ pub struct TlsEntry {
     pub kind: str = "file",
     pub cert: Option<str> = .None,
     pub key: Option<str> = .None,
+    pub email: Option<str> = .None,
+    pub challenge: str = "http01",
+    pub dns_provider: Option<str> = .None,
+    pub dns_provider_type: Option<str> = .None,
+    pub dns_credentials: Map<str, str> = Map.new(),
 }
 
 /// Parsed routes document: sites/backends and/or the legacy `routes:` list.
@@ -119,6 +200,9 @@ pub struct Document {
     pub cache_ttl_secs: u64 = 60,
     pub jwt_secret: Option<str> = .None,
     pub security_headers: Vec<HeaderPair> = [],
+    pub access_lists: Vec<AccessList> = [],
+    pub waf_policies: Vec<NamedWafPolicy> = [],
+    pub acme_email: Option<str> = .None,
 }
 
 /// Site, backend, and routes document types.
@@ -159,6 +243,171 @@ pub fn clone_headers(headers: Vec<HeaderPair>) -> Vec<HeaderPair> {
         out.push(HeaderPair { name: h.name.clone(), value: h.value.clone() })
     }
     out
+}
+
+/// Copy a string list.
+pub fn clone_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+/// Copy a u32 list.
+pub fn clone_u32s(items: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for item in items { out.push(item) }
+    out
+}
+
+/// Copy a GeoIP policy.
+pub fn clone_geoip(policy: GeoIpPolicy) -> GeoIpPolicy {
+    GeoIpPolicy {
+        enabled: policy.enabled,
+        allow_countries: clone_strs(policy.allow_countries),
+        deny_countries: clone_strs(policy.deny_countries),
+        allow_asns: clone_u32s(policy.allow_asns),
+        deny_asns: clone_u32s(policy.deny_asns),
+    }
+}
+
+/// Copy one WAF rule.
+pub fn clone_waf_rule(rule: WafRule) -> WafRule {
+    WafRule {
+        id: rule.id.clone(),
+        enabled: rule.enabled,
+        action: rule.action,
+        methods: clone_strs(rule.methods),
+        path_contains: rule.path_contains.clone(),
+        query_contains: rule.query_contains.clone(),
+        ua_contains: rule.ua_contains.clone(),
+    }
+}
+
+/// Copy a WAF policy.
+pub fn clone_waf(policy: WafPolicy) -> WafPolicy {
+    let rules: Vec<WafRule> = []
+    for rule in policy.rules { rules.push(clone_waf_rule(rule)) }
+    WafPolicy { enabled: policy.enabled, use_builtin_rules: policy.use_builtin_rules, rules: move rules }
+}
+
+/// Copy a security policy.
+pub fn clone_security(policy: SecurityPolicy) -> SecurityPolicy {
+    SecurityPolicy {
+        waf: clone_waf(policy.waf),
+        bot: BotPolicy {
+            enabled: policy.bot.enabled,
+            challenge_score: policy.bot.challenge_score,
+            block_score: policy.bot.block_score,
+            rate_limit_per_min: policy.bot.rate_limit_per_min,
+        },
+        captcha: CaptchaPolicy { enabled: policy.captcha.enabled, cookie_ttl_secs: policy.captcha.cookie_ttl_secs },
+    }
+}
+
+/// Normalize country codes and ASN lists.
+pub fn normalize_geoip(policy: GeoIpPolicy) -> GeoIpPolicy {
+    GeoIpPolicy {
+        enabled: policy.enabled,
+        allow_countries: normalize_countries(policy.allow_countries),
+        deny_countries: normalize_countries(policy.deny_countries),
+        allow_asns: clone_u32s(policy.allow_asns),
+        deny_asns: clone_u32s(policy.deny_asns),
+    }
+}
+
+/// Fill bot/captcha defaults.
+pub fn normalize_security(policy: SecurityPolicy) -> SecurityPolicy {
+    let challenge: u32 = if policy.bot.challenge_score == 0 { 40 } else { policy.bot.challenge_score }
+    let block_raw: u32 = if policy.bot.block_score == 0 { 80 } else { policy.bot.block_score }
+    let block: u32 = if block_raw < challenge { challenge } else { block_raw }
+    let rate: u32 = if policy.bot.rate_limit_per_min == 0 { 120 } else { policy.bot.rate_limit_per_min }
+    let ttl: u64 = if policy.captcha.cookie_ttl_secs == 0 { 86_400 } else { policy.captcha.cookie_ttl_secs }
+    let rules: Vec<WafRule> = []
+    for rule in policy.waf.rules {
+        let id: str = rule.id.trim().clone()
+        if id.is_empty() { continue }
+        let methods: Vec<str> = []
+        for method in rule.methods {
+            let upper: str = std.text.ascii_upper_str(method.trim())
+            if !upper.is_empty() { methods.push(upper) }
+        }
+        rules.push(WafRule {
+            id,
+            enabled: rule.enabled,
+            action: rule.action,
+            methods: move methods,
+            path_contains: trim_opt(rule.path_contains),
+            query_contains: trim_opt(rule.query_contains),
+            ua_contains: trim_opt(rule.ua_contains),
+        })
+    }
+    SecurityPolicy {
+        waf: WafPolicy { enabled: policy.waf.enabled, use_builtin_rules: policy.waf.use_builtin_rules, rules: move rules },
+        bot: BotPolicy { enabled: policy.bot.enabled, challenge_score: challenge, block_score: block, rate_limit_per_min: rate },
+        captcha: CaptchaPolicy { enabled: policy.captcha.enabled, cookie_ttl_secs: ttl },
+    }
+}
+
+/// Effective GeoIP for a site: named access list when the id resolves.
+pub fn resolve_site_geoip(doc: Document, site: Site) -> GeoIpPolicy {
+    if site.access_list_id is .Some(raw) {
+        let id: str = raw.trim().clone()
+        if !id.is_empty() {
+            for list in doc.access_lists {
+                if list.id == id { return normalize_geoip(clone_geoip(list.geoip)) }
+            }
+        }
+    }
+    normalize_geoip(clone_geoip(site.geoip))
+}
+
+/// Effective security for a site: named WAF policy when the id resolves.
+pub fn resolve_site_security(doc: Document, site: Site) -> SecurityPolicy {
+    if site.waf_policy_id is .Some(raw) {
+        let id: str = raw.trim().clone()
+        if !id.is_empty() {
+            for policy in doc.waf_policies {
+                if policy.id == id { return normalize_security(clone_security(policy.security)) }
+            }
+        }
+    }
+    normalize_security(clone_security(site.security))
+}
+
+/// True when GeoIP can block or allow by country/ASN.
+pub fn geoip_active(policy: GeoIpPolicy) -> bool {
+    policy.enabled && (!policy.allow_countries.is_empty() || !policy.deny_countries.is_empty() || !policy.allow_asns.is_empty() || !policy.deny_asns.is_empty())
+}
+
+/// True when WAF, bot, or captcha is on.
+pub fn security_active(policy: SecurityPolicy) -> bool {
+    waf_active(policy.waf) || policy.bot.enabled || policy.captcha.enabled
+}
+
+/// True when WAF rules can match.
+pub fn waf_active(policy: WafPolicy) -> bool {
+    if !policy.enabled { return false }
+    if policy.use_builtin_rules { return true }
+    for rule in policy.rules {
+        if rule.enabled { return true }
+    }
+    false
+}
+
+priv fn normalize_countries(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list {
+        let code: str = std.text.ascii_upper_str(item.trim())
+        if code.is_empty() { continue }
+        if !out.contains(code.clone()) { out.push(code) }
+    }
+    out
+}
+
+priv fn trim_opt(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
 /// Copy middleware list.
@@ -243,6 +492,9 @@ priv fn parse_document(root: std.json.Value) -> Document fails { LoadError } {
     } else {
         default_security_headers()
     }
+    let access_lists: Vec<AccessList> = parse_access_lists(root)
+    let waf_policies: Vec<NamedWafPolicy> = parse_waf_policies(root)
+    let acme_email: Option<str> = json_str(root, "acme_email")
     if sites.is_empty() && routes.is_empty() {
         fail LoadError { message: "routes document needs sites or routes" }
     }
@@ -256,6 +508,9 @@ priv fn parse_document(root: std.json.Value) -> Document fails { LoadError } {
         cache_ttl_secs,
         jwt_secret,
         security_headers: move security_headers,
+        access_lists: move access_lists,
+        waf_policies: move waf_policies,
+        acme_email,
     }
 }
 
@@ -275,12 +530,18 @@ priv fn parse_sites(root: std.json.Value) -> Vec<Site> {
         } else {
             .None
         }
+        let geoip: GeoIpPolicy = if item.get_view("geoip") is .Some(g) { parse_geoip(g) } else { GeoIpPolicy {} }
+        let security: SecurityPolicy = if item.get_view("security") is .Some(s) { parse_security(s) } else { SecurityPolicy {} }
         out.push(Site {
             host: move host,
             backend: move backend,
             routes: move routes,
             forward_client_ip: forward,
             security_headers,
+            access_list_id: json_str(item, "access_list_id"),
+            waf_policy_id: json_str(item, "waf_policy_id"),
+            geoip,
+            security,
         })
     }
     out
@@ -391,6 +652,11 @@ priv fn parse_tls(root: std.json.Value) -> Vec<TlsEntry> {
             kind: move kind,
             cert: json_str(source, "cert"),
             key: json_str(source, "key"),
+            email: json_str(source, "email"),
+            challenge: json_str(source, "challenge") ?? "http01",
+            dns_provider: json_str(source, "dns_provider"),
+            dns_provider_type: json_str(source, "dns_provider_type"),
+            dns_credentials: json_str_map(source, "dns_credentials"),
         })
     }
     out
@@ -530,6 +796,192 @@ priv fn json_str(obj: view std.json.Value, key: str) -> Option<str> {
 priv fn json_bool(obj: view std.json.Value, key: str) -> Option<bool> {
     let .Some(v) = obj.get_view(key) else { return .None }
     v.as_bool()
+}
+
+priv fn parse_access_lists(root: std.json.Value) -> Vec<AccessList> {
+    let out: Vec<AccessList> = []
+    let .Some(list) = root.get_view("access_lists") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let id: str = json_str(item, "id") ?? ""
+        let name: str = json_str(item, "name") ?? ""
+        if id.trim().is_empty() { continue }
+        let geoip: GeoIpPolicy = if item.get_view("geoip") is .Some(g) { parse_geoip(g) } else { GeoIpPolicy {} }
+        out.push(AccessList {
+            id: id.trim().clone(),
+            name: name.trim().clone(),
+            description: json_str(item, "description"),
+            geoip,
+        })
+    }
+    out
+}
+
+priv fn parse_waf_policies(root: std.json.Value) -> Vec<NamedWafPolicy> {
+    let out: Vec<NamedWafPolicy> = []
+    let .Some(list) = root.get_view("waf_policies") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let id: str = json_str(item, "id") ?? ""
+        if id.trim().is_empty() { continue }
+        let security: SecurityPolicy = if item.get_view("security") is .Some(s) { parse_security(s) } else { SecurityPolicy {} }
+        out.push(NamedWafPolicy {
+            id: id.trim().clone(),
+            name: (json_str(item, "name") ?? "").trim().clone(),
+            description: json_str(item, "description"),
+            security,
+        })
+    }
+    out
+}
+
+priv fn parse_geoip(obj: view std.json.Value) -> GeoIpPolicy {
+    if !obj.is_object() { return GeoIpPolicy {} }
+    GeoIpPolicy {
+        enabled: json_bool(obj, "enabled") ?? false,
+        allow_countries: json_str_list(obj, "allow_countries"),
+        deny_countries: json_str_list(obj, "deny_countries"),
+        allow_asns: json_u32_list(obj, "allow_asns"),
+        deny_asns: json_u32_list(obj, "deny_asns"),
+    }
+}
+
+priv fn parse_security(obj: view std.json.Value) -> SecurityPolicy {
+    if !obj.is_object() { return SecurityPolicy {} }
+    let waf: WafPolicy = if obj.get_view("waf") is .Some(w) { parse_waf(w) } else { WafPolicy {} }
+    let bot: BotPolicy = if obj.get_view("bot") is .Some(b) { parse_bot(b) } else { BotPolicy {} }
+    let captcha: CaptchaPolicy = if obj.get_view("captcha") is .Some(c) { parse_captcha(c) } else { CaptchaPolicy {} }
+    SecurityPolicy { waf, bot, captcha }
+}
+
+priv fn parse_waf(obj: view std.json.Value) -> WafPolicy {
+    if !obj.is_object() { return WafPolicy {} }
+    let rules: Vec<WafRule> = []
+    if obj.get_view("rules") is .Some(list) {
+        if list.is_array() {
+            for i in 0..list.len() {
+                let .Some(item) = list.at_view(i) else { continue }
+                if !item.is_object() { continue }
+                rules.push(WafRule {
+                    id: json_str(item, "id") ?? "",
+                    enabled: json_bool(item, "enabled") ?? true,
+                    action: parse_waf_action(json_str(item, "action") ?? "block"),
+                    methods: json_str_list(item, "methods"),
+                    path_contains: json_str(item, "path_contains"),
+                    query_contains: json_str(item, "query_contains"),
+                    ua_contains: json_str(item, "ua_contains"),
+                })
+            }
+        }
+    }
+    WafPolicy {
+        enabled: json_bool(obj, "enabled") ?? false,
+        use_builtin_rules: json_bool(obj, "use_builtin_rules") ?? false,
+        rules: move rules,
+    }
+}
+
+priv fn parse_waf_action(raw: str) -> WafAction {
+    let t: str = std.text.ascii_lower_str(raw.trim())
+    if t == "log" { return .Log }
+    if t == "challenge" { return .Challenge }
+    .Block
+}
+
+priv fn parse_bot(obj: view std.json.Value) -> BotPolicy {
+    if !obj.is_object() { return BotPolicy {} }
+    BotPolicy {
+        enabled: json_bool(obj, "enabled") ?? false,
+        challenge_score: json_u32_or(obj, "challenge_score", 40),
+        block_score: json_u32_or(obj, "block_score", 80),
+        rate_limit_per_min: json_u32_or(obj, "rate_limit_per_min", 120),
+    }
+}
+
+priv fn parse_captcha(obj: view std.json.Value) -> CaptchaPolicy {
+    if !obj.is_object() { return CaptchaPolicy {} }
+    CaptchaPolicy {
+        enabled: json_bool(obj, "enabled") ?? false,
+        cookie_ttl_secs: json_u64(obj, "cookie_ttl_secs") ?? 86_400,
+    }
+}
+
+priv fn json_u32_or(obj: view std.json.Value, key: str, fallback: u32) -> u32 {
+    let n: u64 = json_u64(obj, key) ?? fallback.to_u64()
+    n.to_u32()
+}
+
+priv fn json_u32_list(obj: view std.json.Value, key: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(list) = obj.get_view(key) else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if item.as_u64() is .Some(n) {
+            out.push(n.to_u32())
+        } else if item.as_str() is .Some(s) {
+            let parsed: u64 = std.num.parse_u64(s.trim().clone()) ?? 0
+            if parsed > 0 { out.push(parsed.to_u32()) }
+        }
+    }
+    out
+}
+
+priv fn json_str_map(obj: view std.json.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(item) = obj.get_view(key) else { return out }
+    if !item.is_object() { return out }
+    let decoded: Map<str, str> = std.json.decode(item.encode()) catch {
+        std.json.Bad { .. } => return out,
+    }
+    decoded
+}
+
+/// Copy a TLS entry, including ACME fields.
+pub fn clone_tls_entry(entry: TlsEntry) -> TlsEntry {
+    TlsEntry {
+        hosts: clone_strs(entry.hosts),
+        kind: entry.kind.clone(),
+        cert: clone_opt_str(entry.cert),
+        key: clone_opt_str(entry.key),
+        email: clone_opt_str(entry.email),
+        challenge: entry.challenge.clone(),
+        dns_provider: clone_opt_str(entry.dns_provider),
+        dns_provider_type: clone_opt_str(entry.dns_provider_type),
+        dns_credentials: clone_str_map(entry.dns_credentials),
+    }
+}
+
+/// True when this TLS entry should obtain certificates through ACME.
+pub fn is_acme_entry(entry: TlsEntry) -> bool {
+    std.text.eq_ignore_ascii_case(entry.kind, "acme")
+}
+
+/// True when any TLS entry uses ACME.
+pub fn has_acme_entries(entries: Vec<TlsEntry>) -> bool {
+    for entry in entries {
+        if is_acme_entry(entry) { return true }
+    }
+    false
+}
+
+priv fn clone_opt_str(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { return .Some(text.clone()) }
+    .None
+}
+
+priv fn clone_str_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for key in src.keys_view() {
+        if src.lookup(key) is .Some(value) {
+            out.insert(key.clone(), value.clone())
+        }
+    }
+    out
 }
 
 priv fn json_str_list(obj: view std.json.Value, key: str) -> Vec<str> {

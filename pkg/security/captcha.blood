@@ -1,0 +1,150 @@
+namespace bp.security
+
+/// Captcha challenge page and content type.
+pub struct CaptchaPage {
+    pub body: str,
+    pub content_type: str,
+}
+
+/// Successful verify: Set-Cookie value and redirect path.
+pub struct CaptchaPass {
+    pub cookie: str,
+    pub location: str,
+}
+
+/// HTML challenge for `next_path`.
+pub fn challenge_page(next_path: str, reason: str, secret: Vec<u8>, now_sec: u64) -> CaptchaPage needs { std.sys.Random } {
+    let a: u32 = challenge_digit()
+    let b: u32 = challenge_digit()
+    let exp: u64 = now_sec + 600
+    let payload: str = "c1.$a.$b.$exp"
+    let token: str = "$payload.${sign(secret, payload)}"
+    let next: str = html_escape(if next_path.is_empty() { "/" } else { next_path.clone() })
+    let why: str = html_escape(reason)
+    let body: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/><title>Security check</title><style>body{font-family:ui-sans-serif,system-ui,sans-serif;background:#0f1115;color:#e8eaed;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}.card{background:#1a1d24;border:1px solid #2a2f3a;border-radius:12px;padding:2rem;max-width:420px;width:90%}h1{font-size:1.25rem;margin:0 0 .5rem}p{color:#9aa0a6;font-size:.9rem;margin:0 0 1.25rem}label{display:block;font-size:.85rem;margin-bottom:.35rem}input{width:100%;box-sizing:border-box;padding:.65rem .75rem;border-radius:8px;border:1px solid #2a2f3a;background:#0f1115;color:#e8eaed}button{margin-top:1rem;width:100%;padding:.7rem;border:0;border-radius:8px;background:#7c59f0;color:white;font-weight:600;cursor:pointer}.q{font-size:1.4rem;font-weight:700;margin:1rem 0}</style></head><body><div class=\"card\"><h1>Security check</h1><p>Confirm you are human to continue ($why).</p><div class=\"q\">$a + $b = ?</div><form method=\"get\" action=\"/.pertisk/captcha/verify\"><input type=\"hidden\" name=\"token\" value=\"${html_escape(token)}\"/><input type=\"hidden\" name=\"next\" value=\"$next\"/><label for=\"answer\">Answer</label><input id=\"answer\" name=\"answer\" inputmode=\"numeric\" autocomplete=\"off\" required autofocus/><button type=\"submit\">Continue</button></form></div></body></html>"
+    CaptchaPage { body, content_type: "text/html; charset=utf-8" }
+}
+
+/// Verify the math answer and mint a pass cookie.
+pub fn verify_captcha(secret: Vec<u8>, token: Option<str>, answer: Option<str>, next: Option<str>, client_ip: Option<str>, ttl_secs: u64, now_sec: u64) -> Option<CaptchaPass> {
+    let .Some(tok) = token else { return .None }
+    let .Some(ans) = answer else { return .None }
+    if !challenge_ok(secret, tok, ans, now_sec) { return .None }
+    let raw_next: str = next ?? "/"
+    let location: str = if raw_next.starts_with("/") && !raw_next.starts_with("//") { raw_next.clone() } else { "/" }
+    .Some(CaptchaPass { cookie: mint_cookie(secret, client_ip, ttl_secs, now_sec), location })
+}
+
+/// True when the request carries a valid `pertisk_captcha` cookie.
+pub fn cookie_ok(secret: Vec<u8>, cookie_header: Option<str>, client_ip: Option<str>, now_sec: u64) -> bool {
+    let .Some(header) = cookie_header else { return false }
+    let .Some(raw) = cookie_value(header, "pertisk_captcha") else { return false }
+    let parts: Vec<str> = raw.split(".")
+    if parts.len() != 4 { return false }
+    if parts[0] != "v1" { return false }
+    let exp: u64 = std.num.parse_u64(parts[1].clone()) ?? return false
+    if now_sec > exp { return false }
+    let payload: str = "v1.${parts[1]}.${parts[2]}"
+    if !sig_ok(secret, payload, parts[3].clone()) { return false }
+    if parts[2] != "-" {
+        if client_ip is .Some(ip) {
+            if parts[2] != ip_tag(secret, ip) { return false }
+        }
+    }
+    true
+}
+
+/// Load `PERTISK_CAPTCHA_SECRET` / `PERTISK_AUTH_SIGNING_SECRET`, else random bytes.
+pub fn captcha_secret() -> Vec<u8> needs { std.sys.Env, std.sys.Random } {
+    if std.sys.Env.var("PERTISK_CAPTCHA_SECRET") is .Some(raw) {
+        let trimmed: str = raw.trim().clone()
+        if !trimmed.is_empty() { return std.bytes.of_str(trimmed) }
+    }
+    if std.sys.Env.var("PERTISK_AUTH_SIGNING_SECRET") is .Some(raw) {
+        let trimmed: str = raw.trim().clone()
+        if !trimmed.is_empty() { return std.bytes.of_str(trimmed) }
+    }
+    let uuid: std.Uuid = std.Uuid.v4() catch {
+        std.os.Errno { .. } => return std.bytes.of_str("pertisk-b-proxy-captcha"),
+    }
+    std.bytes.of_str(uuid.text())
+}
+
+priv fn mint_cookie(secret: Vec<u8>, client_ip: Option<str>, ttl_secs: u64, now_sec: u64) -> str {
+    let ttl: u64 = if ttl_secs < 60 { 60 } else { ttl_secs }
+    let exp: u64 = now_sec + ttl
+    let tag: str = match client_ip {
+        .Some(ip) => ip_tag(secret, ip),
+        .None => "-",
+    }
+    let payload: str = "v1.$exp.$tag"
+    let value: str = "$payload.${sign(secret, payload)}"
+    "pertisk_captcha=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$ttl"
+}
+
+priv fn challenge_ok(secret: Vec<u8>, token: str, answer: str, now_sec: u64) -> bool {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 5 { return false }
+    if parts[0] != "c1" { return false }
+    let a: u64 = std.num.parse_u64(parts[1].clone()) ?? return false
+    let b: u64 = std.num.parse_u64(parts[2].clone()) ?? return false
+    let exp: u64 = std.num.parse_u64(parts[3].clone()) ?? return false
+    if now_sec > exp { return false }
+    let payload: str = "c1.$a.$b.$exp"
+    if !sig_ok(secret, payload, parts[4].clone()) { return false }
+    let ans: u64 = std.num.parse_u64(answer.trim().clone()) ?? return false
+    ans == a + b
+}
+
+priv fn challenge_digit() -> u32 needs { std.sys.Random } {
+    let uuid: std.Uuid = std.Uuid.v4() catch {
+        std.os.Errno { .. } => return 7,
+    }
+    let text: str = uuid.text()
+    let n: u32 = text.byte(0).to_u32()
+    (n % 19) + 1
+}
+
+priv fn sign(secret: Vec<u8>, payload: str) -> str {
+    let tag: [u8; 32] = std.crypto.hmac_sha256(secret.view_of(), std.bytes.of_str(payload).view_of())
+    std.enc.hex_str(array32(tag).view_of())
+}
+
+priv fn array32(tag: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..32 { out.push(tag[i]) }
+    out
+}
+
+priv fn sig_ok(secret: Vec<u8>, payload: str, sig: str) -> bool {
+    std.text.eq_ignore_ascii_case(sign(secret, payload), sig.trim())
+}
+
+priv fn ip_tag(secret: Vec<u8>, ip: str) -> str {
+    let tag: [u8; 32] = std.crypto.hmac_sha256(secret.view_of(), std.bytes.of_str(ip).view_of())
+    let head: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8 {
+        head.push(tag[i])
+        i += 1
+    }
+    std.enc.hex_str(head.view_of())
+}
+
+priv fn cookie_value(header: str, name: str) -> Option<str> {
+    for part in header.split(";") {
+        let trimmed: str = part.trim().clone()
+        match (try trimmed.find("=")) {
+            .Ok(at) => {
+                let key: str = trimmed[0..at].trim().clone()
+                if key == name { return .Some(trimmed[at + 1..trimmed.len()].trim().clone()) }
+            },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
+
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}

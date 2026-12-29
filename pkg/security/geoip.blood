@@ -1,0 +1,183 @@
+namespace bp.security
+
+/// IPv4 country range.
+pub struct Country4 {
+    pub start: u32,
+    pub end: u32,
+    pub country: str,
+}
+
+/// IPv4 ASN range.
+pub struct Asn4 {
+    pub start: u32,
+    pub end: u32,
+    pub asn: u32,
+}
+
+/// Loaded country and ASN databases.
+pub struct GeoDb {
+    pub country_loaded: bool = false,
+    pub asn_loaded: bool = false,
+    pub country_path: str = "",
+    pub asn_path: str = "",
+    pub country4: Vec<Country4> = [],
+    pub asn4: Vec<Asn4> = [],
+    pub country_mmdb: Vec<u8> = [],
+    pub asn_mmdb: Vec<u8> = [],
+}
+
+/// Load country and ASN databases from env or default paths.
+pub fn load_geo() -> GeoDb needs { std.sys.Env, std.sys.Fs } {
+    let country_path: str = env_or_default("PERTISK_GEOIP_COUNTRY_DB", country_defaults())
+    let asn_path: str = env_or_default("PERTISK_GEOIP_ASN_DB", asn_defaults())
+    load_geo_from(country_path, asn_path)
+}
+
+/// Load country and ASN databases from explicit paths.
+pub fn load_geo_from(country_path: str, asn_path: str) -> GeoDb needs { std.sys.Fs } {
+    let db: GeoDb = GeoDb { country_path: country_path.clone(), asn_path: asn_path.clone() }
+    if !country_path.is_empty() {
+        load_country(mut db, country_path)
+    }
+    if !asn_path.is_empty() {
+        load_asn(mut db, asn_path)
+    }
+    db
+}
+
+/// Lookup country and ASN for a normalized IP.
+pub fn lookup_geo(db: GeoDb, ip: str) -> Option<GeoInfo> {
+    let info: GeoInfo = GeoInfo {}
+    if parse_ipv4(ip) is .Some(v4) {
+        info.country = lookup_country4(db, v4)
+        info.asn = lookup_asn4(db, v4)
+    }
+    if info.country.is_none() && db.country_mmdb.len() > 0 {
+        info.country = mmdb_country(db.country_mmdb, ip)
+    }
+    if info.asn.is_none() && db.asn_mmdb.len() > 0 {
+        info.asn = mmdb_asn(db.asn_mmdb, ip)
+    }
+    if info.country.is_none() && info.asn.is_none() { .None } else { .Some(info) }
+}
+
+priv fn load_country(mut db: GeoDb, path: str) needs { std.sys.Fs } {
+    if path.ends_with(".mmdb") {
+        let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => return,
+        }
+        if bytes.len() > 0 {
+            db.country_mmdb = bytes
+            db.country_loaded = true
+        }
+        return
+    }
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    db.country4 = parse_country_tsv(text)
+    db.country_loaded = db.country4.len() > 0
+}
+
+priv fn load_asn(mut db: GeoDb, path: str) needs { std.sys.Fs } {
+    if path.ends_with(".mmdb") {
+        let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => return,
+        }
+        if bytes.len() > 0 {
+            db.asn_mmdb = bytes
+            db.asn_loaded = true
+        }
+        return
+    }
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    db.asn4 = parse_asn_tsv(text)
+    db.asn_loaded = db.asn4.len() > 0
+}
+
+priv fn parse_country_tsv(text: str) -> Vec<Country4> {
+    let out: Vec<Country4> = []
+    for line in text.lines() {
+        let trimmed: str = line.trim().clone()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let cols: Vec<str> = split_cols(trimmed)
+        if cols.len() < 3 { continue }
+        let .Some(start) = parse_ipv4(cols[0].clone()) else { continue }
+        let .Some(end) = parse_ipv4(cols[1].clone()) else { continue }
+        let country: str = std.text.ascii_upper_str(cols[2].trim())
+        if country.len() != 2 { continue }
+        out.push(Country4 { start, end, country })
+    }
+    out
+}
+
+priv fn parse_asn_tsv(text: str) -> Vec<Asn4> {
+    let out: Vec<Asn4> = []
+    for line in text.lines() {
+        let trimmed: str = line.trim().clone()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let cols: Vec<str> = split_cols(trimmed)
+        if cols.len() < 3 { continue }
+        let .Some(start) = parse_ipv4(cols[0].clone()) else { continue }
+        let .Some(end) = parse_ipv4(cols[1].clone()) else { continue }
+        let asn: u64 = std.num.parse_u64(cols[2].trim().clone()) ?? 0
+        if asn == 0 { continue }
+        out.push(Asn4 { start, end, asn: asn.to_u32() })
+    }
+    out
+}
+
+priv fn lookup_country4(db: GeoDb, ip: u32) -> Option<str> {
+    for row in db.country4 {
+        if ip >= row.start && ip <= row.end { return .Some(row.country.clone()) }
+    }
+    .None
+}
+
+priv fn lookup_asn4(db: GeoDb, ip: u32) -> Option<u32> {
+    for row in db.asn4 {
+        if ip >= row.start && ip <= row.end { return .Some(row.asn) }
+    }
+    .None
+}
+
+priv fn split_cols(line: str) -> Vec<str> {
+    if line.contains("\t") { return line.split("\t") }
+    line.split(",")
+}
+
+priv fn env_or_default(key: str, defaults: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(key) is .Some(raw) {
+        let trimmed: str = raw.trim().clone()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    for path in defaults {
+        if (try std.sys.Fs.exists(path)).ok() ?? false { return path.clone() }
+    }
+    ""
+}
+
+priv fn country_defaults() -> Vec<str> {
+    [
+        "/var/lib/pertisk-b-proxy/geoip/GeoLite2-Country.mmdb",
+        "/var/lib/pertisk-b-proxy/geoip/country.tsv",
+        "/var/lib/pertisk-proxy/geoip/GeoLite2-Country.mmdb",
+        "/usr/share/GeoIP/GeoLite2-Country.mmdb",
+        "/usr/share/GeoIP/GeoIP2-Country.mmdb",
+    ]
+}
+
+priv fn asn_defaults() -> Vec<str> {
+    [
+        "/var/lib/pertisk-b-proxy/geoip/GeoLite2-ASN.mmdb",
+        "/var/lib/pertisk-b-proxy/geoip/ip2asn-combined.tsv",
+        "/var/lib/pertisk-proxy/geoip/GeoLite2-ASN.mmdb",
+        "/var/lib/pertisk-proxy/geoip/ip2asn-combined.tsv",
+        "/usr/share/GeoIP/GeoLite2-ASN.mmdb",
+        "/usr/share/GeoIP/ip2asn-combined.tsv",
+    ]
+}

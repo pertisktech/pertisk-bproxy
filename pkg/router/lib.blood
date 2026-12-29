@@ -40,6 +40,8 @@ pub struct Route {
     pub request_headers: Vec<bp.config.HeaderPair> = [],
     pub response_headers: Vec<bp.config.HeaderPair> = [],
     pub security_headers: Vec<bp.config.HeaderPair> = [],
+    pub geoip: bp.config.GeoIpPolicy = bp.config.GeoIpPolicy {},
+    pub security: bp.config.SecurityPolicy = bp.config.SecurityPolicy {},
 }
 
 /// Result of a host + path match.
@@ -61,6 +63,8 @@ pub struct Hit {
     pub request_headers: Vec<bp.config.HeaderPair> = [],
     pub response_headers: Vec<bp.config.HeaderPair> = [],
     pub security_headers: Vec<bp.config.HeaderPair> = [],
+    pub geoip: bp.config.GeoIpPolicy = bp.config.GeoIpPolicy {},
+    pub security: bp.config.SecurityPolicy = bp.config.SecurityPolicy {},
 }
 
 /// Host (lowercase) -> routes, longest prefix first.
@@ -201,9 +205,13 @@ priv fn from_sites(doc: bp.config.Document) -> RouteTable fails { BuildError } {
         }
         let members: Vec<Member> = parse_members(backend.upstreams, site.backend)?
         let site_headers: Vec<bp.config.HeaderPair> = site_security_headers(site, doc.security_headers)
+        let site_geoip: bp.config.GeoIpPolicy = bp.config.resolve_site_geoip(doc, site)
+        let site_security: bp.config.SecurityPolicy = bp.config.resolve_site_security(doc, site)
         if site.routes.is_empty() {
             let route: Route = make_pool_route("/", .Prefix, .None, default_target, members, site.backend, site.forward_client_ip, backend.health_path, backend.health_interval_secs, backend.algorithm)
             route.security_headers = bp.config.clone_headers(site_headers)
+            route.geoip = bp.config.clone_geoip(site_geoip)
+            route.security = bp.config.clone_security(site_security)
             push_route(mut by_host, host, move route)
         } else {
             for r in site.routes {
@@ -215,6 +223,8 @@ priv fn from_sites(doc: bp.config.Document) -> RouteTable fails { BuildError } {
                 }
                 let route: Route = make_pool_route(r.path, r.path_type, path_only_rewrite(r.rewrite), target, route_members, site.backend, site.forward_client_ip, backend.health_path, backend.health_interval_secs, backend.algorithm)
                 apply_path_policy(mut route, r, site_headers)
+                route.geoip = bp.config.clone_geoip(site_geoip)
+                route.security = bp.config.clone_security(site_security)
                 push_route(mut by_host, host, move route)
             }
         }
@@ -384,6 +394,8 @@ pub fn hit_from_route(route: Route) -> Hit {
         request_headers: bp.config.clone_headers(route.request_headers),
         response_headers: bp.config.clone_headers(route.response_headers),
         security_headers: bp.config.clone_headers(route.security_headers),
+        geoip: bp.config.clone_geoip(route.geoip),
+        security: bp.config.clone_security(route.security),
     }
 }
 
@@ -407,6 +419,8 @@ pub fn Hit.with_backend(hit: Hit, backend: Backend) -> Hit {
         request_headers: bp.config.clone_headers(hit.request_headers),
         response_headers: bp.config.clone_headers(hit.response_headers),
         security_headers: bp.config.clone_headers(hit.security_headers),
+        geoip: bp.config.clone_geoip(hit.geoip),
+        security: bp.config.clone_security(hit.security),
     }
 }
 

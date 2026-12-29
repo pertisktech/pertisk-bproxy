@@ -3,3 +3,137 @@ namespace bp.security
 test "security package loads" {
     assert ready()
 }
+
+test "private IPs fail open for GeoIP" {
+    let runtime: Runtime = Runtime {}
+    let policy: bp.config.GeoIpPolicy = bp.config.GeoIpPolicy { enabled: true, deny_countries: ["US"] }
+    assert evaluate_geoip(runtime, policy, .Some("127.0.0.1")) is .Allow
+    assert evaluate_geoip(runtime, policy, .Some("10.0.0.8")) is .Allow
+}
+
+test "deny country blocks a public IP from TSV" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-geoip")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("country.tsv")?
+        std.sys.write_text(path, "8.8.8.8\t8.8.8.8\tUS\n")?
+        let runtime: Runtime = Runtime { geo: load_geo_from(path, ""), captcha_secret: [], bot_windows: Map.new() }
+        assert runtime.geo.country_loaded
+        let policy: bp.config.GeoIpPolicy = bp.config.GeoIpPolicy { enabled: true, deny_countries: ["US"] }
+        assert evaluate_geoip(runtime, policy, .Some("8.8.8.8")) is .BlockCountry
+        assert evaluate_geoip(runtime, bp.config.GeoIpPolicy { enabled: true, allow_countries: ["TH"] }, .Some("8.8.8.8")) is .BlockCountry
+        assert evaluate_geoip(runtime, bp.config.GeoIpPolicy { enabled: true, allow_countries: ["US"] }, .Some("8.8.8.8")) is .Allow
+    }
+}
+
+test "builtin WAF blocks path traversal" {
+    let policy: bp.config.WafPolicy = bp.config.WafPolicy { enabled: true, use_builtin_rules: true }
+    let req: RequestView = RequestView { method: "GET", path: "/foo/../etc/passwd", query: "" }
+    let hit: WafHit = waf_hit(policy, req) ?? WafHit { rule_id: "", action: .Log }
+    assert hit.rule_id == "builtin-path-traversal"
+    assert hit.action is .Block
+}
+
+test "bot score challenges missing browser headers" {
+    let runtime: Runtime = Runtime {}
+    let policy: bp.config.BotPolicy = bp.config.BotPolicy { enabled: true }
+    let req: RequestView = RequestView { method: "GET", path: "/", query: "" }
+    let score: BotScore = score_bot(mut runtime, policy, req, 1_000)
+    assert score.score >= 40
+    assert score.verdict is .Challenge
+}
+
+test "captcha cookie passes the next request" {
+    provide { std.sys.Host } {
+        let secret: Vec<u8> = std.bytes.of_str("lab-secret")
+        let page: CaptchaPage = challenge_page("/", "check", secret, 1_000)
+        let token: str = html_attr(page.body, "token")
+        let answer: str = math_answer(page.body)
+        let pass: CaptchaPass = verify_captcha(secret, .Some(token), .Some(answer), .Some("/ok"), .Some("8.8.8.8"), 3_600, 1_000) ?? CaptchaPass { cookie: "", location: "" }
+        assert pass.location == "/ok"
+        assert pass.cookie.contains("pertisk_captcha=")
+        let cookie: str = cookie_pair(pass.cookie)
+        assert cookie_ok(secret, .Some(cookie.clone()), .Some("8.8.8.8"), 1_000)
+        let runtime: Runtime = Runtime { captcha_secret: secret, bot_windows: Map.new() }
+        let policy: bp.config.SecurityPolicy = bp.config.SecurityPolicy {
+            bot: bp.config.BotPolicy { enabled: true },
+            captcha: bp.config.CaptchaPolicy { enabled: true },
+        }
+        let req: RequestView = RequestView {
+            method: "GET",
+            path: "/",
+            query: "",
+            cookie: .Some(cookie),
+            client_ip: .Some("8.8.8.8"),
+            accept: .Some("*/*"),
+            accept_language: .Some("en"),
+        }
+        let decision: SecurityDecision = evaluate_security(mut runtime, policy, req, 1_000)
+        assert decision.action is .Allow
+    }
+}
+
+fn html_attr(html: str, name: str) -> str {
+    let needle: str = "name=\"$name\" value=\""
+    let at: u64 = html.find(needle) ?? return ""
+    let start: u64 = at + needle.len()
+    let rest: str = html[start..html.len()].clone()
+    let end: u64 = rest.find("\"") ?? return ""
+    rest[0..end].clone()
+}
+
+fn math_answer(html: str) -> str {
+    let marker: str = " = ?"
+    let at: u64 = html.find(marker) ?? return "0"
+    let head: str = html[0..at].clone()
+    let plus: u64 = head.find(" + ") ?? return "0"
+    let left: str = last_number(head[0..plus].clone())
+    let right: str = first_number(head[plus + 3..head.len()].clone())
+    let a: u64 = std.num.parse_u64(left) ?? 0
+    let b: u64 = std.num.parse_u64(right) ?? 0
+    let sum: u64 = a + b
+    let out: str = ""
+    std.text.push_u64(mut out, sum)
+    out
+}
+
+fn last_number(text: str) -> str {
+    let i: u64 = text.len()
+    while i > 0 {
+        let b: u8 = text.byte(i - 1)
+        if b >= '0' && b <= '9' {
+            let start: u64 = i - 1
+            while start > 0 {
+                let prev: u8 = text.byte(start - 1)
+                if prev < '0' || prev > '9' { break }
+                start -= 1
+            }
+            return text[start..i].clone()
+        }
+        i -= 1
+    }
+    "0"
+}
+
+fn first_number(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b >= '0' && b <= '9' {
+            let end: u64 = i + 1
+            while end < text.len() {
+                let next: u8 = text.byte(end)
+                if next < '0' || next > '9' { break }
+                end += 1
+            }
+            return text[i..end].clone()
+        }
+        i += 1
+    }
+    "0"
+}
+
+fn cookie_pair(set_cookie: str) -> str {
+    let at: u64 = set_cookie.find(";") ?? return set_cookie.clone()
+    set_cookie[0..at].clone()
+}

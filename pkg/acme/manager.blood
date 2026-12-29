@@ -1,0 +1,346 @@
+namespace bp.acme
+
+/// Run one Auto-SSL obtain/renew sweep against the live config and SQLite store.
+pub fn auto_ssl_pass(db_path: str, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let json: str = Shared.with_mutex(routes) { mut live => live_config(live) }
+    if json.trim().is_empty() {
+        Shared.release_mutex(move routes)
+        return
+    }
+    let doc: bp.config.Document = bp.config.load_from_str(json) catch {
+        bp.config.LoadError { message } => {
+            std.sys.Stdio.eprintln("Auto-SSL: config skipped: $message")
+            Shared.release_mutex(move routes)
+            return
+        },
+    }
+    if !bp.config.has_acme_entries(doc.tls) {
+        Shared.release_mutex(move routes)
+        return
+    }
+    let store: bp.store.Store = bp.store.Store.open(db_path) catch {
+        bp.store.Error { message } => {
+            std.sys.Stdio.eprintln("Auto-SSL: store open failed: $message")
+            Shared.release_mutex(move routes)
+            return
+        },
+    }
+    sweep(mut store, db_path, doc, routes.share())
+    bp.store.Store.close(move store)
+    Shared.release_mutex(move routes)
+}
+
+priv fn live_config(live: bp.proxy.LiveState) -> str needs { std.sys.Fs } {
+    if !live.config_json.trim().is_empty() { return live.config_json.clone() }
+    if live.path.is_empty() { return "" }
+    let text: str = (try std.sys.Fs.read_text(live.path)).ok() ?? ""
+    bp.config.as_json_text(text) catch {
+        bp.config.LoadError { .. } => text,
+    }
+}
+
+priv fn sweep(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let rows: Vec<bp.store.CertificateRow> = store.list_certificates() catch {
+        bp.store.Error { message } => {
+            std.sys.Stdio.eprintln("Auto-SSL: list certificates failed: $message")
+            Shared.release_mutex(move routes)
+            return
+        },
+    }
+    for row in rows {
+        if !eq_ignore(row.source_type, "acme") { continue }
+        if !expires_within_days(row.expires_at, 30) { continue }
+        if !tls_intersects(doc.tls, row.hosts) { continue }
+        let deleted: bool = store.delete_certificate(row.id) catch {
+            bp.store.Error { .. } => false,
+        }
+        if deleted {
+            std.sys.Stdio.eprintln("Auto-SSL renew: removed expiring cert for ${join_hosts(row.hosts)}")
+            Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
+        }
+    }
+    let fresh: Vec<bp.store.CertificateRow> = store.list_certificates() catch {
+        bp.store.Error { .. } => [],
+    }
+    for entry in doc.tls {
+        if !bp.config.is_acme_entry(entry) { continue }
+        obtain_entry(mut store, db_path, doc, entry, clone_certs(fresh), routes.share())
+    }
+    Shared.release_mutex(move routes)
+}
+
+priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, entry: bp.config.TlsEntry, rows: Vec<bp.store.CertificateRow>, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let hosts: Vec<str> = trim_hosts(entry.hosts)
+    if hosts.is_empty() {
+        Shared.release_mutex(move routes)
+        return
+    }
+    drop_uploaded(mut store, rows, hosts, routes)
+    let order: Vec<str> = order_hosts(hosts, entry.challenge)
+    if order.is_empty() {
+        std.sys.Stdio.eprintln("Auto-SSL: no eligible domains for ${entry.challenge}")
+        Shared.release_mutex(move routes)
+        return
+    }
+    if valid_acme(rows, order) {
+        Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
+        Shared.release_mutex(move routes)
+        return
+    }
+    drop_stale(mut store, rows, order, routes)
+    let email: str = entry_email(entry, doc)
+    if email.is_empty() {
+        std.sys.Stdio.eprintln("Auto-SSL: ACME email missing for ${join_hosts(order)}")
+        Shared.release_mutex(move routes)
+        return
+    }
+    let account_path: str = account_key_path(db_path)
+    let account: [u8; 32] = load_account_key(account_path) catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln("Auto-SSL: account key: $message")
+            Shared.release_mutex(move routes)
+            return
+        },
+    }
+    let cert_key: [u8; 32] = generate_p256() catch {
+        JoseError { message } => {
+            std.sys.Stdio.eprintln("Auto-SSL: cert key: $message")
+            Shared.release_mutex(move routes)
+            return
+        },
+    }
+    let creds: Map<str, str> = dns_creds(mut store, entry)
+    let kind: str = dns_kind(mut store, entry)
+    let challenge: str = entry.challenge.clone()
+    let issued: Issued = obtain(
+        Order {
+            hosts: order.clone(),
+            email,
+            challenge: challenge.clone(),
+            directory: directory_url(),
+        },
+        account,
+        cert_key,
+        { token, value =>
+            Shared.with_mutex(routes) { mut live => bp.proxy.set_http01(mut live, token.clone(), value.clone()) }
+        },
+        { token =>
+            Shared.with_mutex(routes) { mut live => bp.proxy.clear_http01(mut live, token) }
+        },
+        { fqdn, value => set_txt_record(kind, creds, fqdn, value) },
+    ) catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln("Auto-SSL failed for ${join_hosts(order)}: $message")
+            Shared.release_mutex(move routes)
+            return
+        },
+    }
+    let expiry: Option<str> = cert_not_after(issued.cert_pem)
+    let saved: str = store.add_certificate_expiring(issued.hosts, issued.cert_pem, issued.key_pem, "acme", expiry) catch {
+        bp.store.Error { message } => {
+            std.sys.Stdio.eprintln("Auto-SSL: save cert failed: $message")
+            Shared.release_mutex(move routes)
+            return
+        },
+    }
+    std.sys.Stdio.eprintln("Auto-SSL: certificate $saved obtained for ${join_hosts(order)}")
+    Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
+    Shared.release_mutex(move routes)
+}
+
+priv fn drop_uploaded(mut store: bp.store.Store, rows: Vec<bp.store.CertificateRow>, hosts: Vec<str>, routes: Shared<Mutex<bp.proxy.LiveState>>) needs { std.sys.Fs, std.sys.Stdio } {
+    for row in rows {
+        if !eq_ignore(row.source_type, "uploaded") { continue }
+        if !covers_all(row.hosts, hosts) { continue }
+        let _ = store.delete_certificate(row.id) catch {
+            bp.store.Error { .. } => false,
+        }
+        Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
+    }
+}
+
+priv fn drop_stale(mut store: bp.store.Store, rows: Vec<bp.store.CertificateRow>, order: Vec<str>, routes: Shared<Mutex<bp.proxy.LiveState>>) needs { std.sys.Fs, std.sys.Clock } {
+    for row in rows {
+        if !eq_ignore(row.source_type, "acme") { continue }
+        if !covers_all(row.hosts, order) { continue }
+        if acme_valid_row(row, order) { continue }
+        let _ = store.delete_certificate(row.id) catch {
+            bp.store.Error { .. } => false,
+        }
+        Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
+    }
+}
+
+priv fn valid_acme(rows: Vec<bp.store.CertificateRow>, order: Vec<str>) -> bool needs { std.sys.Clock } {
+    for row in rows {
+        if acme_valid_row(row, order) { return true }
+    }
+    false
+}
+
+priv fn acme_valid_row(row: bp.store.CertificateRow, order: Vec<str>) -> bool needs { std.sys.Clock } {
+    if !eq_ignore(row.source_type, "acme") { return false }
+    let .Some(exp) = row.expires_at else { return false }
+    let expiry: str = exp.clone()
+    if expiry.trim().is_empty() { return false }
+    if expires_within_days(.Some(expiry), 0) { return false }
+    covers_all(row.hosts, order)
+}
+
+priv fn tls_intersects(entries: Vec<bp.config.TlsEntry>, hosts: Vec<str>) -> bool {
+    for entry in entries {
+        if !bp.config.is_acme_entry(entry) { continue }
+        for host in hosts {
+            if covers_host(entry.hosts, host) { return true }
+        }
+    }
+    false
+}
+
+priv fn covers_all(have: Vec<str>, want: Vec<str>) -> bool {
+    if want.is_empty() { return false }
+    for host in want {
+        if !covers_host(have, host) { return false }
+    }
+    true
+}
+
+priv fn covers_host(have: Vec<str>, host: str) -> bool {
+    let name: str = host.trim().clone()
+    if name.is_empty() { return false }
+    for item in have {
+        let pattern: str = item.trim().clone()
+        if pattern == name { return true }
+        if pattern.starts_with("*.") && name.ends_with(pattern[1..pattern.len()].clone()) {
+            let rest: str = name[0..name.len() - (pattern.len() - 1)].clone()
+            if !rest.contains(".") && !rest.is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn expires_within_days(expires_at: Option<str>, days: u64) -> bool needs { std.sys.Clock } {
+    let .Some(raw) = expires_at else { return false }
+    let .Some(exp) = rfc3339_unix(raw.trim()) else { return false }
+    let now: i64 = unix_now()
+    exp - now <= (days * 86_400).to_i64()
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+}
+
+priv fn rfc3339_unix(text: str) -> Option<i64> {
+    if text.len() < 19 { return .None }
+    let year: i64 = (std.num.parse_i64(text[0..4].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+    let month: i64 = (std.num.parse_i64(text[5..7].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+    let day: i64 = (std.num.parse_i64(text[8..10].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+    let hour: i64 = (std.num.parse_i64(text[11..13].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+    let minute: i64 = (std.num.parse_i64(text[14..16].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+    let second: i64 = (std.num.parse_i64(text[17..19].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+    .Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = if y >= 0 { y } else { y - 399 } / 400
+    let yoe: i64 = y - era * 400
+    let mp: i64 = if month > 2 { month - 3 } else { month + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + day - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn entry_email(entry: bp.config.TlsEntry, doc: bp.config.Document) -> str {
+    if entry.email is .Some(mail) {
+        let trimmed: str = mail.trim().clone()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if doc.acme_email is .Some(mail) { return mail.trim().clone() }
+    ""
+}
+
+priv fn dns_kind(mut store: bp.store.Store, entry: bp.config.TlsEntry) -> str needs { std.sys.Fs } {
+    if entry.dns_provider_type is .Some(kind) {
+        let trimmed: str = kind.trim().clone()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if entry.dns_provider is .Some(id) {
+        let row: Option<bp.store.DnsProviderRow> = store.get_dns_provider(id) catch {
+            bp.store.Error { .. } => .None,
+        }
+        if row is .Some(found) { return found.provider_type }
+    }
+    ""
+}
+
+priv fn dns_creds(mut store: bp.store.Store, entry: bp.config.TlsEntry) -> Map<str, str> needs { std.sys.Fs } {
+    if entry.dns_credentials.len() > 0 { return clone_map(entry.dns_credentials) }
+    if entry.dns_provider is .Some(id) {
+        let row: Option<bp.store.DnsProviderRow> = store.get_dns_provider(id) catch {
+            bp.store.Error { .. } => .None,
+        }
+        if row is .Some(found) {
+            if found.credentials is .Some(map) { return map }
+        }
+    }
+    Map.new()
+}
+
+priv fn clone_certs(rows: Vec<bp.store.CertificateRow>) -> Vec<bp.store.CertificateRow> {
+    let out: Vec<bp.store.CertificateRow> = []
+    for row in rows {
+        out.push(bp.store.CertificateRow {
+            id: row.id.clone(),
+            hosts: clone_host_list(row.hosts),
+            source_type: row.source_type.clone(),
+            created_at: row.created_at.clone(),
+            expires_at: clone_opt(row.expires_at),
+            cert_pem: row.cert_pem.clone(),
+            key_pem: row.key_pem.clone(),
+        })
+    }
+    out
+}
+
+priv fn clone_host_list(hosts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for host in hosts { out.push(host.clone()) }
+    out
+}
+
+priv fn clone_opt(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { return .Some(text.clone()) }
+    .None
+}
+
+priv fn clone_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for key in src.keys_view() {
+        if src.lookup(key) is .Some(value) { out.insert(key.clone(), value.clone()) }
+    }
+    out
+}
+
+/// Account key path next to the SQLite file.
+pub fn account_key_path(db_path: str) -> str {
+    std.path.join(bp.store.data_dir(db_path), "acme/account.hex")
+}
+
+priv fn trim_hosts(hosts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for host in hosts {
+        let name: str = host.trim().clone()
+        if !name.is_empty() && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+priv fn join_hosts(hosts: Vec<str>) -> str {
+    std.text.join(hosts, ", ")
+}
+
+priv fn eq_ignore(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}

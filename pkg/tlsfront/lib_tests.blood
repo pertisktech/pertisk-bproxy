@@ -94,3 +94,17 @@ test "loads two host identities into a TLS server" {
         tls.TlsServer.close(move server)
     }
 }
+
+test "loads a database PEM bundle into the TLS server" {
+    provide { std.sys.Host } {
+        let extras: Vec<PemBundle> = [
+            PemBundle {
+                hosts: ["app.example.com"],
+                cert_pem: std.sys.Fs.read_text(testdata("app.example.com.crt"))?,
+                key_pem: std.sys.Fs.read_text(testdata("app.example.com.key"))?,
+            },
+        ]
+        let server: tls.TlsServer = load_server_with([], .None, .None, extras)?
+        tls.TlsServer.close(move server)
+    }
+}

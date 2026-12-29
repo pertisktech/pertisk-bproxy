@@ -3,3 +3,49 @@ namespace bp.acme
 test "acme package loads" {
     assert ready()
 }
+
+test "HTTP-01 drops wildcards and DNS-01 keeps them" {
+    let hosts: Vec<str> = ["app.example.com", "*.example.com", ""]
+    let http: Vec<str> = order_hosts(hosts, "http01")
+    assert http.len() == 1
+    assert http[0] == "app.example.com"
+    let dns: Vec<str> = order_hosts(["*.example.com"], "dns-01")
+    assert dns.len() == 1
+    assert dns[0] == "*.example.com"
+    let mixed: Vec<str> = order_hosts(["app.example.com", "*.example.com"], "dns-01")
+    assert mixed.len() == 1
+    assert mixed[0] == "*.example.com"
+}
+
+test "challenge path extracts the token" {
+    assert challenge_token("/.well-known/acme-challenge/abc") == .Some("abc")
+    assert challenge_token("/.well-known/acme-challenge/abc/") == .Some("abc")
+    assert challenge_token("/ok") == .None
+}
+
+test "JWK thumbprint and DNS-01 value are stable for a fixed scalar" {
+    provide { std.sys.Host } {
+        let scalar: [u8; 32] = [
+            0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16,
+            0x6b, 0x5c, 0x21, 0x57, 0x67, 0xb1, 0xd6, 0x93,
+            0x4e, 0x50, 0xc3, 0xdb, 0x36, 0xe8, 0x9b, 0x12,
+            0x7b, 0x8a, 0x62, 0x2b, 0x12, 0x0f, 0x67, 0x21,
+        ]
+        let thumb: str = jwk_thumbprint(scalar)
+        assert thumb.len() > 20
+        let auth: str = key_authorization("tok", scalar)
+        assert auth.starts_with("tok.")
+        let txt: str = dns01_value(auth)
+        assert txt.len() > 20
+        let csr: Vec<u8> = csr_p256(scalar, ["app.example.com"])?
+        assert csr.len() > 64
+        let pem: str = p256_key_pem(scalar)?
+        assert pem.contains("BEGIN PRIVATE KEY")
+    }
+}
+
+test "DER ECDSA signatures convert to 64-byte JOSE form" {
+    let der: Vec<u8> = std.text.from_hex("3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")?
+    let raw: Vec<u8> = ecdsa_der_to_raw(der)?
+    assert raw.len() == 64
+}

@@ -1,0 +1,538 @@
+namespace bp.admin
+
+@derive(std.Json)
+pub struct GeoIpBody {
+    pub enabled: bool = false,
+    pub allow_countries: Vec<str> = [],
+    pub deny_countries: Vec<str> = [],
+    pub allow_asns: Vec<u32> = [],
+    pub deny_asns: Vec<u32> = [],
+}
+
+@derive(std.Json)
+pub struct AccessListBody {
+    pub name: str = "",
+    pub description: Option<str> = .None,
+    pub geoip: GeoIpBody = GeoIpBody {},
+}
+
+@derive(std.Json)
+pub struct WafRuleBody {
+    pub id: str = "",
+    pub enabled: bool = true,
+    pub action: str = "block",
+    pub methods: Vec<str> = [],
+    pub path_contains: Option<str> = .None,
+    pub query_contains: Option<str> = .None,
+    pub ua_contains: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct WafBody {
+    pub enabled: bool = false,
+    pub use_builtin_rules: bool = false,
+    pub rules: Vec<WafRuleBody> = [],
+}
+
+@derive(std.Json)
+pub struct BotBody {
+    pub enabled: bool = false,
+    pub challenge_score: u32 = 40,
+    pub block_score: u32 = 80,
+    pub rate_limit_per_min: u32 = 120,
+}
+
+@derive(std.Json)
+pub struct CaptchaBody {
+    pub enabled: bool = false,
+    pub cookie_ttl_secs: u64 = 86_400,
+}
+
+@derive(std.Json)
+pub struct SecurityBody {
+    pub waf: WafBody = WafBody {},
+    pub bot: BotBody = BotBody {},
+    pub captcha: CaptchaBody = CaptchaBody {},
+}
+
+@derive(std.Json)
+pub struct WafPolicyBody {
+    pub name: str = "",
+    pub description: Option<str> = .None,
+    pub security: SecurityBody = SecurityBody {},
+}
+
+@derive(std.Json)
+pub struct IdBody {
+    pub id: str,
+}
+
+priv fn handle_access_lists(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if path == "/api/access-lists" && method == http.Method.Get {
+        return json_raw(200, access_lists_json(load_config_text(routes, state)))
+    }
+    if path == "/api/access-lists" && method == http.Method.Post {
+        return create_access_list(routes, state, req)
+    }
+    if path.starts_with("/api/access-lists/") {
+        let id: str = path["/api/access-lists/".len()..path.len()].clone()
+        if id.is_empty() { return json_error(400, "access list id required") }
+        if method == http.Method.Get { return get_access_list(routes, state, id) }
+        if method == http.Method.Put { return put_access_list(routes, state, req, id) }
+        if method == http.Method.Delete { return delete_access_list(routes, state, id) }
+    }
+    json_error(404, "API route not found: $path")
+}
+
+priv fn handle_waf_policies(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if path == "/api/waf-policies" && method == http.Method.Get {
+        return json_raw(200, waf_policies_json(load_config_text(routes, state)))
+    }
+    if path == "/api/waf-policies" && method == http.Method.Post {
+        return create_waf_policy(routes, state, req)
+    }
+    if path.starts_with("/api/waf-policies/") {
+        let id: str = path["/api/waf-policies/".len()..path.len()].clone()
+        if id.is_empty() { return json_error(400, "waf policy id required") }
+        if method == http.Method.Get { return get_waf_policy(routes, state, id) }
+        if method == http.Method.Put { return put_waf_policy(routes, state, req, id) }
+        if method == http.Method.Delete { return delete_waf_policy(routes, state, id) }
+    }
+    json_error(404, "API route not found: $path")
+}
+
+priv fn create_access_list(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let body: AccessListBody = decode_body<AccessListBody>(req) ?? return json_error(400, "invalid access list body")
+    let name: str = body.name.trim().clone()
+    if name.is_empty() { return json_error(400, "name is required") }
+    let id: str = match (try std.Uuid.v4()) {
+        .Ok(uuid) => uuid.text(),
+        .Err(_) => return json_error(500, "id failed"),
+    }
+    let text: str = load_config_text(routes, state)
+    let item: str = access_list_json(id.clone(), name, trim_opt(body.description), geoip_from_body(body.geoip))
+    let next: str = append_json_array(text, "access_lists", item)
+    persist_config(routes, state, next) ?? return json_error(400, "config save failed")
+    json_ok(201, IdBody { id })
+}
+
+priv fn get_access_list(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, id: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let doc: bp.config.Document = parse_config(load_config_text(routes, state)) ?? return json_error(404, "not found")
+    for list in doc.access_lists {
+        if list.id == id {
+            return json_raw(200, access_list_json(list.id.clone(), list.name.clone(), list.description.clone(), bp.config.clone_geoip(list.geoip)))
+        }
+    }
+    json_error(404, "not found")
+}
+
+priv fn put_access_list(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request, id: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let body: AccessListBody = decode_body<AccessListBody>(req) ?? return json_error(400, "invalid access list body")
+    let name: str = body.name.trim().clone()
+    if name.is_empty() { return json_error(400, "name is required") }
+    let text: str = load_config_text(routes, state)
+    let doc: bp.config.Document = parse_config(text.clone()) ?? return json_error(404, "not found")
+    let found: bool = false
+    let items: str = "["
+    let i: u64 = 0
+    let geoip: bp.config.GeoIpPolicy = geoip_from_body(body.geoip)
+    for list in doc.access_lists {
+        if i > 0 { items.push(",") }
+        if list.id == id {
+            found = true
+            items.push(access_list_json(id, name, trim_opt(body.description), bp.config.clone_geoip(geoip)))
+        } else {
+            items.push(access_list_json(list.id, list.name, list.description, bp.config.clone_geoip(list.geoip)))
+        }
+        i += 1
+    }
+    items.push("]")
+    if !found { return json_error(404, "not found") }
+    let next: str = with_json_field(text, "access_lists", items)
+    let patched: str = patch_site_field(next, "access_list_id", id, "geoip", geoip_json(geoip))
+    persist_config(routes, state, patched) ?? return json_error(400, "config save failed")
+    json_ok(200, OkBody { ok: true })
+}
+
+priv fn delete_access_list(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, id: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let text: str = load_config_text(routes, state)
+    let doc: bp.config.Document = parse_config(text.clone()) ?? return json_error(404, "not found")
+    let found: bool = false
+    let items: str = "["
+    let i: u64 = 0
+    for list in doc.access_lists {
+        if list.id == id {
+            found = true
+            continue
+        }
+        if i > 0 { items.push(",") }
+        items.push(access_list_json(list.id.clone(), list.name.clone(), list.description.clone(), bp.config.clone_geoip(list.geoip)))
+        i += 1
+    }
+    items.push("]")
+    if !found { return json_error(404, "not found") }
+    let next: str = with_json_field(text, "access_lists", items)
+    let patched: str = clear_site_id(next, "access_list_id", id)
+    persist_config(routes, state, patched) ?? return json_error(400, "config save failed")
+    json_ok(200, OkBody { ok: true })
+}
+
+priv fn create_waf_policy(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let body: WafPolicyBody = decode_body<WafPolicyBody>(req) ?? return json_error(400, "invalid waf policy body")
+    let name: str = body.name.trim().clone()
+    if name.is_empty() { return json_error(400, "name is required") }
+    let id: str = match (try std.Uuid.v4()) {
+        .Ok(uuid) => uuid.text(),
+        .Err(_) => return json_error(500, "id failed"),
+    }
+    let text: str = load_config_text(routes, state)
+    let item: str = waf_policy_json(id.clone(), name, trim_opt(body.description), security_from_body(body.security))
+    let next: str = append_json_array(text, "waf_policies", item)
+    persist_config(routes, state, next) ?? return json_error(400, "config save failed")
+    json_ok(201, IdBody { id })
+}
+
+priv fn get_waf_policy(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, id: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let doc: bp.config.Document = parse_config(load_config_text(routes, state)) ?? return json_error(404, "not found")
+    for policy in doc.waf_policies {
+        if policy.id == id {
+            return json_raw(200, waf_policy_json(policy.id.clone(), policy.name.clone(), policy.description.clone(), bp.config.clone_security(policy.security)))
+        }
+    }
+    json_error(404, "not found")
+}
+
+priv fn put_waf_policy(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request, id: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let body: WafPolicyBody = decode_body<WafPolicyBody>(req) ?? return json_error(400, "invalid waf policy body")
+    let name: str = body.name.trim().clone()
+    if name.is_empty() { return json_error(400, "name is required") }
+    let text: str = load_config_text(routes, state)
+    let doc: bp.config.Document = parse_config(text.clone()) ?? return json_error(404, "not found")
+    let found: bool = false
+    let items: str = "["
+    let i: u64 = 0
+    let security: bp.config.SecurityPolicy = security_from_body(body.security)
+    for policy in doc.waf_policies {
+        if i > 0 { items.push(",") }
+        if policy.id == id {
+            found = true
+            items.push(waf_policy_json(id, name, trim_opt(body.description), bp.config.clone_security(security)))
+        } else {
+            items.push(waf_policy_json(policy.id, policy.name, policy.description, bp.config.clone_security(policy.security)))
+        }
+        i += 1
+    }
+    items.push("]")
+    if !found { return json_error(404, "not found") }
+    let next: str = with_json_field(text, "waf_policies", items)
+    let patched: str = patch_site_field(next, "waf_policy_id", id, "security", security_json(security))
+    persist_config(routes, state, patched) ?? return json_error(400, "config save failed")
+    json_ok(200, OkBody { ok: true })
+}
+
+priv fn delete_waf_policy(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, id: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let text: str = load_config_text(routes, state)
+    let doc: bp.config.Document = parse_config(text.clone()) ?? return json_error(404, "not found")
+    let found: bool = false
+    let items: str = "["
+    let i: u64 = 0
+    for policy in doc.waf_policies {
+        if policy.id == id {
+            found = true
+            continue
+        }
+        if i > 0 { items.push(",") }
+        items.push(waf_policy_json(policy.id.clone(), policy.name.clone(), policy.description.clone(), bp.config.clone_security(policy.security)))
+        i += 1
+    }
+    items.push("]")
+    if !found { return json_error(404, "not found") }
+    let next: str = with_json_field(text, "waf_policies", items)
+    let patched: str = clear_site_id(next, "waf_policy_id", id)
+    persist_config(routes, state, patched) ?? return json_error(400, "config save failed")
+    json_ok(200, OkBody { ok: true })
+}
+
+priv fn persist_config(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, json: str) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let count: u64 = match apply_live(routes, json.clone()) {
+        .Ok(n) => n,
+        .Err(_) => return .None,
+    }
+    let store: bp.store.Store = open_store(state.db_path) ?? return .None
+    match (try store.save_current_config(json)) {
+        .Ok(_) => (),
+        .Err(_) => {
+            bp.store.Store.close(move store)
+            return .None
+        },
+    }
+    bp.store.Store.close(move store)
+    .Some(count)
+}
+
+priv fn load_config_text(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let live_json: str = Shared.with_mutex(routes) { mut live => live.config_json.clone() }
+    if !live_json.trim().is_empty() { return ui_config_json(live_json) }
+    let store: bp.store.Store = open_store(state.db_path) ?? return empty_ui_config()
+    let stored: Option<str> = (try store.get_current_config()).ok() ?? .None
+    bp.store.Store.close(move store)
+    if stored is .Some(json) { return ui_config_json(json) }
+    if (try std.sys.Fs.exists(state.routes_path)).ok() ?? false {
+        let text: str = (try std.sys.Fs.read_text(state.routes_path)).ok() ?? ""
+        if !text.trim().is_empty() { return ui_config_json(text) }
+    }
+    empty_ui_config()
+}
+
+priv fn parse_config(text: str) -> Option<bp.config.Document> {
+    (try bp.config.load_from_str(text)).ok()
+}
+
+priv fn access_lists_json(text: str) -> str {
+    let .Some(doc) = parse_config(text) else { return "[]" }
+    let out: str = "["
+    let i: u64 = 0
+    for list in doc.access_lists {
+        if i > 0 { out.push(",") }
+        out.push(access_list_json(list.id.clone(), list.name.clone(), list.description.clone(), bp.config.clone_geoip(list.geoip)))
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn waf_policies_json(text: str) -> str {
+    let .Some(doc) = parse_config(text) else { return "[]" }
+    let out: str = "["
+    let i: u64 = 0
+    for policy in doc.waf_policies {
+        if i > 0 { out.push(",") }
+        out.push(waf_policy_json(policy.id.clone(), policy.name.clone(), policy.description.clone(), bp.config.clone_security(policy.security)))
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn access_list_json(id: str, name: str, description: Option<str>, geoip: bp.config.GeoIpPolicy) -> str {
+    let desc: str = match description {
+        .Some(text) => std.json.encode(text),
+        .None => "null",
+    }
+    "{\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"description\":$desc,\"geoip\":${geoip_json(geoip)}}"
+}
+
+priv fn waf_policy_json(id: str, name: str, description: Option<str>, security: bp.config.SecurityPolicy) -> str {
+    let desc: str = match description {
+        .Some(text) => std.json.encode(text),
+        .None => "null",
+    }
+    "{\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"description\":$desc,\"security\":${security_json(security)}}"
+}
+
+priv fn geoip_json(policy: bp.config.GeoIpPolicy) -> str {
+    "{\"enabled\":${bool_json(policy.enabled)},\"allow_countries\":${std.json.encode(policy.allow_countries)},\"deny_countries\":${std.json.encode(policy.deny_countries)},\"allow_asns\":${u32_list_json(policy.allow_asns)},\"deny_asns\":${u32_list_json(policy.deny_asns)}}"
+}
+
+priv fn security_json(policy: bp.config.SecurityPolicy) -> str {
+    "{\"waf\":${waf_json(policy.waf)},\"bot\":{\"enabled\":${bool_json(policy.bot.enabled)},\"challenge_score\":${policy.bot.challenge_score},\"block_score\":${policy.bot.block_score},\"rate_limit_per_min\":${policy.bot.rate_limit_per_min}},\"captcha\":{\"enabled\":${bool_json(policy.captcha.enabled)},\"cookie_ttl_secs\":${policy.captcha.cookie_ttl_secs}}}"
+}
+
+priv fn waf_json(policy: bp.config.WafPolicy) -> str {
+    let rules: str = "["
+    let i: u64 = 0
+    for rule in policy.rules {
+        if i > 0 { rules.push(",") }
+        rules.push(waf_rule_json(rule))
+        i += 1
+    }
+    rules.push("]")
+    "{\"enabled\":${bool_json(policy.enabled)},\"use_builtin_rules\":${bool_json(policy.use_builtin_rules)},\"rules\":$rules}"
+}
+
+priv fn waf_rule_json(rule: bp.config.WafRule) -> str {
+    let action: str = match rule.action {
+        .Log => "log",
+        .Challenge => "challenge",
+        .Block => "block",
+    }
+    let out: str = "{\"id\":${std.json.encode(rule.id)},\"enabled\":${bool_json(rule.enabled)},\"action\":${std.json.encode(action)},\"methods\":${std.json.encode(rule.methods)}"
+    if rule.path_contains is .Some(v) { out.push(",\"path_contains\":${std.json.encode(v)}") }
+    if rule.query_contains is .Some(v) { out.push(",\"query_contains\":${std.json.encode(v)}") }
+    if rule.ua_contains is .Some(v) { out.push(",\"ua_contains\":${std.json.encode(v)}") }
+    out.push("}")
+    out
+}
+
+priv fn geoip_from_body(body: GeoIpBody) -> bp.config.GeoIpPolicy {
+    bp.config.normalize_geoip(bp.config.GeoIpPolicy {
+        enabled: body.enabled,
+        allow_countries: clone_strs(body.allow_countries),
+        deny_countries: clone_strs(body.deny_countries),
+        allow_asns: clone_u32s(body.allow_asns),
+        deny_asns: clone_u32s(body.deny_asns),
+    })
+}
+
+priv fn security_from_body(body: SecurityBody) -> bp.config.SecurityPolicy {
+    let rules: Vec<bp.config.WafRule> = []
+    for rule in body.waf.rules {
+        rules.push(bp.config.WafRule {
+            id: rule.id.clone(),
+            enabled: rule.enabled,
+            action: parse_waf_action(rule.action),
+            methods: clone_strs(rule.methods),
+            path_contains: rule.path_contains.clone(),
+            query_contains: rule.query_contains.clone(),
+            ua_contains: rule.ua_contains.clone(),
+        })
+    }
+    bp.config.normalize_security(bp.config.SecurityPolicy {
+        waf: bp.config.WafPolicy { enabled: body.waf.enabled, use_builtin_rules: body.waf.use_builtin_rules, rules: move rules },
+        bot: bp.config.BotPolicy {
+            enabled: body.bot.enabled,
+            challenge_score: body.bot.challenge_score,
+            block_score: body.bot.block_score,
+            rate_limit_per_min: body.bot.rate_limit_per_min,
+        },
+        captcha: bp.config.CaptchaPolicy { enabled: body.captcha.enabled, cookie_ttl_secs: body.captcha.cookie_ttl_secs },
+    })
+}
+
+priv fn parse_waf_action(raw: str) -> bp.config.WafAction {
+    let t: str = std.text.ascii_lower_str(raw.trim())
+    if t == "log" { return .Log }
+    if t == "challenge" { return .Challenge }
+    .Block
+}
+
+priv fn clone_u32s(items: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for item in items { out.push(item) }
+    out
+}
+
+priv fn trim_opt(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn bool_json(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn u32_list_json(items: Vec<u32>) -> str {
+    let out: str = "["
+    let i: u64 = 0
+    for item in items {
+        if i > 0 { out.push(",") }
+        std.text.push_u64(mut out, item.to_u64())
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn append_json_array(json: str, key: str, item: str) -> str {
+    let current: str = json_array_text(json, key)
+    let next: str = if current == "[]" || current.is_empty() {
+        "[$item]"
+    } else {
+        let inner: str = current[1..current.len() - 1].clone()
+        if inner.trim().is_empty() { "[$item]" } else { "[$inner,$item]" }
+    }
+    with_json_field(json, key, next)
+}
+
+priv fn json_array_text(json: str, key: str) -> str {
+    let root: std.json.Value = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return "[]",
+    }
+    let .Some(list) = root.get_view(key) else { return "[]" }
+    if !list.is_array() { return "[]" }
+    list.encode()
+}
+
+priv fn with_json_field(json: str, key: str, value_json: str) -> str {
+    let root: std.json.Value = std.json.Value.parse(if json.trim().is_empty() { "{}" } else { json.clone() }) catch {
+        std.json.Bad { .. } => return json.clone(),
+    }
+    match root {
+        .Object { keys, values } => {
+            let out: str = "{"
+            let found: bool = false
+            let n: u64 = keys.len()
+            for i in 0..n {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(keys[i].clone()))
+                out.push(":")
+                if keys[i] == key {
+                    found = true
+                    out.push(value_json)
+                } else {
+                    out.push(values[i].encode())
+                }
+            }
+            if !found {
+                if n > 0 { out.push(",") }
+                out.push(std.json.encode(key))
+                out.push(":")
+                out.push(value_json)
+            }
+            out.push("}")
+            out
+        },
+        _ => json.clone(),
+    }
+}
+
+priv fn patch_site_field(json: str, id_key: str, id: str, field: str, value_json: str) -> str {
+    let root: std.json.Value = std.json.Value.parse(json.clone()) catch {
+        std.json.Bad { .. } => return json.clone(),
+    }
+    let .Some(sites) = root.get_view("sites") else { return json.clone() }
+    if !sites.is_array() { return json.clone() }
+    let out: str = "["
+    for i in 0..sites.len() {
+        if i > 0 { out.push(",") }
+        let .Some(site) = sites.at_view(i) else {
+            out.push("null")
+            continue
+        }
+        if site.get_view(id_key) is .Some(raw) {
+            if raw.as_str() is .Some(found) && found == id {
+                out.push(with_json_field(site.encode(), field, value_json))
+                continue
+            }
+        }
+        out.push(site.encode())
+    }
+    out.push("]")
+    with_json_field(json, "sites", out)
+}
+
+priv fn clear_site_id(json: str, id_key: str, id: str) -> str {
+    let root: std.json.Value = std.json.Value.parse(json.clone()) catch {
+        std.json.Bad { .. } => return json.clone(),
+    }
+    let .Some(sites) = root.get_view("sites") else { return json.clone() }
+    if !sites.is_array() { return json.clone() }
+    let out: str = "["
+    for i in 0..sites.len() {
+        if i > 0 { out.push(",") }
+        let .Some(site) = sites.at_view(i) else {
+            out.push("null")
+            continue
+        }
+        if site.get_view(id_key) is .Some(raw) {
+            if raw.as_str() is .Some(found) && found == id {
+                out.push(with_json_field(site.encode(), id_key, "null"))
+                continue
+            }
+        }
+        out.push(site.encode())
+    }
+    out.push("]")
+    with_json_field(json, "sites", out)
+}

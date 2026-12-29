@@ -153,11 +153,13 @@ pub layer Engine(
     auto_https: bool,
     https_port: u16,
     downstream_https: bool,
-): http.Exchange needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll } {
+): http.Exchange needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_all_methods(mut b, "/*rest", 1)?
         b.add_with_plan(http.Method.Get, "/healthz", 2, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Head, "/healthz", 3, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/.well-known/acme-challenge/{token}", 4, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Head, "/.well-known/acme-challenge/{token}", 5, http.BodyPlan.Discard)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -165,10 +167,24 @@ pub layer Engine(
         let host: str = req.header("Host") ?? ""
         begin_obs(routes, meta, req, host, path, downstream_https)
         if http.unmatched_response(req) is .Some(res) {
+            if http01_response(routes, req.method(), path) is .Some(chall) {
+                return reply_obs(routes, meta.request_id, move chall)
+            }
+            let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+            if table.match_hit(host, path) is .Some(matched) {
+                let client: str = client_ip(req)
+                let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+                if t12_response(routes, matched, req, client, path, query) is .Some(blocked) {
+                    return reply_obs(routes, meta.request_id, with_pairs(move blocked, matched.security_headers))
+                }
+            }
             return reply_obs(routes, meta.request_id, move res)
         }
         if is_health_probe(req.method(), path) {
             return reply_obs(routes, meta.request_id, health_response(path, req.method()))
+        }
+        if http01_response(routes, req.method(), path) is .Some(chall) {
+            return reply_obs(routes, meta.request_id, move chall)
         }
         if path == "/metrics" {
             let counters: bp.metrics.Counters = Shared.with_mutex(routes) { mut live => clone_counters(live.metrics) }
@@ -193,6 +209,9 @@ pub layer Engine(
         mark_upstream(routes, meta.request_id, hit.backend.address)
         let client: str = client_ip(req)
         let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+        if t12_response(routes, hit, req, client, path, query) is .Some(blocked) {
+            return reply_obs(routes, meta.request_id, with_pairs(move blocked, hit.security_headers))
+        }
         if edge_block_reason(routes, hit, client, host) is .Some(reason) {
             return reply_obs(routes, meta.request_id, with_pairs(too_many(reason), hit.security_headers))
         }
@@ -300,6 +319,22 @@ pub layer MetricsFront(move routes: Shared<Mutex<LiveState>>): http.Exchange {
         }
         http.Outcome.Reply(http.Response.text(404, "not found"))
     }
+}
+
+priv fn http01_response(routes: Shared<Mutex<LiveState>>, method: http.Method, path: str) -> Option<http.Response> {
+    if method != http.Method.Get && method != http.Method.Head { return .None }
+    let prefix: str = "/.well-known/acme-challenge/"
+    if !path.starts_with(prefix) { return .None }
+    let token: str = path[prefix.len()..path.len()].clone()
+    let trimmed: str = if token.ends_with("/") && token.len() > 0 { token[0..token.len() - 1].clone() } else { token }
+    if trimmed.is_empty() || trimmed.contains("/") { return .None }
+    let .Some(body) = Shared.with_mutex(routes) { mut live => http01_value(live, trimmed) } else {
+        return .Some(http.Response.text(404, "not found"))
+    }
+    if method == http.Method.Head {
+        return .Some(http.Response.empty(200).with_content_type("text/plain"))
+    }
+    .Some(http.Response.text(200, body).with_content_type("text/plain"))
 }
 
 priv fn serve_file(root: str, path: str, method: http.Method) -> http.Response needs { std.sys.Fs } {
@@ -517,6 +552,13 @@ priv fn clone_counters(c: bp.metrics.Counters) -> bp.metrics.Counters {
         rate_limited_total: c.rate_limited_total,
         cache_hits_total: c.cache_hits_total,
         cache_misses_total: c.cache_misses_total,
+        geoip_blocked_total: c.geoip_blocked_total,
+        waf_blocked_total: c.waf_blocked_total,
+        waf_logged_total: c.waf_logged_total,
+        bot_challenged_total: c.bot_challenged_total,
+        bot_blocked_total: c.bot_blocked_total,
+        captcha_passed_total: c.captcha_passed_total,
+        captcha_failed_total: c.captcha_failed_total,
     }
 }
 
@@ -789,4 +831,158 @@ priv fn client_ip(req: http.Request) -> str {
     let first: str = raw.split(",").get_cloned(0) ?? raw
     let trimmed: str = first.trim().clone()
     if trimmed.is_empty() { "-" } else { trimmed }
+}
+
+priv fn t12_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, req: http.Request, client: str, path: str, query: str) -> Option<http.Response> needs { std.sys.Clock, std.sys.Random } {
+    let ip: Option<str> = if client == "-" { .None } else { .Some(client.clone()) }
+    let geo: bp.security.GeoDecision = Shared.with_mutex(routes) { mut live =>
+        bp.security.evaluate_geoip(live.security, bp.config.clone_geoip(hit.geoip), ip.clone())
+    }
+    match geo {
+        .BlockCountry => {
+            bump_geoip(routes)
+            return .Some(forbidden("geoip-country"))
+        },
+        .BlockAsn => {
+            bump_geoip(routes)
+            return .Some(forbidden("geoip-asn"))
+        },
+        .Allow => {},
+    }
+    if bp.security.is_captcha_path(path) {
+        return .Some(captcha_response(routes, hit, req, ip, path, query))
+    }
+    if !bp.config.security_active(hit.security) { return .None }
+    let view: bp.security.RequestView = bp.security.RequestView {
+        method: method_name(req.method()),
+        path: path.clone(),
+        query: query.clone(),
+        user_agent: req.header("User-Agent"),
+        accept: req.header("Accept"),
+        accept_language: req.header("Accept-Language"),
+        cookie: req.header("Cookie"),
+        client_ip: ip.clone(),
+    }
+    let now_sec: u64 = bp.edge.unix_second()
+    let decision: bp.security.SecurityDecision = Shared.with_mutex(routes) { mut live =>
+        bp.security.evaluate_security(mut live.security, bp.config.clone_security(hit.security), clone_view(view), now_sec)
+    }
+    match decision.action {
+        .Allow => .None,
+        .Log => {
+            Shared.with_mutex(routes) { mut live => live.metrics.waf_logged_total += 1 }
+            .None
+        },
+        .Challenge => {
+            if decision.reason.starts_with("bot") {
+                Shared.with_mutex(routes) { mut live => live.metrics.bot_challenged_total += 1 }
+            }
+            let next: str = if query.is_empty() { path.clone() } else { "$path?$query" }
+            let secret: Vec<u8> = Shared.with_mutex(routes) { mut live => clone_bytes(live.security.captcha_secret) }
+            let page: bp.security.CaptchaPage = bp.security.challenge_page(next, decision.reason, secret, now_sec)
+            .Some(html_block(403, page, decision.reason))
+        },
+        .Block => {
+            if decision.reason.starts_with("waf") {
+                Shared.with_mutex(routes) { mut live => live.metrics.waf_blocked_total += 1 }
+            } else if decision.reason.starts_with("bot") {
+                Shared.with_mutex(routes) { mut live => live.metrics.bot_blocked_total += 1 }
+            }
+            .Some(forbidden(decision.reason))
+        },
+    }
+}
+
+priv fn captcha_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, req: http.Request, ip: Option<str>, path: str, query: str) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let now_sec: u64 = bp.edge.unix_second()
+    let ttl: u64 = if hit.security.captcha.enabled { hit.security.captcha.cookie_ttl_secs } else { 86_400 }
+    let secret: Vec<u8> = Shared.with_mutex(routes) { mut live => clone_bytes(live.security.captcha_secret) }
+    if path == bp.security.CAPTCHA_VERIFY_PATH {
+        let token: Option<str> = query_param(query, "token")
+        let answer: Option<str> = query_param(query, "answer")
+        let next: Option<str> = query_param(query, "next")
+        if bp.security.verify_captcha(secret.clone(), token, answer, next, ip, ttl, now_sec) is .Some(pass) {
+            Shared.with_mutex(routes) { mut live => live.metrics.captcha_passed_total += 1 }
+            return http.Response.empty(302).with_header("Location", pass.location).with_header("Set-Cookie", pass.cookie)
+        }
+        Shared.with_mutex(routes) { mut live => live.metrics.captcha_failed_total += 1 }
+        let retry_next: str = next ?? "/"
+        let page: bp.security.CaptchaPage = bp.security.challenge_page(retry_next, "retry", secret, now_sec)
+        return html_block(403, page, "captcha-failed")
+    }
+    let next: str = query_param(query, "next") ?? "/"
+    let page: bp.security.CaptchaPage = bp.security.challenge_page(next, "check", secret, now_sec)
+    http.Response.text(200, move page.body).with_content_type(page.content_type)
+}
+
+priv fn html_block(status: u16, move page: bp.security.CaptchaPage, reason: str) -> http.Response {
+    http.Response.text(status, move page.body).with_content_type(page.content_type).with_header("X-Pertisk-Block", reason)
+}
+
+priv fn forbidden(reason: str) -> http.Response {
+    http.Response.text(403, "forbidden").with_header("X-Pertisk-Block", reason)
+}
+
+priv fn bump_geoip(routes: Shared<Mutex<LiveState>>) {
+    Shared.with_mutex(routes) { mut live => live.metrics.geoip_blocked_total += 1 }
+}
+
+priv fn clone_view(view: bp.security.RequestView) -> bp.security.RequestView {
+    bp.security.RequestView {
+        method: view.method.clone(),
+        path: view.path.clone(),
+        query: view.query.clone(),
+        user_agent: view.user_agent.clone(),
+        accept: view.accept.clone(),
+        accept_language: view.accept_language.clone(),
+        cookie: view.cookie.clone(),
+        client_ip: view.client_ip.clone(),
+    }
+}
+
+priv fn query_param(query: str, key: str) -> Option<str> {
+    for pair in query.split("&") {
+        let parts: Vec<str> = pair.split("=")
+        if parts.len() == 0 { continue }
+        if parts[0] == key {
+            if parts.len() > 1 { return .Some(percent_decode_query(parts[1].clone())) }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+priv fn percent_decode_query(input: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < input.len() {
+        let b: u8 = input.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < input.len() {
+            let hi: Option<u8> = hex_nibble(input.byte(i + 1))
+            let lo: Option<u8> = hex_nibble(input.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4) | l)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => input.clone(),
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
 }

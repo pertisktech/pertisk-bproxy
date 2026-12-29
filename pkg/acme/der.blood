@@ -1,0 +1,270 @@
+namespace bp.acme
+
+/// Why a CSR could not be built.
+@derive(Show)
+pub struct DerError {
+    pub message: str,
+}
+
+priv fn der_len(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if n < 128 {
+        out.push(n.to_u8())
+        return out
+    }
+    if n < 256 {
+        out.push(0x81)
+        out.push(n.to_u8())
+        return out
+    }
+    out.push(0x82)
+    out.push(((n >> 8) & 0xff).to_u8())
+    out.push((n & 0xff).to_u8())
+    out
+}
+
+priv fn der_wrap(tag: u8, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(tag)
+    for b in der_len(body.len()) { out.push(b) }
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn der_seq(body: Vec<u8>) -> Vec<u8> {
+    der_wrap(0x30, body)
+}
+
+priv fn der_set(body: Vec<u8>) -> Vec<u8> {
+    der_wrap(0x31, body)
+}
+
+priv fn der_int0() -> Vec<u8> {
+    [0x02, 0x01, 0x00]
+}
+
+priv fn der_null() -> Vec<u8> {
+    [0x05, 0x00]
+}
+
+priv fn der_oid(bytes: Vec<u8>) -> Vec<u8> {
+    der_wrap(0x06, bytes)
+}
+
+priv fn der_bit_string(body: Vec<u8>) -> Vec<u8> {
+    let inner: Vec<u8> = [0]
+    for b in body { inner.push(b) }
+    der_wrap(0x03, inner)
+}
+
+priv fn der_octet(body: Vec<u8>) -> Vec<u8> {
+    der_wrap(0x04, body)
+}
+
+priv fn der_ia5(text: str) -> Vec<u8> {
+    der_wrap(0x16, std.bytes.of_str(text))
+}
+
+priv fn der_ctx(tag: u8, body: Vec<u8>) -> Vec<u8> {
+    der_wrap(0xa0 + tag, body)
+}
+
+priv fn concat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+priv fn oid_ec_public() -> Vec<u8> {
+    [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+}
+
+priv fn oid_p256() -> Vec<u8> {
+    [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+}
+
+priv fn oid_ecdsa_sha256() -> Vec<u8> {
+    [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+}
+
+priv fn oid_ext_req() -> Vec<u8> {
+    [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e]
+}
+
+priv fn oid_san() -> Vec<u8> {
+    [0x55, 0x1d, 0x11]
+}
+
+priv fn spki_p256(public: [u8; 65]) -> Vec<u8> {
+    let alg: Vec<u8> = der_seq(concat(der_oid(oid_ec_public()), der_oid(oid_p256())))
+    let point: Vec<u8> = []
+    for i in 0..65 { point.push(public[i]) }
+    der_seq(concat(alg, der_bit_string(point)))
+}
+
+priv fn san_ext(hosts: Vec<str>) -> Vec<u8> {
+    let names: Vec<u8> = []
+    for host in hosts {
+        let trimmed: str = host.trim().clone()
+        if trimmed.is_empty() { continue }
+        let ia5: Vec<u8> = der_wrap(0x82, std.bytes.of_str(trimmed))
+        for b in ia5 { names.push(b) }
+    }
+    let san_value: Vec<u8> = der_seq(names)
+    let ext: Vec<u8> = concat(der_oid(oid_san()), der_octet(san_value))
+    der_seq(der_seq(ext))
+}
+
+/// PKCS#10 CSR for `hosts`, signed with the P-256 scalar.
+pub fn csr_p256(scalar: [u8; 32], hosts: Vec<str>) -> Vec<u8> fails { DerError } {
+    if hosts.is_empty() { fail DerError { message: "CSR needs at least one host" } }
+    let public: [u8; 65] = [0; 65]
+    tls.p256_public_into(scalar, mut public)
+    let info_body: Vec<u8> = []
+    for b in der_int0() { info_body.push(b) }
+    for b in der_seq([]) { info_body.push(b) }
+    for b in spki_p256(public) { info_body.push(b) }
+    let attr: Vec<u8> = der_seq(concat(der_oid(oid_ext_req()), der_set(san_ext(hosts))))
+    for b in der_ctx(0, attr) { info_body.push(b) }
+    let info: Vec<u8> = der_seq(info_body)
+    let key: tls.ServerKey = tls.ServerKey.p256(scalar) catch {
+        tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.EncryptedKey | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.KeyMismatch | tls.ServerConfigError.BadChain { .. } | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => {
+            fail DerError { message: "invalid P-256 scalar" }
+        },
+    }
+    let sig: Vec<u8> = key.sign(info.view_of()) catch {
+        tls.BadSignature {} => {
+            key.wipe()
+            fail DerError { message: "CSR sign failed" }
+        },
+    }
+    key.wipe()
+    let alg: Vec<u8> = der_seq(der_oid(oid_ecdsa_sha256()))
+    let body: Vec<u8> = concat(concat(info, alg), der_bit_string(sig))
+    der_seq(body)
+}
+
+/// Convert a DER ECDSA signature into the 64-byte JOSE R||S form.
+pub fn ecdsa_der_to_raw(der: Vec<u8>) -> Vec<u8> fails { DerError } {
+    if der.len() < 8 || der[0] != 0x30 { fail DerError { message: "ECDSA signature is not DER" } }
+    let i: u64 = 2
+    if der[1] & 0x80 != 0 {
+        let n: u64 = (der[1] & 0x7f).to_u64()
+        i = 2 + n
+    }
+    let (r, after_r) = der_read_int(der, i)?
+    let (s, _) = der_read_int(der, after_r)?
+    let out: Vec<u8> = []
+    pad32(r, mut out)?
+    pad32(s, mut out)?
+    out
+}
+
+priv fn der_read_int(der: Vec<u8>, start_at: u64) -> (Vec<u8>, u64) fails { DerError } {
+    let i: u64 = start_at
+    if i >= der.len() || der[i] != 0x02 { fail DerError { message: "ECDSA INTEGER missing" } }
+    i += 1
+    if i >= der.len() { fail DerError { message: "ECDSA INTEGER length missing" } }
+    let len: u64 = der[i].to_u64()
+    i += 1
+    if i + len > der.len() { fail DerError { message: "ECDSA INTEGER truncated" } }
+    let out: Vec<u8> = []
+    let start: u64 = i
+    i += len
+    let at: u64 = start
+    while at < start + len && der[at] == 0 { at += 1 }
+    while at < start + len {
+        out.push(der[at])
+        at += 1
+    }
+    (out, i)
+}
+
+priv fn pad32(src: Vec<u8>, mut out: Vec<u8>) fails { DerError } {
+    if src.len() > 32 { fail DerError { message: "ECDSA INTEGER longer than 32 bytes" } }
+    let pad: u64 = 32 - src.len()
+    for _ in 0..pad { out.push(0) }
+    for b in src { out.push(b) }
+}
+
+/// RFC 3339 `notAfter` from the leaf certificate PEM, if the DER validity can be read.
+pub fn cert_not_after(pem: str) -> Option<str> {
+    let .Some(der) = first_cert_der(pem) else { return .None }
+    not_after_from_der(der.view_of())
+}
+
+priv fn first_cert_der(pem: str) -> Option<Vec<u8>> {
+    let begin: str = "-----BEGIN CERTIFICATE-----"
+    let end: str = "-----END CERTIFICATE-----"
+    let start: u64 = (try pem.find(begin)).ok() ?? return .None
+    let body_at: u64 = start + begin.len()
+    let stop: u64 = (try pem.find_from(end, body_at)).ok() ?? return .None
+    let b64: str = pem[body_at..stop].clone().replace("\n", "").replace("\r", "").replace(" ", "")
+    let der: buf<u8> = std.buf.new<u8>()
+    std.enc.base64_decode(std.bytes.of_str(b64), std.enc.Base64.Standard, mut der) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(Vec { items: der })
+}
+
+priv fn not_after_from_der(der: [u8]) -> Option<str> {
+    let (tbs_at, tbs_end) = seq_body(der, 0) ?? return .None
+    let (body_at, body_end) = seq_body(der, tbs_at) ?? return .None
+    let _ = tbs_end
+    let i: u64 = body_at
+    if i < body_end && der[i] == 0xa0 {
+        i = skip_tlv(der, i) ?? return .None
+    }
+    i = skip_tlv(der, i) ?? return .None
+    i = skip_tlv(der, i) ?? return .None
+    i = skip_tlv(der, i) ?? return .None
+    let (val_at, val_end) = seq_body(der, i) ?? return .None
+    let after_before: u64 = skip_tlv(der, val_at) ?? return .None
+    if after_before >= val_end { return .None }
+    time_to_rfc3339(der, after_before)
+}
+
+priv fn seq_body(der: [u8], at: u64) -> Option<(u64, u64)> {
+    if at >= der.len() || der[at] != 0x30 { return .None }
+    let (len, body) = read_len(der, at + 1) ?? return .None
+    if body + len > der.len() { return .None }
+    .Some((body, body + len))
+}
+
+priv fn skip_tlv(der: [u8], at: u64) -> Option<u64> {
+    if at >= der.len() { return .None }
+    let (len, body) = read_len(der, at + 1) ?? return .None
+    if body + len > der.len() { return .None }
+    .Some(body + len)
+}
+
+priv fn read_len(der: [u8], at: u64) -> Option<(u64, u64)> {
+    if at >= der.len() { return .None }
+    let first: u8 = der[at]
+    if first & 0x80 == 0 { return .Some((first.to_u64(), at + 1)) }
+    let n: u64 = (first & 0x7f).to_u64()
+    if n == 0 || n > 3 || at + 1 + n > der.len() { return .None }
+    let len: u64 = 0
+    for i in 0..n {
+        len = (len << 8) | der[at + 1 + i].to_u64()
+    }
+    .Some((len, at + 1 + n))
+}
+
+priv fn time_to_rfc3339(der: [u8], at: u64) -> Option<str> {
+    if at >= der.len() { return .None }
+    let tag: u8 = der[at]
+    let (len, body) = read_len(der, at + 1) ?? return .None
+    if body + len > der.len() { return .None }
+    let text: str = std.text.from_utf8_slice(der[body..body + len]) ?? return .None
+    if tag == 0x17 && text.len() >= 12 {
+        let yy: u64 = std.num.parse_u64(text[0..2].clone()) ?? return .None
+        let year: u64 = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+        return .Some("${year}-${text[2..4].clone()}-${text[4..6].clone()}T${text[6..8].clone()}:${text[8..10].clone()}:${text[10..12].clone()}Z")
+    }
+    if tag == 0x18 && text.len() >= 14 {
+        return .Some("${text[0..4].clone()}-${text[4..6].clone()}-${text[6..8].clone()}T${text[8..10].clone()}:${text[10..12].clone()}:${text[12..14].clone()}Z")
+    }
+    .None
+}

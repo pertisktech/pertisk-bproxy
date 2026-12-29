@@ -102,7 +102,7 @@ priv fn has_column(mut db: bsqlite.Database, table: str, column: str) -> bool ne
 priv fn seed_smtp_settings(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if count_id(mut db, "smtp_settings")? > 0 { return }
     drop_changes(db.exec_params(
-        "INSERT INTO smtp_settings (id, enabled, host, port, username, password, from_email, from_name, use_tls, alert_to, dashboard_url, notify_login_failure, notify_login, notify_password_change, updated_at) VALUES (1, 0, '', 587, '', '', '', 'Pertisk Proxy', 1, '', '', 0, 0, 0, ?)",
+        "INSERT INTO smtp_settings (id, enabled, host, port, username, password, from_email, from_name, use_tls, alert_to, dashboard_url, notify_login_failure, notify_login, notify_password_change, updated_at) VALUES (1, 0, '', 587, '', '', '', 'Pertisk BProxy', 1, '', '', 0, 0, 0, ?)",
         [bsqlite.OwnedVal.text(now_rfc3339())],
     )?)
 }

@@ -21,6 +21,15 @@ pub struct Error {
     pub message: str,
 }
 
+/// One DNS-01 provider row. List responses omit credentials.
+pub struct DnsProviderRow {
+    pub id: str,
+    pub name: str,
+    pub provider_type: str,
+    pub credentials: Option<Map<str, str>> = .None,
+    pub created_at: str,
+}
+
 /// One certificate row, including PEM material.
 pub struct CertificateRow {
     pub id: str,
@@ -216,13 +225,19 @@ pub fn Store.save_runtime_env_overrides(mut store: Store, overrides: Map<str, st
 
 /// Insert a certificate row and write `{id}.pem` / `{id}.key` under `certs/`.
 pub fn Store.add_certificate(mut store: Store, hosts: Vec<str>, cert_pem: str, key_pem: str, source_type: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    store.add_certificate_expiring(hosts, cert_pem, key_pem, source_type, .None)?
+}
+
+/// Insert a certificate row with an optional RFC 3339 expiry.
+pub fn Store.add_certificate_expiring(mut store: Store, hosts: Vec<str>, cert_pem: str, key_pem: str, source_type: str, expires_at: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let id: str = match (try std.Uuid.v4()) {
         .Ok(uuid) => uuid.text(),
         .Err(_) => fail Error { message: "certificate id failed" },
     }
+    let expiry: bsqlite.OwnedVal = if expires_at is .Some(text) { bsqlite.OwnedVal.text(text) } else { bsqlite.OwnedVal.Null }
     drop_changes(exec_params(
         mut store.db,
-        "INSERT INTO certificates (id, hosts, cert_pem, key_pem, source_type, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        "INSERT INTO certificates (id, hosts, cert_pem, key_pem, source_type, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(id),
             bsqlite.OwnedVal.text(std.json.encode(hosts)),
@@ -230,6 +245,7 @@ pub fn Store.add_certificate(mut store: Store, hosts: Vec<str>, cert_pem: str, k
             bsqlite.OwnedVal.text(key_pem),
             bsqlite.OwnedVal.text(source_type),
             bsqlite.OwnedVal.text(now_rfc3339()),
+            expiry,
         ],
     )?)
     write_cert_files(store.path, id, cert_pem, key_pem)?
@@ -260,6 +276,91 @@ pub fn Store.delete_certificate(mut store: Store, id: str) -> bool needs { std.s
     let n: i64 = exec_params(mut store.db, "DELETE FROM certificates WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
     remove_cert_files(store.path, id)
     n > 0
+}
+
+/// DNS providers without credentials, matching the Rust list payload.
+pub fn Store.list_dns_providers(mut store: Store) -> Vec<DnsProviderRow> needs { std.sys.Fs } fails { Error } {
+    let none: [bsqlite.OwnedVal] = []
+    let rows: bsqlite.RowSet = query(mut store.db, "SELECT id, name, provider_type, created_at FROM dns_providers ORDER BY created_at", none)?
+    let out: Vec<DnsProviderRow> = []
+    for i in 0..rows.len() {
+        out.push(DnsProviderRow {
+            id: row_text(rows, i, 0),
+            name: row_text(rows, i, 1),
+            provider_type: row_text(rows, i, 2),
+            created_at: row_text(rows, i, 3),
+        })
+    }
+    out
+}
+
+/// One DNS provider including credentials.
+pub fn Store.get_dns_provider(mut store: Store, id: str) -> Option<DnsProviderRow> needs { std.sys.Fs } fails { Error } {
+    let rows: bsqlite.RowSet = query(
+        mut store.db,
+        "SELECT id, name, provider_type, credentials, created_at FROM dns_providers WHERE id = ?",
+        [bsqlite.OwnedVal.text(id)],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(DnsProviderRow {
+        id: row_text(rows, 0, 0),
+        name: row_text(rows, 0, 1),
+        provider_type: row_text(rows, 0, 2),
+        credentials: parse_credentials(row_opt_text(rows, 0, 3)),
+        created_at: row_text(rows, 0, 4),
+    })
+}
+
+/// Insert a DNS provider and return its id.
+pub fn Store.create_dns_provider(mut store: Store, name: str, provider_type: str, credentials: Option<Map<str, str>>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id: str = match (try std.Uuid.v4()) {
+        .Ok(uuid) => uuid.text(),
+        .Err(_) => fail Error { message: "dns provider id failed" },
+    }
+    let cred: bsqlite.OwnedVal = if credentials is .Some(map) { bsqlite.OwnedVal.text(std.json.encode(map)) } else { bsqlite.OwnedVal.Null }
+    drop_changes(exec_params(
+        mut store.db,
+        "INSERT INTO dns_providers (id, name, provider_type, credentials, created_at) VALUES (?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.text(provider_type),
+            cred,
+            bsqlite.OwnedVal.text(now_rfc3339()),
+        ],
+    )?)
+    id
+}
+
+/// Replace name, type, and credentials. Returns false when the id is missing.
+pub fn Store.put_dns_provider(mut store: Store, id: str, name: str, provider_type: str, credentials: Option<Map<str, str>>) -> bool needs { std.sys.Fs } fails { Error } {
+    let cred: bsqlite.OwnedVal = if credentials is .Some(map) { bsqlite.OwnedVal.text(std.json.encode(map)) } else { bsqlite.OwnedVal.Null }
+    let n: i64 = exec_params(
+        mut store.db,
+        "UPDATE dns_providers SET name = ?, provider_type = ?, credentials = ? WHERE id = ?",
+        [
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.text(provider_type),
+            cred,
+            bsqlite.OwnedVal.text(id),
+        ],
+    )?
+    n > 0
+}
+
+/// Delete a DNS provider. Returns false when the id is missing.
+pub fn Store.delete_dns_provider(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n: i64 = exec_params(mut store.db, "DELETE FROM dns_providers WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    n > 0
+}
+
+priv fn parse_credentials(raw: Option<str>) -> Option<Map<str, str>> {
+    let .Some(text) = raw else { return .None }
+    if text.trim().is_empty() { return .None }
+    let decoded: Map<str, str> = std.json.decode(text) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(decoded)
 }
 
 /// True when `key` is on the admin Environment allowlist.

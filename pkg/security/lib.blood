@@ -1,6 +1,204 @@
 namespace bp.security
 
+pub const CAPTCHA_PATH: str = "/.pertisk/captcha"
+pub const CAPTCHA_VERIFY_PATH: str = "/.pertisk/captcha/verify"
+
+/// GeoIP lookup result.
+pub struct GeoInfo {
+    pub country: Option<str> = .None,
+    pub asn: Option<u32> = .None,
+}
+
+/// GeoIP allow/deny outcome.
+@derive(Copy, Eq, Show)
+pub enum GeoDecision {
+    Allow,
+    BlockCountry,
+    BlockAsn,
+}
+
+/// Combined WAF / bot / captcha action.
+@derive(Copy, Eq, Show)
+pub enum SecurityAction {
+    Allow,
+    Log,
+    Challenge,
+    Block,
+}
+
+/// Result of WAF then bot evaluation.
+pub struct SecurityDecision {
+    pub action: SecurityAction,
+    pub reason: str,
+    pub detail: str,
+}
+
+/// Request fields used by WAF and bot scoring.
+pub struct RequestView {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub user_agent: Option<str> = .None,
+    pub accept: Option<str> = .None,
+    pub accept_language: Option<str> = .None,
+    pub cookie: Option<str> = .None,
+    pub client_ip: Option<str> = .None,
+}
+
+/// Per-IP bot rate window.
+@derive(Copy)
+pub struct BotWindow {
+    pub start_sec: u64,
+    pub count: u32,
+}
+
+/// Loaded GeoIP databases and captcha secret.
+pub struct Runtime {
+    pub geo: GeoDb = GeoDb {},
+    pub captcha_secret: Vec<u8> = [],
+    pub bot_windows: Map<str, BotWindow> = Map.new(),
+}
+
 /// GeoIP, WAF, bot scoring, and captcha.
 pub fn ready() -> bool {
     true
+}
+
+/// Load GeoIP databases and the captcha HMAC secret from the environment.
+pub fn Runtime.load() -> Runtime needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    Runtime {
+        geo: load_geo(),
+        captcha_secret: captcha_secret(),
+        bot_windows: Map.new(),
+    }
+}
+
+/// Admin-facing GeoIP database status.
+pub struct GeoStatus {
+    pub country_db_loaded: bool = false,
+    pub asn_db_loaded: bool = false,
+    pub country_db_path: str = "",
+    pub asn_db_path: str = "",
+}
+
+/// Snapshot of loaded GeoIP database paths.
+pub fn Runtime.geo_status(runtime: Runtime) -> GeoStatus {
+    GeoStatus {
+        country_db_loaded: runtime.geo.country_loaded,
+        asn_db_loaded: runtime.geo.asn_loaded,
+        country_db_path: runtime.geo.country_path.clone(),
+        asn_db_path: runtime.geo.asn_path.clone(),
+    }
+}
+
+/// True for captcha challenge and verify paths.
+pub fn is_captcha_path(path: str) -> bool {
+    let only: str = match (try path.find("?")) {
+        .Ok(at) => path[0..at].clone(),
+        .Err(_) => path.clone(),
+    }
+    only == CAPTCHA_PATH || only == CAPTCHA_VERIFY_PATH
+}
+
+/// Evaluate GeoIP for a client IP. Private and missing DBs fail open.
+pub fn evaluate_geoip(runtime: Runtime, policy: bp.config.GeoIpPolicy, ip: Option<str>) -> GeoDecision {
+    if !bp.config.geoip_active(policy) { return .Allow }
+    let .Some(raw) = ip else { return geo_from_info(runtime, policy, .None) }
+    let .Some(normalized) = normalize_ip(raw) else { return .Allow }
+    if !is_public_ip(normalized) { return .Allow }
+    geo_from_info(runtime, policy, lookup_geo(runtime.geo, normalized))
+}
+
+/// Evaluate WAF then bot. A valid captcha cookie turns challenge into allow.
+pub fn evaluate_security(mut runtime: Runtime, policy: bp.config.SecurityPolicy, req: RequestView, now_sec: u64) -> SecurityDecision {
+    if !bp.config.security_active(policy) {
+        return SecurityDecision { action: .Allow, reason: "off", detail: "" }
+    }
+    if waf_hit(policy.waf, req) is .Some(hit) {
+        match hit.action {
+            .Log => {
+                if policy.bot.enabled {
+                    let score: BotScore = score_bot(mut runtime, policy.bot, req, now_sec)
+                    return from_bot(runtime, policy, req, score, .Some(hit.rule_id), true, now_sec)
+                }
+                return SecurityDecision { action: .Log, reason: "waf-log", detail: hit.rule_id.clone() }
+            },
+            .Challenge => {
+                return SecurityDecision { action: resolve_challenge(runtime, policy, req, now_sec), reason: "waf-challenge", detail: hit.rule_id.clone() }
+            },
+            .Block => {
+                return SecurityDecision { action: .Block, reason: "waf-block", detail: hit.rule_id.clone() }
+            },
+        }
+    }
+    if policy.bot.enabled {
+        let score: BotScore = score_bot(mut runtime, policy.bot, req, now_sec)
+        return from_bot(runtime, policy, req, score, .None, false, now_sec)
+    }
+    SecurityDecision { action: .Allow, reason: "allow", detail: "" }
+}
+
+priv fn geo_from_info(runtime: Runtime, policy: bp.config.GeoIpPolicy, info: Option<GeoInfo>) -> GeoDecision {
+    let country: Option<str> = match info {
+        .Some(found) => found.country.clone(),
+        .None => .None,
+    }
+    let asn: Option<u32> = match info {
+        .Some(found) => found.asn,
+        .None => .None,
+    }
+    if !policy.deny_countries.is_empty() {
+        if country is .Some(code) {
+            if policy.deny_countries.contains(code.clone()) { return .BlockCountry }
+        }
+    }
+    if !policy.allow_countries.is_empty() {
+        if country is .Some(code) {
+            if !policy.allow_countries.contains(code.clone()) { return .BlockCountry }
+        } else if runtime.geo.country_loaded {
+            return .BlockCountry
+        }
+    }
+    if !policy.deny_asns.is_empty() {
+        if asn is .Some(num) {
+            if policy.deny_asns.contains(num) { return .BlockAsn }
+        }
+    }
+    if !policy.allow_asns.is_empty() {
+        if asn is .Some(num) {
+            if !policy.allow_asns.contains(num) { return .BlockAsn }
+        } else if runtime.geo.asn_loaded {
+            return .BlockAsn
+        }
+    }
+    .Allow
+}
+
+priv fn resolve_challenge(runtime: Runtime, policy: bp.config.SecurityPolicy, req: RequestView, now_sec: u64) -> SecurityAction {
+    if policy.captcha.enabled && cookie_ok(runtime.captcha_secret, req.cookie, req.client_ip, now_sec) {
+        return .Allow
+    }
+    if policy.captcha.enabled { .Challenge } else { .Block }
+}
+
+priv fn from_bot(runtime: Runtime, policy: bp.config.SecurityPolicy, req: RequestView, score: BotScore, waf_rule: Option<str>, prefer_log: bool, now_sec: u64) -> SecurityDecision {
+    let action: SecurityAction = match score.verdict {
+        .Allow => if prefer_log { .Log } else { .Allow },
+        .Challenge => resolve_challenge(runtime, policy, req, now_sec),
+        .Block => .Block,
+    }
+    let reason: str = match score.verdict {
+        .Allow => if prefer_log { "waf-log" } else { "bot-allow" },
+        .Challenge => "bot-challenge",
+        .Block => "bot-block",
+    }
+    let detail: str = if prefer_log {
+        match waf_rule {
+            .Some(rule) => rule.clone(),
+            .None => score.reasons.clone(),
+        }
+    } else {
+        score.reasons.clone()
+    }
+    SecurityDecision { action, reason, detail }
 }

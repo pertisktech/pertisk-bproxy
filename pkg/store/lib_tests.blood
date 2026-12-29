@@ -111,6 +111,27 @@ test "certificates write pem files next to the db" {
     }
 }
 
+test "dns providers round trip" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store-dns")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let store: Store = Store.open(path)?
+        defer Store.close(move store)
+        let creds: Map<str, str> = Map.new()
+        creds.insert("api_token", "tok")
+        let id: str = store.create_dns_provider("cf", "cloudflare", .Some(creds))?
+        let listed: Vec<DnsProviderRow> = store.list_dns_providers()?
+        let got: Option<DnsProviderRow> = store.get_dns_provider(id)?
+        assert listed.len() == 1
+        assert listed[0].credentials is .None
+        assert got is .Some(row) && row.provider_type == "cloudflare"
+        assert store.put_dns_provider(id, "cf2", "cloudflare", .None)?
+        assert store.delete_dns_provider(id)?
+        assert store.list_dns_providers()?.is_empty()
+    }
+}
+
 test "password hash update and logging settings round trip" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store")?

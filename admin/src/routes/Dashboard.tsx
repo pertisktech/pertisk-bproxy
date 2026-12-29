@@ -348,7 +348,7 @@ export function Dashboard() {
     <>
       <PageHeader
         title="Dashboard"
-        description="Live overview of the pertisk-proxy runtime, traffic, and host health."
+        description="Live overview of the Pertisk BProxy runtime, traffic, and host health."
         actions={
           <>
             <StatusBadge tone="success" pulse>

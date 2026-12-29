@@ -281,7 +281,7 @@ export function SmtpSettingsPanel() {
                 className="mt-1 w-full rounded-md border border-border bg-bg px-3 py-2 text-sm text-text"
                 value={form.from_name}
                 onChange={(e) => setForm({ ...form, from_name: e.target.value })}
-                placeholder="Pertisk Proxy"
+                placeholder="Pertisk BProxy"
               />
             </label>
             <label className="block text-sm text-text-secondary sm:col-span-2">

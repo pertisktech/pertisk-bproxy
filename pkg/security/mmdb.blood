@@ -1,0 +1,290 @@
+namespace bp.security
+
+/// Decoded MMDB value used by country/ASN lookups.
+pub enum MmdbVal {
+    Null,
+    Str { value: str },
+    Uint { value: u64 },
+    Map { keys: Vec<str>, vals: Vec<MmdbVal> },
+    Other,
+}
+
+/// Country ISO code from a GeoLite2-Country database.
+pub fn mmdb_country(db: Vec<u8>, ip: str) -> Option<str> {
+    let .Some(root) = mmdb_lookup(db, ip) else { return .None }
+    if map_str(root, "country", "iso_code") is .Some(code) { return .Some(code) }
+    map_str_direct(root, "iso_code")
+}
+
+/// ASN number from a GeoLite2-ASN database.
+pub fn mmdb_asn(db: Vec<u8>, ip: str) -> Option<u32> {
+    let .Some(root) = mmdb_lookup(db, ip) else { return .None }
+    if map_uint(root, "autonomous_system_number") is .Some(n) { return .Some(n.to_u32()) }
+    .None
+}
+
+priv fn mmdb_lookup(db: Vec<u8>, ip: str) -> Option<MmdbVal> {
+    let .Some(meta_at) = find_metadata(db) else { return .None }
+    let .Some(meta) = decode_at(db, meta_at, meta_at) else { return .None }
+    let node_count: u64 = map_uint(meta, "node_count") ?? return .None
+    let record_size: u64 = map_uint(meta, "record_size") ?? return .None
+    if record_size != 24 && record_size != 28 && record_size != 32 { return .None }
+    let node_bytes: u64 = (record_size * 2) / 8
+    let tree_size: u64 = node_count * node_bytes
+    let data_start: u64 = tree_size + 16
+    let bits: Vec<u8> = ip_bits(ip) ?? return .None
+    let node: u64 = 0
+    let i: u64 = 0
+    while i < bits.len() {
+        if node >= node_count { return .None }
+        let rec: u64 = read_record(db, node, bits[i], record_size, node_bytes) ?? return .None
+        if rec == node_count { return .None }
+        if rec > node_count {
+            let offset: u64 = data_start + (rec - node_count - 16)
+            return decode_at(db, offset, data_start)
+        }
+        node = rec
+        i += 1
+    }
+    .None
+}
+
+priv fn ip_bits(ip: str) -> Option<Vec<u8>> {
+    if parse_ipv4(ip.clone()) is .Some(v4) {
+        let bits: Vec<u8> = []
+        let i: u64 = 0
+        while i < 32 {
+            bits.push(((v4 >> (31 - i.to_u32())) & 1).to_u8())
+            i += 1
+        }
+        return .Some(bits)
+    }
+    .None
+}
+
+priv fn find_metadata(db: Vec<u8>) -> Option<u64> {
+    if db.len() < 16 { return .None }
+    let i: u64 = db.len() - 14
+    while i > 0 {
+        if db[i] == 0xAB && db[i + 1] == 0xCD && db[i + 2] == 0xEF {
+            if i + 13 < db.len()
+                && db[i + 3] == 'M' && db[i + 4] == 'a' && db[i + 5] == 'x'
+                && db[i + 6] == 'M' && db[i + 7] == 'i' && db[i + 8] == 'n'
+                && db[i + 9] == 'd' && db[i + 10] == '.' && db[i + 11] == 'c'
+                && db[i + 12] == 'o' && db[i + 13] == 'm' {
+                return .Some(i + 14)
+            }
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn read_record(db: Vec<u8>, node: u64, bit: u8, record_size: u64, node_bytes: u64) -> Option<u64> {
+    let base: u64 = node * node_bytes
+    if record_size == 24 {
+        if bit == 0 {
+            return .Some(read_u24(db, base) ?? return .None)
+        }
+        return read_u24(db, base + 3)
+    }
+    if record_size == 28 {
+        if base + 7 > db.len() { return .None }
+        if bit == 0 {
+            let hi: u64 = (db[base + 3] & 0xF0).to_u64() << 20
+            return .Some(hi | (read_u24(db, base) ?? return .None))
+        }
+        let lo: u64 = (db[base + 3] & 0x0F).to_u64() << 24
+        return .Some(lo | (read_u24(db, base + 4) ?? return .None))
+    }
+    if bit == 0 { read_u32be(db, base) } else { read_u32be(db, base + 4) }
+}
+
+priv fn decode_at(db: Vec<u8>, offset: u64, data_start: u64) -> Option<MmdbVal> {
+    let decoded: Decode = decode_value(db, offset, data_start, 0) ?? return .None
+    .Some(decoded.value)
+}
+
+priv struct Decode {
+    value: MmdbVal,
+    next: u64,
+}
+
+priv fn decode_value(db: Vec<u8>, offset: u64, data_start: u64, depth: u64) -> Option<Decode> {
+    if offset >= db.len() || depth > 32 { return .None }
+    let ctrl: u8 = db[offset]
+    let type_hi: u8 = ctrl >> 5
+    let kind: u8 = if type_hi == 0 {
+        if offset + 1 >= db.len() { return .None }
+        db[offset + 1] + 7
+    } else {
+        type_hi
+    }
+    let size_at: u64 = if type_hi == 0 { offset + 2 } else { offset + 1 }
+    let sized: Size = read_size(db, ctrl, size_at) ?? return .None
+    if kind == 1 {
+        return decode_pointer(db, ctrl, offset, data_start, depth)
+    }
+    if kind == 2 {
+        let end: u64 = sized.next + sized.size
+        if end > db.len() { return .None }
+        let text: str = std.text.from_utf8_slice(slice_bytes(db, sized.next, end)) ?? ""
+        return .Some(Decode { value: .Str { value: text }, next: end })
+    }
+    if kind == 5 || kind == 6 || kind == 9 {
+        let end: u64 = sized.next + sized.size
+        if end > db.len() { return .None }
+        return .Some(Decode { value: .Uint { value: read_uint(db, sized.next, sized.size) }, next: end })
+    }
+    if kind == 7 {
+        let keys: Vec<str> = []
+        let vals: Vec<MmdbVal> = []
+        let cursor: u64 = sized.next
+        let n: u64 = 0
+        while n < sized.size {
+            let key: Decode = decode_value(db, cursor, data_start, depth + 1) ?? return .None
+            let val: Decode = decode_value(db, key.next, data_start, depth + 1) ?? return .None
+            match key.value {
+                .Str { value } => keys.push(value),
+                _ => keys.push(""),
+            }
+            vals.push(val.value)
+            cursor = val.next
+            n += 1
+        }
+        return .Some(Decode { value: .Map { keys: move keys, vals: move vals }, next: cursor })
+    }
+    if kind == 11 {
+        let cursor: u64 = sized.next
+        let n: u64 = 0
+        while n < sized.size {
+            let item: Decode = decode_value(db, cursor, data_start, depth + 1) ?? return .None
+            cursor = item.next
+            n += 1
+        }
+        return .Some(Decode { value: .Other, next: cursor })
+    }
+    if kind == 14 {
+        return .Some(Decode { value: .Other, next: sized.next })
+    }
+    .Some(Decode { value: .Other, next: sized.next + sized.size })
+}
+
+priv struct Size {
+    size: u64,
+    next: u64,
+}
+
+priv fn read_size(db: Vec<u8>, ctrl: u8, at: u64) -> Option<Size> {
+    let raw: u8 = ctrl & 0x1F
+    if raw < 29 { return .Some(Size { size: raw.to_u64(), next: at }) }
+    if raw == 29 {
+        if at >= db.len() { return .None }
+        return .Some(Size { size: 29 + db[at].to_u64(), next: at + 1 })
+    }
+    if raw == 30 {
+        if at + 1 >= db.len() { return .None }
+        let n: u64 = (db[at].to_u64() << 8) | db[at + 1].to_u64()
+        return .Some(Size { size: 285 + n, next: at + 2 })
+    }
+    if at + 2 >= db.len() { return .None }
+    let n: u64 = (db[at].to_u64() << 16) | (db[at + 1].to_u64() << 8) | db[at + 2].to_u64()
+    .Some(Size { size: 65_821 + n, next: at + 3 })
+}
+
+priv fn decode_pointer(db: Vec<u8>, ctrl: u8, offset: u64, data_start: u64, depth: u64) -> Option<Decode> {
+    let psize: u8 = ((ctrl >> 3) & 0x3) + 1
+    let mut_next: u64 = offset + 1 + psize.to_u64()
+    if mut_next > db.len() { return .None }
+    let base: u64 = (ctrl & 0x7).to_u64()
+    let pointer: u64 = if psize == 1 {
+        (base << 8) | db[offset + 1].to_u64()
+    } else if psize == 2 {
+        (base << 16) | (db[offset + 1].to_u64() << 8) | db[offset + 2].to_u64()
+    } else if psize == 3 {
+        (base << 24) | (db[offset + 1].to_u64() << 16) | (db[offset + 2].to_u64() << 8) | db[offset + 3].to_u64()
+    } else {
+        ((db[offset + 1].to_u64() << 24) | (db[offset + 2].to_u64() << 16) | (db[offset + 3].to_u64() << 8) | db[offset + 4].to_u64()) + 2_048 + 524_288
+    }
+    let pointed: Decode = decode_value(db, data_start + pointer, data_start, depth + 1) ?? return .None
+    .Some(Decode { value: pointed.value, next: mut_next })
+}
+
+priv fn map_uint(val: MmdbVal, key: str) -> Option<u64> {
+    match val {
+        .Map { keys, vals } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    match vals[i] {
+                        .Uint { value } => return .Some(value),
+                        _ => return .None,
+                    }
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn map_str(val: MmdbVal, parent: str, key: str) -> Option<str> {
+    match val {
+        .Map { keys, vals } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == parent {
+                    return map_str_direct(vals[i], key)
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn map_str_direct(val: MmdbVal, key: str) -> Option<str> {
+    match val {
+        .Map { keys, vals } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    match vals[i] {
+                        .Str { value } => return .Some(std.text.ascii_upper_str(value)),
+                        _ => return .None,
+                    }
+                }
+                i += 1
+            }
+            .None
+        },
+        .Str { value } => .Some(std.text.ascii_upper_str(value)),
+        _ => .None,
+    }
+}
+
+priv fn read_u24(db: Vec<u8>, at: u64) -> Option<u64> {
+    if at + 2 >= db.len() { return .None }
+    .Some((db[at].to_u64() << 16) | (db[at + 1].to_u64() << 8) | db[at + 2].to_u64())
+}
+
+priv fn read_u32be(db: Vec<u8>, at: u64) -> Option<u64> {
+    if at + 3 >= db.len() { return .None }
+    .Some((db[at].to_u64() << 24) | (db[at + 1].to_u64() << 16) | (db[at + 2].to_u64() << 8) | db[at + 3].to_u64())
+}
+
+priv fn read_uint(db: Vec<u8>, at: u64, size: u64) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < size && at + i < db.len() {
+        out = (out << 8) | db[at + i].to_u64()
+        i += 1
+    }
+    out
+}
+
+priv fn slice_bytes(db: Vec<u8>, from: u64, to: u64) -> [u8] {
+    db.view_of()[from..to]
+}

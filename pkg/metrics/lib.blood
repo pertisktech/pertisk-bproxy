@@ -17,6 +17,13 @@ pub struct Counters {
     pub rate_limited_total: u64 = 0,
     pub cache_hits_total: u64 = 0,
     pub cache_misses_total: u64 = 0,
+    pub geoip_blocked_total: u64 = 0,
+    pub waf_blocked_total: u64 = 0,
+    pub waf_logged_total: u64 = 0,
+    pub bot_challenged_total: u64 = 0,
+    pub bot_blocked_total: u64 = 0,
+    pub captcha_passed_total: u64 = 0,
+    pub captcha_failed_total: u64 = 0,
 }
 
 /// One admin Logs-page entry.
@@ -126,6 +133,13 @@ pub fn prometheus_text(c: Counters) -> str {
     push_counter(mut out, "pertisk_rate_limited_total", "Total number of requests rejected by rate limits", c.rate_limited_total)
     push_counter(mut out, "pertisk_cache_hits_total", "Total number of GET responses served from the edge cache", c.cache_hits_total)
     push_counter(mut out, "pertisk_cache_misses_total", "Total number of cacheable GET requests that missed the edge cache", c.cache_misses_total)
+    push_counter(mut out, "pertisk_geoip_blocked_total", "Total requests blocked by GeoIP policy", c.geoip_blocked_total)
+    push_counter(mut out, "pertisk_waf_blocked_total", "Total requests blocked by WAF", c.waf_blocked_total)
+    push_counter(mut out, "pertisk_waf_logged_total", "Total WAF log-only matches", c.waf_logged_total)
+    push_counter(mut out, "pertisk_bot_challenged_total", "Total bot challenges issued", c.bot_challenged_total)
+    push_counter(mut out, "pertisk_bot_blocked_total", "Total requests blocked by bot score", c.bot_blocked_total)
+    push_counter(mut out, "pertisk_captcha_passed_total", "Total captcha passes", c.captcha_passed_total)
+    push_counter(mut out, "pertisk_captcha_failed_total", "Total captcha failures", c.captcha_failed_total)
     out
 }
 

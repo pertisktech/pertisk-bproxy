@@ -30,13 +30,13 @@ Build the UI:
 cd admin && pnpm install && pnpm build
 ```
 
-The management server then serves `PERTISK_ADMIN_DIST`, else `admin/dist`, else `/usr/share/pertisk-proxy/admin/dist`. Static files are read as bytes so PNG and ICO assets keep their MIME types. Unknown non-API paths fall back to `index.html`.
+The management server then serves `PERTISK_ADMIN_DIST`, else `admin/dist`, else `/usr/share/pertisk-b-proxy/admin/dist`, else `/usr/share/pertisk-proxy/admin/dist`. Static files are read as bytes so PNG and ICO assets keep their MIME types. Unknown non-API paths fall back to `index.html`.
 
 Vite stays on `:5173` and proxies `/api`, `/live`, `/ready`, `/healthz`, and `/readyz` to `API_PROXY_TARGET` or `http://127.0.0.1:9080`.
 
 ## Later APIs
 
-DNS providers, access lists, and WAF policies currently list as empty arrays. Tunnel status is offline with no tunnels. Backup, SMTP, S3, `/api/live`, and `/api/ws` return `501` `{ "error": "not available" }`. Those pages stay usable until T12, T13, T17, and T19.
+`/api/access-lists` and `/api/waf-policies` persist named GeoIP and WAF policies in the stored config JSON. DNS providers currently list as empty arrays. Tunnel status is offline with no tunnels. Backup, SMTP, S3, `/api/live`, and `/api/ws` return `501` `{ "error": "not available" }`. Those pages stay usable until T13, T17, and T19. GeoIP, WAF, bot, and captcha notes: [security.md](security.md).
 
 ## Lab bcrypt
 

@@ -18,6 +18,13 @@ pub struct NameStore {
     pub default_index: Option<u64> = .None,
 }
 
+/// PEM identity loaded from the certificates table.
+pub struct PemBundle {
+    pub hosts: Vec<str> = [],
+    pub cert_pem: str,
+    pub key_pem: str,
+}
+
 /// Certificate store and HTTPS identity loading.
 pub fn ready() -> bool {
     true
@@ -74,12 +81,20 @@ pub fn has_file_certs(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, 
 /// Load PEM identities into a TLS 1.3 server. Unknown SNI fails when any host-mapped
 /// identity exists; a lone env/default cert is served for every SNI, matching Rust.
 pub fn load_server(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>) -> tls.TlsServer needs { std.sys.Fs, std.sys.Stdio } fails { LoadError } {
+    load_server_with(entries, cert_path, key_path, [])?
+}
+
+/// Load file identities plus PEM bundles from the certificates table.
+pub fn load_server_with(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, extras: Vec<PemBundle>) -> tls.TlsServer needs { std.sys.Fs, std.sys.Stdio } fails { LoadError } {
     let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
     let store: NameStore = NameStore {}
     let mapped: u64 = 0
     for entry in entries {
-        if entry.kind == "acme" || entry.kind == "kubernetes" {
-            std.sys.Stdio.eprintln("tls: skipping ${entry.kind} identity until a later task")
+        if entry.kind == "kubernetes" {
+            std.sys.Stdio.eprintln("tls: skipping kubernetes identity until a later task")
+            continue
+        }
+        if entry.kind == "acme" {
             continue
         }
         if !is_file_entry(entry) {
@@ -109,6 +124,23 @@ pub fn load_server(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key
             err => {
                 wipe_identities(move identities)
                 fail err
+            },
+        }
+        let index: u64 = identities.len()
+        identities.push_linear(move identity)
+        if store.default_index is .None { store.default_index = .Some(index) }
+        for host in names {
+            store.slots.push(HostSlot { host: host.clone(), index })
+            mapped += 1
+        }
+    }
+    for extra in extras {
+        if extra.hosts.is_empty() || extra.cert_pem.trim().is_empty() || extra.key_pem.trim().is_empty() { continue }
+        let names: Vec<str> = normalize_hosts(extra.hosts)
+        let identity: tls.ServerIdentity = tls.ServerIdentity.from_pem(std.bytes.of_str(extra.cert_pem), std.bytes.of_str(extra.key_pem), names.clone()) catch {
+            err => {
+                wipe_identities(move identities)
+                fail LoadError { message: "tls db cert: ${config_error_text(err)}" }
             },
         }
         let index: u64 = identities.len()

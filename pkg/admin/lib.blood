@@ -170,6 +170,18 @@ pub struct CertCreated {
 }
 
 @derive(std.Json)
+pub struct DnsProviderBody {
+    pub name: str = "",
+    pub provider_type: str = "",
+    pub credentials: Option<Map<str, str>> = .None,
+}
+
+@derive(std.Json)
+pub struct DnsCreated {
+    pub id: str,
+}
+
+@derive(std.Json)
 pub struct LoggingBody {
     pub enabled: bool,
     pub storage: str,
@@ -202,6 +214,21 @@ pub struct MetricsBody {
     pub bytes_received_total: u64,
     pub upstream_errors_total: u64,
     pub metrics_addr: str,
+    pub geoip_blocked_total: u64 = 0,
+    pub waf_blocked_total: u64 = 0,
+    pub waf_logged_total: u64 = 0,
+    pub bot_challenged_total: u64 = 0,
+    pub bot_blocked_total: u64 = 0,
+    pub captcha_passed_total: u64 = 0,
+    pub captcha_failed_total: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct GeoIpStatusBody {
+    pub country_db_loaded: bool = false,
+    pub asn_db_loaded: bool = false,
+    pub country_db_path: Option<str> = .None,
+    pub asn_db_path: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -241,6 +268,7 @@ pub struct ManagementBody {
     pub listeners: ListenerBody,
     pub http3: Http3Body,
     pub process_pid: u64 = 0,
+    pub geoip: GeoIpStatusBody = GeoIpStatusBody {},
 }
 
 /// Management HTTP App. Opens SQLite per request so the linear Store stays local.
@@ -278,6 +306,22 @@ pub layer Front(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State): h
         b.add(http.Method.Head, "/", 30)?
         b.add(http.Method.Head, "/*rest", 31)?
         b.add(http.Method.Post, "/api/jwt", 32)?
+        add_get(mut b, "/api/access-lists", 33)?
+        b.add(http.Method.Post, "/api/access-lists", 34)?
+        add_get(mut b, "/api/access-lists/{id}", 35)?
+        b.add(http.Method.Put, "/api/access-lists/{id}", 36)?
+        b.add(http.Method.Delete, "/api/access-lists/{id}", 37)?
+        add_get(mut b, "/api/waf-policies", 38)?
+        b.add(http.Method.Post, "/api/waf-policies", 39)?
+        add_get(mut b, "/api/waf-policies/{id}", 40)?
+        b.add(http.Method.Put, "/api/waf-policies/{id}", 41)?
+        b.add(http.Method.Delete, "/api/waf-policies/{id}", 42)?
+        add_get(mut b, "/api/dns-providers/supported", 43)?
+        add_get(mut b, "/api/dns-providers", 44)?
+        b.add(http.Method.Post, "/api/dns-providers", 45)?
+        add_get(mut b, "/api/dns-providers/{id}", 46)?
+        b.add(http.Method.Put, "/api/dns-providers/{id}", 47)?
+        b.add(http.Method.Delete, "/api/dns-providers/{id}", 48)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -333,7 +377,7 @@ priv fn handle_public(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, m
         return bp.proxy.health_response(path, method)
     }
     if path == "/api/version" {
-        return json_ok(200, VersionBody { version: VERSION, binary: "pertisk-proxy" })
+        return json_ok(200, VersionBody { version: VERSION, binary: "pertisk-b-proxy" })
     }
     if path == "/api/auth/config" {
         return json_ok(200, AuthConfigBody { mode: "local", supports_local: true, auth_required: true, can_change_password: true })
@@ -361,13 +405,22 @@ priv fn handle_protected(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State
     if path == "/api/metrics" { return handle_metrics(routes, state) }
     if path == "/api/logs" { return handle_logs(routes, req) }
     if path == "/api/certificates" && method == http.Method.Get { return handle_cert_list(state) }
-    if path == "/api/certificates" && method == http.Method.Post { return handle_cert_upload(state, req) }
-    if path.starts_with("/api/certificates/") && method == http.Method.Delete { return handle_cert_delete(state, req) }
+    if path == "/api/certificates" && method == http.Method.Post { return handle_cert_upload(routes, state, req) }
+    if path.starts_with("/api/certificates/") && method == http.Method.Delete { return handle_cert_delete(routes, state, req) }
     if path == "/api/auth/change-password" { return handle_change_password(state, req, username) }
     if path == "/api/runtime-env" && method == http.Method.Get { return handle_runtime_get(state) }
     if path == "/api/runtime-env" && method == http.Method.Put { return handle_runtime_put(state, req) }
     if path == "/api/logging/settings" && method == http.Method.Get { return handle_logging_get(state) }
     if path == "/api/logging/settings" && method == http.Method.Put { return handle_logging_put(state, req) }
+    if path == "/api/access-lists" || path.starts_with("/api/access-lists/") {
+        return handle_access_lists(routes, state, req, path, method)
+    }
+    if path == "/api/waf-policies" || path.starts_with("/api/waf-policies/") {
+        return handle_waf_policies(routes, state, req, path, method)
+    }
+    if path == "/api/dns-providers" || path == "/api/dns-providers/supported" || path.starts_with("/api/dns-providers/") {
+        return handle_dns_providers(routes, state, req, path, method)
+    }
     if later_empty_list(path, method) { return json_raw(200, "[]") }
     if path == "/api/tunnel/status" && method == http.Method.Get {
         return json_raw(200, "{\"online\":false,\"tunnels\":[]}")
@@ -380,11 +433,7 @@ priv fn handle_protected(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State
 
 priv fn later_empty_list(path: str, method: http.Method) -> bool {
     if method != http.Method.Get { return false }
-    path == "/api/dns-providers"
-        || path == "/api/dns-providers/supported"
-        || path == "/api/access-lists"
-        || path == "/api/waf-policies"
-        || path.starts_with("/api/kubernetes/")
+    path.starts_with("/api/kubernetes/")
 }
 
 priv fn handle_login(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
@@ -479,6 +528,10 @@ priv fn handle_put_config(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
         },
     }
     bp.store.Store.close(move store)
+    Shared.with_mutex(routes) { mut live =>
+        bp.proxy.kick_acme(mut live)
+        bp.proxy.bump_tls(mut live)
+    }
     json_ok(200, ReloadBody { ok: true, route_count: count })
 }
 
@@ -497,6 +550,10 @@ priv fn handle_reload(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -
             .Ok(n) => n,
             .Err(message) => return json_error(400, message),
         }
+        Shared.with_mutex(routes) { mut live =>
+            bp.proxy.kick_acme(mut live)
+            bp.proxy.bump_tls(mut live)
+        }
         return json_ok(200, ReloadBody { ok: true, route_count: count })
     }
     let loaded: bp.proxy.LiveState = bp.proxy.live_from_path(state.routes_path, true) catch {
@@ -512,6 +569,8 @@ priv fn handle_reload(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -
         live.consul = loaded.consul
         live.watch = loaded.watch
         live.modified_ns = loaded.modified_ns
+        bp.proxy.kick_acme(mut live)
+        bp.proxy.bump_tls(mut live)
     }
     json_ok(200, ReloadBody { ok: true, route_count: count })
 }
@@ -557,6 +616,7 @@ priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
         tls_count: count_json_array(ui_config_json(live.config_json), "tls"),
         log_entries: live.logs.entries.len(),
     } }
+    let geo: bp.security.GeoStatus = Shared.with_mutex(routes) { mut live => bp.security.Runtime.geo_status(live.security) }
     json_ok(200, ManagementBody {
         mode: "proxy",
         version: VERSION,
@@ -570,7 +630,17 @@ priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
         tls_host_count: snap.tls_count,
         listeners: ListenerBody { http: state.http_listen.clone(), https: state.https_listen.clone(), h3_udp: "" },
         http3: Http3Body {},
+        geoip: GeoIpStatusBody {
+            country_db_loaded: geo.country_db_loaded,
+            asn_db_loaded: geo.asn_db_loaded,
+            country_db_path: opt_path(geo.country_db_path),
+            asn_db_path: opt_path(geo.asn_db_path),
+        },
     })
+}
+
+priv fn opt_path(path: str) -> Option<str> {
+    if path.trim().is_empty() { .None } else { .Some(path.clone()) }
 }
 
 priv fn handle_metrics(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock } {
@@ -588,6 +658,13 @@ priv fn handle_metrics(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) 
         bytes_received_total: counters.bytes_received_total,
         upstream_errors_total: counters.upstream_errors_total,
         metrics_addr: state.metrics_addr.clone(),
+        geoip_blocked_total: counters.geoip_blocked_total,
+        waf_blocked_total: counters.waf_blocked_total,
+        waf_logged_total: counters.waf_logged_total,
+        bot_challenged_total: counters.bot_challenged_total,
+        bot_blocked_total: counters.bot_blocked_total,
+        captcha_passed_total: counters.captcha_passed_total,
+        captcha_failed_total: counters.captcha_failed_total,
     })
 }
 
@@ -620,7 +697,7 @@ priv fn handle_cert_list(state: State) -> http.Response needs { std.sys.Clock, s
     json_ok(200, views)
 }
 
-priv fn handle_cert_upload(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+priv fn handle_cert_upload(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let body: CertUploadBody = decode_body<CertUploadBody>(req) ?? return json_error(400, "invalid certificate body")
     let hosts: Vec<str> = trim_hosts(body.hosts)
     if hosts.is_empty() { return json_error(400, "hosts required") }
@@ -633,10 +710,11 @@ priv fn handle_cert_upload(state: State, req: http.Request) -> http.Response nee
         },
     }
     bp.store.Store.close(move store)
+    Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
     json_ok(201, CertCreated { id, message: "Certificate saved and loaded." })
 }
 
-priv fn handle_cert_delete(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+priv fn handle_cert_delete(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let .Some(id) = req.param(0) else { return json_error(400, "certificate id required") }
     let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
     let deleted: bool = match (try store.delete_certificate(id)) {
@@ -648,7 +726,143 @@ priv fn handle_cert_delete(state: State, req: http.Request) -> http.Response nee
     }
     bp.store.Store.close(move store)
     if !deleted { return json_error(404, "not found") }
+    Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
     json_ok(200, OkBody { ok: true })
+}
+
+priv fn handle_dns_providers(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if path == "/api/dns-providers/supported" && method == http.Method.Get {
+        return json_raw(200, supported_dns_json())
+    }
+    if path == "/api/dns-providers" && method == http.Method.Get {
+        return handle_dns_list(state)
+    }
+    if path == "/api/dns-providers" && method == http.Method.Post {
+        return handle_dns_create(routes, state, req)
+    }
+    if path.starts_with("/api/dns-providers/") {
+        if method == http.Method.Get { return handle_dns_get(state, req) }
+        if method == http.Method.Put { return handle_dns_put(routes, state, req) }
+        if method == http.Method.Delete { return handle_dns_delete(routes, state, req) }
+    }
+    json_error(404, "API route not found: $path")
+}
+
+priv fn handle_dns_list(state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let rows: Vec<bp.store.DnsProviderRow> = match (try store.list_dns_providers()) {
+        .Ok(found) => found,
+        .Err(err) => {
+            bp.store.Store.close(move store)
+            return json_error(500, err.message)
+        },
+    }
+    bp.store.Store.close(move store)
+    let out: str = "["
+    let i: u64 = 0
+    while i < rows.len() {
+        if i > 0 { out.push(",") }
+        out.push(dns_row_json(rows[i], false))
+        i += 1
+    }
+    out.push("]")
+    json_raw(200, out)
+}
+
+priv fn handle_dns_create(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let body: DnsProviderBody = decode_body<DnsProviderBody>(req) ?? return json_error(400, "invalid dns provider body")
+    if body.name.trim().is_empty() || body.provider_type.trim().is_empty() {
+        return json_error(400, "name and provider_type required")
+    }
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let id: str = match (try store.create_dns_provider(body.name.trim().clone(), body.provider_type.trim().clone(), body.credentials)) {
+        .Ok(created) => created,
+        .Err(err) => {
+            bp.store.Store.close(move store)
+            return json_error(500, err.message)
+        },
+    }
+    bp.store.Store.close(move store)
+    Shared.with_mutex(routes) { mut live => bp.proxy.kick_acme(mut live) }
+    json_ok(201, DnsCreated { id })
+}
+
+priv fn handle_dns_get(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(id) = req.param(0) else { return json_error(400, "dns provider id required") }
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: Option<bp.store.DnsProviderRow> = match (try store.get_dns_provider(id)) {
+        .Ok(found) => found,
+        .Err(err) => {
+            bp.store.Store.close(move store)
+            return json_error(500, err.message)
+        },
+    }
+    bp.store.Store.close(move store)
+    let .Some(found) = row else { return json_error(404, "not found") }
+    json_raw(200, dns_row_json(found, true))
+}
+
+priv fn handle_dns_put(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(id) = req.param(0) else { return json_error(400, "dns provider id required") }
+    let body: DnsProviderBody = decode_body<DnsProviderBody>(req) ?? return json_error(400, "invalid dns provider body")
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let updated: bool = match (try store.put_dns_provider(id, body.name.trim().clone(), body.provider_type.trim().clone(), body.credentials)) {
+        .Ok(ok) => ok,
+        .Err(err) => {
+            bp.store.Store.close(move store)
+            return json_error(500, err.message)
+        },
+    }
+    bp.store.Store.close(move store)
+    if !updated { return json_error(404, "not found") }
+    Shared.with_mutex(routes) { mut live => bp.proxy.kick_acme(mut live) }
+    json_ok(200, OkBody { ok: true })
+}
+
+priv fn handle_dns_delete(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(id) = req.param(0) else { return json_error(400, "dns provider id required") }
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let deleted: bool = match (try store.delete_dns_provider(id)) {
+        .Ok(ok) => ok,
+        .Err(err) => {
+            bp.store.Store.close(move store)
+            return json_error(500, err.message)
+        },
+    }
+    bp.store.Store.close(move store)
+    if !deleted { return json_error(404, "not found") }
+    Shared.with_mutex(routes) { mut live => bp.proxy.kick_acme(mut live) }
+    json_ok(200, OkBody { ok: true })
+}
+
+priv fn dns_row_json(row: bp.store.DnsProviderRow, with_creds: bool) -> str {
+    let base: str = "{\"id\":${std.json.encode(row.id)},\"name\":${std.json.encode(row.name)},\"provider_type\":${std.json.encode(row.provider_type)},\"created_at\":${std.json.encode(row.created_at)}"
+    if with_creds {
+        if row.credentials is .Some(map) {
+            base.push(",\"credentials\":${std.json.encode(map)}")
+        }
+    }
+    base.push("}")
+    base
+}
+
+priv fn supported_dns_json() -> str {
+    """
+[
+  {"id":"cloudflare","name":"Cloudflare","fields":[{"key":"api_token","label":"API Token","field_type":"password","required":true},{"key":"zone_id","label":"Zone ID (optional)","field_type":"text","required":false}]},
+  {"id":"digitalocean","name":"DigitalOcean","fields":[{"key":"api_token","label":"API Token","field_type":"password","required":true}]},
+  {"id":"route53","name":"AWS Route 53","fields":[{"key":"access_key_id","label":"Access Key ID","field_type":"text","required":true},{"key":"secret_access_key","label":"Secret Access Key","field_type":"password","required":true},{"key":"session_token","label":"Session Token (optional)","field_type":"password","required":false},{"key":"region","label":"Region (optional, default us-east-1)","field_type":"text","required":false},{"key":"zone_id","label":"Hosted Zone ID (optional)","field_type":"text","required":false},{"key":"zone_name","label":"Hosted Zone Name (optional)","field_type":"text","required":false}]},
+  {"id":"godaddy","name":"GoDaddy","fields":[{"key":"api_key","label":"API Key","field_type":"password","required":true},{"key":"api_secret","label":"API Secret","field_type":"password","required":true}]},
+  {"id":"linode","name":"Linode","fields":[{"key":"api_token","label":"API Token","field_type":"password","required":true}]},
+  {"id":"hetzner","name":"Hetzner DNS","fields":[{"key":"api_token","label":"API Token","field_type":"password","required":true}]},
+  {"id":"duckdns","name":"DuckDNS","fields":[{"key":"domain","label":"Subdomain","field_type":"text","required":true},{"key":"token","label":"Token","field_type":"password","required":true}]},
+  {"id":"namecheap","name":"Namecheap","fields":[{"key":"api_user","label":"API User","field_type":"text","required":true},{"key":"api_key","label":"API Key","field_type":"password","required":true},{"key":"username","label":"Username","field_type":"text","required":true},{"key":"client_ip","label":"Client IP","field_type":"text","required":true},{"key":"domain","label":"Domain","field_type":"text","required":true}]},
+  {"id":"ovh","name":"OVH","fields":[{"key":"application_key","label":"Application Key","field_type":"text","required":true},{"key":"application_secret","label":"Application Secret","field_type":"password","required":true},{"key":"consumer_key","label":"Consumer Key","field_type":"password","required":true}]},
+  {"id":"googleclouddns","name":"Google Cloud DNS","fields":[{"key":"project_id","label":"Project ID","field_type":"text","required":true},{"key":"service_account_json","label":"Service Account JSON","field_type":"password","required":true},{"key":"managed_zone","label":"Managed Zone (optional)","field_type":"text","required":false}]},
+  {"id":"azure","name":"Azure DNS","fields":[{"key":"tenant_id","label":"Tenant ID","field_type":"text","required":true},{"key":"client_id","label":"Client ID","field_type":"text","required":true},{"key":"client_secret","label":"Client Secret","field_type":"password","required":true},{"key":"subscription_id","label":"Subscription ID","field_type":"text","required":true},{"key":"resource_group","label":"Resource Group","field_type":"text","required":true},{"key":"zone_name","label":"Zone Name","field_type":"text","required":true}]},
+  {"id":"gandi","name":"Gandi","fields":[{"key":"api_token","label":"API Token","field_type":"password","required":true}]}
+]
+"""
 }
 
 priv fn handle_change_password(state: State, req: http.Request, username: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
@@ -808,7 +1022,7 @@ priv fn spa_file(dist: str, path: str, index: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn stub_page() -> str {
-    "<!doctype html><title>pertisk-proxy</title><p>Build the React admin with <code>pnpm install && pnpm build</code> in <code>admin/</code>. API is on <code>/api</code>.</p>"
+    "<!doctype html><title>Pertisk BProxy</title><p>Build the React admin with <code>pnpm install && pnpm build</code> in <code>admin/</code>. API is on <code>/api</code>.</p>"
 }
 
 priv fn mime_of(path: str) -> str {

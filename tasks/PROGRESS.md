@@ -29,7 +29,7 @@ Planning docs:
 ## Phase 3 — Edge
 
 - [x] [T11 Auth, rate limit, cache](T11-edge-auth-rate-cache.md)
-- [ ] [T12 GeoIP, WAF, bot, captcha](T12-geoip-waf-bot-captcha.md)
+- [x] [T12 GeoIP, WAF, bot, captcha](T12-geoip-waf-bot-captcha.md)
 
 ## Phase 4 — ACME
 

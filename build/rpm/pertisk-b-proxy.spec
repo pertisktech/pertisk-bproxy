@@ -1,7 +1,7 @@
 Name:           pertisk-b-proxy
 Version:        %{version}
 Release:        1%{?dist}
-Summary:        Blood rewrite of the pertisk reverse proxy
+Summary:        Pertisk BProxy reverse proxy
 License:        Apache-2.0
 URL:            https://github.com/pertisktech/pertisk-proxy
 Requires:       httpd-tools

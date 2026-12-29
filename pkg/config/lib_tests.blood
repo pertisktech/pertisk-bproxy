@@ -188,6 +188,57 @@ routes:
     assert doc.security_headers[0].name == "Strict-Transport-Security"
 }
 
+test "loads site geoip waf bot and captcha" {
+    let yaml: str = """
+sites:
+  - host: app.example.com
+    backend: api
+    access_list_id: office
+    waf_policy_id: edge
+    geoip:
+      enabled: true
+      deny_countries: [us]
+    security:
+      waf:
+        enabled: true
+        use_builtin_rules: true
+      bot:
+        enabled: true
+      captcha:
+        enabled: true
+    routes: []
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:8080"
+access_lists:
+  - id: office
+    name: Office
+    geoip:
+      enabled: true
+      allow_countries: [TH]
+waf_policies:
+  - id: edge
+    name: Edge
+    security:
+      waf:
+        enabled: true
+        use_builtin_rules: true
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert doc.sites.len() == 1
+    assert doc.sites[0].access_list_id == .Some("office")
+    assert doc.sites[0].waf_policy_id == .Some("edge")
+    assert doc.access_lists.len() == 1
+    assert doc.waf_policies.len() == 1
+    let geoip: GeoIpPolicy = resolve_site_geoip(doc, doc.sites[0])
+    assert geoip.allow_countries.len() == 1
+    assert geoip.allow_countries[0] == "TH"
+    let security: SecurityPolicy = resolve_site_security(doc, doc.sites[0])
+    assert security.waf.enabled
+    assert security.waf.use_builtin_rules
+}
+
 test "rejects empty document" {
     let failed: bool = match (try load_from_str("")) {
         .Err(LoadError { .. }) => true,

@@ -122,6 +122,14 @@ test "SPA serves dist files and falls back to index.html" {
             let dns: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/dns-providers").with_bearer(session.token)?)?
             assert dns.status == 200
             assert dns.text()? == "[]"
+            let created: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/dns-providers").with_bearer(session.token)?.with_json_body("{\"name\":\"lab\",\"provider_type\":\"cloudflare\",\"credentials\":{\"api_token\":\"tok\"}}"))?
+            assert created.status == 201
+            let listed: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/dns-providers").with_bearer(session.token)?)?
+            assert listed.status == 200
+            assert listed.text()?.contains("cloudflare")
+            let supported: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/dns-providers/supported").with_bearer(session.token)?)?
+            assert supported.status == 200
+            assert supported.text()?.contains("route53")
         }
     }
 }

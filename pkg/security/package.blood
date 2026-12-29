@@ -1,4 +1,8 @@
 Package {
     name: "bp.security"
     version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Random]
+    deps: [
+        Dep { name: "bp.config" }
+    ]
 }

@@ -1,0 +1,629 @@
+namespace bp.acme
+
+/// Create or replace the DNS-01 TXT record. Empty return means success.
+pub fn set_txt_record(provider_type: str, credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let kind: str = std.text.ascii_lower_str(provider_type.trim())
+    let name: str = fqdn.trim().clone()
+    if kind == "cloudflare" { return cloudflare_txt(credentials, name, value) }
+    if kind == "digitalocean" { return digitalocean_txt(credentials, name, value) }
+    if kind == "route53" || kind == "aws" { return route53_txt(credentials, name, value) }
+    if kind == "godaddy" { return godaddy_txt(credentials, name, value) }
+    if kind == "linode" { return linode_txt(credentials, name, value) }
+    if kind == "hetzner" { return hetzner_txt(credentials, name, value) }
+    if kind == "duckdns" { return duckdns_txt(credentials, value) }
+    if kind == "namecheap" { return namecheap_txt(credentials, name, value) }
+    if kind == "ovh" { return ovh_txt(credentials, name, value) }
+    if kind == "googleclouddns" || kind == "google" { return google_txt(credentials, name, value) }
+    if kind == "azure" { return azure_txt(credentials, name, value) }
+    if kind == "gandi" { return gandi_txt(credentials, name, value) }
+    "unsupported DNS provider type: $provider_type"
+}
+
+priv fn cred(credentials: Map<str, str>, keys: Vec<str>) -> str {
+    for key in keys {
+        if credentials.lookup(key) is .Some(value) {
+            let trimmed: str = value.trim().clone()
+            if !trimmed.is_empty() { return trimmed }
+        }
+    }
+    ""
+}
+
+priv fn http_json(method: str, url: str, headers: Vec<bp.config.HeaderPair>, body: str) -> (u16, str) needs { http.Client } {
+    let req: http.ClientRequest = if method == "GET" {
+        http.ClientRequest.get(url)
+    } else if method == "DELETE" {
+        http.ClientRequest.delete(url)
+    } else if method == "PUT" {
+        http.ClientRequest.put(url)
+    } else {
+        http.ClientRequest.post(url)
+    }
+    if !body.is_empty() { req = req.with_text_body(body) }
+    for h in headers {
+        req = req.with_header(h.name, h.value) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return (0, "invalid header"),
+        }
+    }
+    let res: http.ClientResponse = http.Client.execute(req) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return (0, "http request failed"),
+    }
+    let text: str = res.text() catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => "",
+    }
+    (res.status, text)
+}
+
+priv fn bearer(token: str) -> Vec<bp.config.HeaderPair> {
+    [bp.config.HeaderPair { name: "Authorization", value: "Bearer $token" }, bp.config.HeaderPair { name: "Content-Type", value: "application/json" }]
+}
+
+priv fn zone_guess(domain: str) -> str {
+    let parts: Vec<str> = domain.split(".")
+    if parts.len() < 2 { return domain.clone() }
+    "${parts[parts.len() - 2]}.${parts[parts.len() - 1]}"
+}
+
+priv fn relative_name(fqdn: str, zone: str) -> str {
+    let name: str = strip_dot(fqdn)
+    let z: str = strip_dot(zone)
+    if name == z { return "" }
+    let suffix: str = ".$z"
+    if name.ends_with(suffix) {
+        return name[0..name.len() - suffix.len()].clone()
+    }
+    name
+}
+
+priv fn strip_dot(name: str) -> str {
+    if name.ends_with(".") && name.len() > 0 { return name[0..name.len() - 1].clone() }
+    name.clone()
+}
+
+priv fn challenge_base(fqdn: str) -> str {
+    let name: str = strip_dot(fqdn)
+    if name.starts_with("_acme-challenge.") {
+        return name[16..name.len()].clone()
+    }
+    name
+}
+
+priv fn cloudflare_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
+    let token: str = cred(credentials, ["api_token", "APIToken"])
+    if token.is_empty() { return "cloudflare: missing api_token" }
+    let zone_id: str = cred(credentials, ["zone_id", "ZoneId"])
+    let zone: str = if zone_id.is_empty() || zone_id.contains("@") {
+        cloudflare_zone(token, zone_guess(challenge_base(fqdn)))
+    } else {
+        zone_id
+    }
+    if zone.starts_with("err:") { return zone[4..zone.len()].clone() }
+    let headers: Vec<bp.config.HeaderPair> = bearer(token)
+    let list_url: str = "https://api.cloudflare.com/client/v4/zones/$zone/dns_records?type=TXT&name=$fqdn"
+    let (_, listed) = http_json("GET", list_url, headers, "")
+    delete_cloudflare_ids(zone, token, listed)
+    let body: str = "{\"type\":\"TXT\",\"name\":${std.json.encode(fqdn)},\"content\":${std.json.encode(value)},\"ttl\":60}"
+    let (status, resp) = http_json("POST", "https://api.cloudflare.com/client/v4/zones/$zone/dns_records", headers, body)
+    if status < 200 || status >= 300 { return "cloudflare: create failed $resp" }
+    if resp.contains("\"success\":false") { return "cloudflare: $resp" }
+    ""
+}
+
+priv fn cloudflare_zone(token: str, zone_name: str) -> str needs { http.Client } {
+    let (_, body) = http_json("GET", "https://api.cloudflare.com/client/v4/zones?name=$zone_name", bearer(token), "")
+    json_first_id(body, "result") ?? "err:cloudflare: zone not found for $zone_name"
+}
+
+priv fn delete_cloudflare_ids(zone: str, token: str, listed: str) needs { http.Client } {
+    let json: std.json.Value = std.json.Value.parse(listed) catch {
+        std.json.Bad { .. } => return,
+    }
+    let .Some(result) = json.get_view("result") else { return }
+    if !result.is_array() { return }
+    for i in 0..result.len() {
+        let .Some(item) = result.at_view(i) else { continue }
+        let .Some(id) = item.get_view("id") else { continue }
+        let .Some(rid) = id.as_str() else { continue }
+        let _ = http_json("DELETE", "https://api.cloudflare.com/client/v4/zones/$zone/dns_records/$rid", bearer(token), "")
+    }
+}
+
+priv fn digitalocean_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
+    let token: str = cred(credentials, ["token", "api_token"])
+    if token.is_empty() { return "digitalocean: missing token" }
+    let domain: str = challenge_base(fqdn)
+    let (_, listed) = http_json("GET", "https://api.digitalocean.com/v2/domains", bearer(token), "")
+    let zone: str = best_named_zone(listed, "domains", "name", domain) ?? return "digitalocean: domain not found for $domain"
+    let rel: str = relative_name(fqdn, zone)
+    let body: str = "{\"type\":\"TXT\",\"name\":${std.json.encode(rel)},\"data\":${std.json.encode(value)},\"ttl\":60}"
+    let (status, resp) = http_json("POST", "https://api.digitalocean.com/v2/domains/$zone/records", bearer(token), body)
+    if status < 200 || status >= 300 { return "digitalocean: $resp" }
+    ""
+}
+
+priv fn godaddy_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
+    let key: str = cred(credentials, ["api_key"])
+    let secret: str = cred(credentials, ["api_secret"])
+    if key.is_empty() || secret.is_empty() { return "godaddy: missing api_key or api_secret" }
+    let headers: Vec<bp.config.HeaderPair> = [bp.config.HeaderPair { name: "Authorization", value: "sso-key $key:$secret" }, bp.config.HeaderPair { name: "Content-Type", value: "application/json" }]
+    let (_, listed) = http_json("GET", "https://api.godaddy.com/v1/domains", headers, "")
+    let zone: str = best_array_field(listed, "domain", challenge_base(fqdn)) ?? return "godaddy: zone not found"
+    let rel: str = relative_name(fqdn, zone)
+    let record: str = if rel.is_empty() { "@" } else { rel }
+    let body: str = "[{\"data\":${std.json.encode(value)},\"ttl\":600}]"
+    let (status, resp) = http_json("PUT", "https://api.godaddy.com/v1/domains/$zone/records/TXT/$record", headers, body)
+    if status < 200 || status >= 300 { return "godaddy: $resp" }
+    ""
+}
+
+priv fn linode_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
+    let token: str = cred(credentials, ["api_token", "token"])
+    if token.is_empty() { return "linode: missing api_token" }
+    let (_, listed) = http_json("GET", "https://api.linode.com/v4/domains?page_size=500", bearer(token), "")
+    let zone: str = best_named_zone(listed, "data", "domain", challenge_base(fqdn)) ?? return "linode: zone not found"
+    let zone_id: str = named_id(listed, "data", "domain", zone, "id") ?? return "linode: zone id missing"
+    let rel: str = relative_name(fqdn, zone)
+    let (_, existing) = http_json("GET", "https://api.linode.com/v4/domains/$zone_id/records?type=TXT&name=$rel", bearer(token), "")
+    delete_linode_ids(zone_id, token, existing)
+    let body: str = "{\"type\":\"TXT\",\"name\":${std.json.encode(rel)},\"target\":${std.json.encode(value)},\"ttl_sec\":60}"
+    let (status, resp) = http_json("POST", "https://api.linode.com/v4/domains/$zone_id/records", bearer(token), body)
+    if status < 200 || status >= 300 { return "linode: $resp" }
+    ""
+}
+
+priv fn delete_linode_ids(zone_id: str, token: str, listed: str) needs { http.Client } {
+    let json: std.json.Value = std.json.Value.parse(listed) catch {
+        std.json.Bad { .. } => return,
+    }
+    let .Some(data) = json.get_view("data") else { return }
+    if !data.is_array() { return }
+    for i in 0..data.len() {
+        let .Some(item) = data.at_view(i) else { continue }
+        let .Some(idv) = item.get_view("id") else { continue }
+        let id: str = idv.encode()
+        let _ = http_json("DELETE", "https://api.linode.com/v4/domains/$zone_id/records/$id", bearer(token), "")
+    }
+}
+
+priv fn hetzner_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
+    let token: str = cred(credentials, ["api_token", "token"])
+    if token.is_empty() { return "hetzner: missing api_token" }
+    let headers: Vec<bp.config.HeaderPair> = [bp.config.HeaderPair { name: "Auth-API-Token", value: token.clone() }, bp.config.HeaderPair { name: "Content-Type", value: "application/json" }]
+    let (_, listed) = http_json("GET", "https://dns.hetzner.com/api/v1/zones", headers, "")
+    let zone_name: str = best_named_zone(listed, "zones", "name", challenge_base(fqdn)) ?? return "hetzner: zone not found"
+    let zone_id: str = named_id(listed, "zones", "name", zone_name, "id") ?? return "hetzner: zone id missing"
+    let rel: str = relative_name(fqdn, zone_name)
+    let (_, records) = http_json("GET", "https://dns.hetzner.com/api/v1/records?zone_id=$zone_id", headers, "")
+    delete_hetzner(token, rel, records)
+    let body: str = "{\"zone_id\":${std.json.encode(zone_id)},\"type\":\"TXT\",\"name\":${std.json.encode(rel)},\"value\":${std.json.encode(value)},\"ttl\":60}"
+    let (status, resp) = http_json("POST", "https://dns.hetzner.com/api/v1/records", headers, body)
+    if status < 200 || status >= 300 { return "hetzner: $resp" }
+    ""
+}
+
+priv fn delete_hetzner(token: str, rel: str, listed: str) needs { http.Client } {
+    let headers: Vec<bp.config.HeaderPair> = [bp.config.HeaderPair { name: "Auth-API-Token", value: token.clone() }]
+    let json: std.json.Value = std.json.Value.parse(listed) catch {
+        std.json.Bad { .. } => return,
+    }
+    let .Some(records) = json.get_view("records") else { return }
+    if !records.is_array() { return }
+    for i in 0..records.len() {
+        let .Some(item) = records.at_view(i) else { continue }
+        if json_field(item, "type") != "TXT" { continue }
+        if json_field(item, "name") != rel { continue }
+        let id: str = json_field(item, "id")
+        if id.is_empty() { continue }
+        let _ = http_json("DELETE", "https://dns.hetzner.com/api/v1/records/$id", headers, "")
+    }
+}
+
+priv fn duckdns_txt(credentials: Map<str, str>, value: str) -> str needs { http.Client } {
+    let token: str = cred(credentials, ["token"])
+    let domain: str = cred(credentials, ["domain"])
+    if token.is_empty() || domain.is_empty() { return "duckdns: missing token or domain" }
+    let url: str = "https://www.duckdns.org/update?domains=$domain&token=$token&txt=$value&clear=true"
+    let (_, body) = http_json("GET", url, [], "")
+    if body.trim() != "OK" { return "duckdns: update failed: ${body.trim()}" }
+    ""
+}
+
+priv fn gandi_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
+    let token: str = cred(credentials, ["api_token", "token"])
+    if token.is_empty() { return "gandi: missing api_token" }
+    let headers: Vec<bp.config.HeaderPair> = [bp.config.HeaderPair { name: "Authorization", value: "Apikey $token" }, bp.config.HeaderPair { name: "Content-Type", value: "application/json" }]
+    let (_, listed) = http_json("GET", "https://api.gandi.net/v5/livedns/domains", headers, "")
+    let zone: str = best_array_field(listed, "fqdn", challenge_base(fqdn)) ?? return "gandi: zone not found"
+    let rel: str = relative_name(fqdn, zone)
+    let record: str = if rel.is_empty() { "@" } else { rel }
+    let body: str = "{\"rrset_ttl\":60,\"rrset_values\":[${std.json.encode(value)}]}"
+    let (status, resp) = http_json("PUT", "https://api.gandi.net/v5/livedns/domains/$zone/records/$record/TXT", headers, body)
+    if status < 200 || status >= 300 { return "gandi: $resp" }
+    ""
+}
+
+priv fn azure_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
+    let tenant: str = cred(credentials, ["tenant_id"])
+    let client_id: str = cred(credentials, ["client_id"])
+    let secret: str = cred(credentials, ["client_secret"])
+    let sub: str = cred(credentials, ["subscription_id"])
+    let group: str = cred(credentials, ["resource_group"])
+    let zone: str = cred(credentials, ["zone_name"])
+    if tenant.is_empty() || client_id.is_empty() || secret.is_empty() || sub.is_empty() || group.is_empty() || zone.is_empty() {
+        return "azure: missing credentials"
+    }
+    let form: str = "client_id=$client_id&client_secret=$secret&scope=https%3A%2F%2Fmanagement.azure.com%2F.default&grant_type=client_credentials"
+    let headers: Vec<bp.config.HeaderPair> = [bp.config.HeaderPair { name: "Content-Type", value: "application/x-www-form-urlencoded" }]
+    let (_, tok_body) = http_json("POST", "https://login.microsoftonline.com/$tenant/oauth2/v2.0/token", headers, form)
+    let token: str = json_top(tok_body, "access_token") ?? return "azure: token missing"
+    let rel: str = relative_name(fqdn, zone)
+    let record: str = if rel.is_empty() { "@" } else { rel }
+    let body: str = "{\"properties\":{\"TTL\":60,\"TXTRecords\":[{\"value\":[${std.json.encode(value)}]}]}}"
+    let auth: Vec<bp.config.HeaderPair> = bearer(token)
+    let url: str = "https://management.azure.com/subscriptions/$sub/resourceGroups/$group/providers/Microsoft.Network/dnsZones/$zone/TXT/$record?api-version=2018-05-01"
+    let (status, resp) = http_json("PUT", url, auth, body)
+    if status < 200 || status >= 300 { return "azure: $resp" }
+    ""
+}
+
+priv fn namecheap_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
+    let user: str = cred(credentials, ["api_user"])
+    let key: str = cred(credentials, ["api_key"])
+    let username: str = cred(credentials, ["username"])
+    let client_ip: str = cred(credentials, ["client_ip"])
+    let domain: str = cred(credentials, ["domain"])
+    if user.is_empty() || key.is_empty() || username.is_empty() || client_ip.is_empty() || domain.is_empty() {
+        return "namecheap: missing credentials"
+    }
+    let parts: Vec<str> = domain.split(".")
+    if parts.len() < 2 { return "namecheap: invalid domain" }
+    let sld: str = parts[0].clone()
+    let tld: str = join_from(parts, 1)
+    let rel: str = relative_name(fqdn, domain)
+    let record: str = if rel.is_empty() { "@" } else { rel }
+    let get_url: str = "https://api.namecheap.com/xml.response?ApiUser=$user&ApiKey=$key&UserName=$username&ClientIp=$client_ip&Command=namecheap.domains.dns.getHosts&SLD=$sld&TLD=$tld"
+    let (_, xml) = http_json("GET", get_url, [], "")
+    let hosts: str = namecheap_rewrite(xml, record, value)
+    let set_url: str = "https://api.namecheap.com/xml.response?ApiUser=$user&ApiKey=$key&UserName=$username&ClientIp=$client_ip&Command=namecheap.domains.dns.setHosts&SLD=$sld&TLD=$tld$hosts"
+    let (_, set_body) = http_json("GET", set_url, [], "")
+    if set_body.contains("Status=\"ERROR\"") { return "namecheap: $set_body" }
+    ""
+}
+
+priv fn namecheap_rewrite(xml: str, record: str, value: str) -> str {
+    let out: str = ""
+    let i: u64 = 1
+    for chunk in xml.split("<host ") {
+        if !chunk.contains("Name=") { continue }
+        let name: str = xml_attr(chunk, "Name")
+        let kind: str = xml_attr(chunk, "Type")
+        if kind == "TXT" && name == record { continue }
+        if name.is_empty() || kind.is_empty() { continue }
+        let addr: str = xml_attr(chunk, "Address")
+        let ttl: str = xml_attr(chunk, "TTL")
+        let mx: str = xml_attr(chunk, "MXPref")
+        out.push("&HostName$i=${name}&RecordType$i=${kind}&Address$i=${addr}&TTL$i=${if ttl.is_empty() { "60" } else { ttl }}&MXPref$i=${if mx.is_empty() { "10" } else { mx }}")
+        i += 1
+    }
+    out.push("&HostName$i=$record&RecordType$i=TXT&Address$i=$value&TTL$i=60&MXPref$i=10")
+    out
+}
+
+priv fn ovh_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client, std.sys.Clock } {
+    let app_key: str = cred(credentials, ["application_key"])
+    let app_secret: str = cred(credentials, ["application_secret"])
+    let consumer: str = cred(credentials, ["consumer_key"])
+    if app_key.is_empty() || app_secret.is_empty() || consumer.is_empty() { return "ovh: missing credentials" }
+    let (_, zones_body) = ovh_call(app_key, app_secret, consumer, "GET", "https://api.ovh.com/1.0/domain/zone", "")
+    let zone: str = best_string_array(zones_body, challenge_base(fqdn)) ?? return "ovh: zone not found"
+    let rel: str = relative_name(fqdn, zone)
+    let (_, existing) = ovh_call(app_key, app_secret, consumer, "GET", "https://api.ovh.com/1.0/domain/zone/$zone/record?fieldType=TXT&subDomain=$rel", "")
+    delete_ovh_ids(app_key, app_secret, consumer, zone, existing)
+    let body: str = "{\"fieldType\":\"TXT\",\"subDomain\":${std.json.encode(rel)},\"target\":${std.json.encode(value)},\"ttl\":60}"
+    let (status, resp) = ovh_call(app_key, app_secret, consumer, "POST", "https://api.ovh.com/1.0/domain/zone/$zone/record", body)
+    if status < 200 || status >= 300 { return "ovh: $resp" }
+    let _ = ovh_call(app_key, app_secret, consumer, "POST", "https://api.ovh.com/1.0/domain/zone/$zone/refresh", "")
+    ""
+}
+
+priv fn ovh_call(app_key: str, app_secret: str, consumer: str, method: str, url: str, body: str) -> (u16, str) needs { http.Client } {
+    let (_, ts) = http_json("GET", "https://api.ovh.com/1.0/auth/time", [], "")
+    let stamp: str = ts.trim().clone()
+    let payload: str = "$app_secret+$consumer+$method+$url+$body+$stamp"
+    let digest: str = sha1_hex(payload)
+    let headers: Vec<bp.config.HeaderPair> = [
+        bp.config.HeaderPair { name: "X-Ovh-Application", value: app_key.clone() },
+        bp.config.HeaderPair { name: "X-Ovh-Consumer", value: consumer.clone() },
+        bp.config.HeaderPair { name: "X-Ovh-Timestamp", value: stamp },
+        bp.config.HeaderPair { name: "X-Ovh-Signature", value: "$$1$$$digest" },
+        bp.config.HeaderPair { name: "Content-Type", value: "application/json" },
+    ]
+    http_json(method, url, headers, body)
+}
+
+priv fn sha1_hex(text: str) -> str {
+    let mac: [u8; 20] = std.crypto.sha1(std.bytes.of_str(text).view_of())
+    let bytes: Vec<u8> = []
+    for i in 0..20 { bytes.push(mac[i]) }
+    std.text.to_hex(bytes)
+}
+
+priv fn delete_ovh_ids(app_key: str, app_secret: str, consumer: str, zone: str, listed: str) needs { http.Client } {
+    let json: std.json.Value = std.json.Value.parse(listed) catch {
+        std.json.Bad { .. } => return,
+    }
+    if !json.is_array() { return }
+    for i in 0..json.len() {
+        let .Some(item) = json.at_view(i) else { continue }
+        let id: str = item.encode()
+        let _ = ovh_call(app_key, app_secret, consumer, "DELETE", "https://api.ovh.com/1.0/domain/zone/$zone/record/$id", "")
+    }
+}
+
+priv fn google_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let project: str = cred(credentials, ["project_id"])
+    let sa: str = cred(credentials, ["service_account_json", "service_account_key"])
+    if project.is_empty() || sa.is_empty() { return "googleclouddns: missing credentials" }
+    let token: str = google_token(sa) ?? return "googleclouddns: token missing"
+    let zone: str = cred(credentials, ["managed_zone"])
+    let managed: str = if zone.is_empty() { google_zone(project, token, challenge_base(fqdn)) } else { zone }
+    if managed.starts_with("err:") { return managed[4..managed.len()].clone() }
+    let name: str = "${strip_dot(fqdn)}."
+    let body: str = "{\"additions\":[{\"name\":${std.json.encode(name)},\"type\":\"TXT\",\"ttl\":60,\"rrdatas\":[${std.json.encode("\"$value\"")}]}]}"
+    let (status, resp) = http_json("POST", "https://dns.googleapis.com/dns/v1/projects/$project/managedZones/$managed/changes", bearer(token), body)
+    if status < 200 || status >= 300 { return "googleclouddns: $resp" }
+    ""
+}
+
+priv fn google_zone(project: str, token: str, domain: str) -> str needs { http.Client } {
+    let guess: str = "${zone_guess(domain)}."
+    let (_, body) = http_json("GET", "https://dns.googleapis.com/dns/v1/projects/$project/managedZones?dnsName=$guess", bearer(token), "")
+    json_first_field(body, "managedZones", "name") ?? "err:googleclouddns: zone not found"
+}
+
+priv fn google_token(sa_json: str) -> Option<str> needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let json: std.json.Value = std.json.Value.parse(sa_json) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let email: str = json_str_local(json, "client_email") ?? return .None
+    let pem: str = json_str_local(json, "private_key") ?? return .None
+    let ns: i64 = std.sys.Clock.wall().ns
+    let now: u64 = if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+    let header: str = b64url(std.bytes.of_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}").view_of())
+    let claim: str = "{\"iss\":${std.json.encode(email)},\"scope\":\"https://www.googleapis.com/auth/ndev.clouddns.readwrite\",\"aud\":\"https://oauth2.googleapis.com/token\",\"iat\":$now,\"exp\":${now + 3600}}"
+    let payload: str = b64url(std.bytes.of_str(claim).view_of())
+    let signing: str = "$header.$payload"
+    let sig: str = openssl_rs256(pem, signing) ?? return .None
+    let jwt: str = "$signing.$sig"
+    let form: str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=$jwt"
+    let headers: Vec<bp.config.HeaderPair> = [bp.config.HeaderPair { name: "Content-Type", value: "application/x-www-form-urlencoded" }]
+    let (_, body) = http_json("POST", "https://oauth2.googleapis.com/token", headers, form)
+    json_top(body, "access_token")
+}
+
+priv fn openssl_rs256(pem: str, signing: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let dir: str = "/tmp/bp-acme-google"
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    std.sys.write_text("$dir/key.pem", pem) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    std.sys.write_text("$dir/msg.txt", signing) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "openssl dgst -sha256 -sign /tmp/bp-acme-google/key.pem /tmp/bp-acme-google/msg.txt | openssl base64 -A | tr '+/' '-_' | tr -d '='")
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None,
+    }
+    .Some(out.stdout.trim().clone())
+}
+
+priv fn route53_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client, std.sys.Clock } {
+    let key: str = cred(credentials, ["access_key_id", "access_key"])
+    let secret: str = cred(credentials, ["secret_access_key", "secret_key"])
+    if key.is_empty() || secret.is_empty() { return "route53: missing access_key_id or secret_access_key" }
+    let aws_region: str = cred(credentials, ["region"])
+    let rg: str = if aws_region.is_empty() { "us-east-1" } else { aws_region }
+    let zone_id: str = cred(credentials, ["zone_id"])
+    let zone: str = if zone_id.is_empty() {
+        route53_zone(key, secret, cred(credentials, ["session_token"]), rg, cred(credentials, ["zone_name"]), fqdn)
+    } else {
+        strip_hosted(zone_id)
+    }
+    if zone.starts_with("err:") { return zone[4..zone.len()].clone() }
+    let name: str = "${strip_dot(fqdn)}."
+    let xml: str = "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>UPSERT</Action><ResourceRecordSet><Name>$name</Name><Type>TXT</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>\"$value\"</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>"
+    let (status, resp) = aws_call(key, secret, cred(credentials, ["session_token"]), rg, "POST", "/2013-04-01/hostedzone/$zone/rrset", xml)
+    if status < 200 || status >= 300 { return "route53: $resp" }
+    ""
+}
+
+priv fn route53_zone(key: str, secret: str, session: str, aws_region: str, zone_name: str, fqdn: str) -> str needs { http.Client, std.sys.Clock } {
+    let guess: str = if zone_name.is_empty() { zone_guess(challenge_base(fqdn)) } else { zone_name.clone() }
+    let (_, body) = aws_call(key, secret, session, aws_region, "GET", "/2013-04-01/hostedzonesbyname?dnsname=$guess", "")
+    xml_tag(body, "Id") ?? "err:route53: hosted zone not found for $guess"
+}
+
+priv fn aws_call(key: str, secret: str, session: str, aws_region: str, method: str, path: str, body: str) -> (u16, str) needs { http.Client, std.sys.Clock } {
+    let host: str = "route53.amazonaws.com"
+    let stamp: str = amz_date()
+    let day: str = stamp[0..8].clone()
+    let payload_hash: str = hex32(std.crypto.sha256(std.bytes.of_str(body).view_of()))
+    let signed: str = if session.is_empty() { "host;x-amz-date" } else { "host;x-amz-date;x-amz-security-token" }
+    let canonical_headers: str = if session.is_empty() {
+        "host:$host\nx-amz-date:$stamp\n"
+    } else {
+        "host:$host\nx-amz-date:$stamp\nx-amz-security-token:$session\n"
+    }
+    let canonical: str = "$method\n$path\n\n$canonical_headers\n$signed\n$payload_hash"
+    let scope: str = "$day/$aws_region/route53/aws4_request"
+    let sts: str = "AWS4-HMAC-SHA256\n$stamp\n$scope\n${hex32(std.crypto.sha256(std.bytes.of_str(canonical).view_of()))}"
+    let signing: [u8; 32] = aws_signing_key(secret, day, aws_region)
+    let sig: str = hex32(std.crypto.hmac_sha256(signing, std.bytes.of_str(sts).view_of()))
+    let auth: str = "AWS4-HMAC-SHA256 Credential=$key/$scope, SignedHeaders=$signed, Signature=$sig"
+    let headers: Vec<bp.config.HeaderPair> = [
+        bp.config.HeaderPair { name: "Host", value: host.clone() },
+        bp.config.HeaderPair { name: "X-Amz-Date", value: stamp },
+        bp.config.HeaderPair { name: "Authorization", value: auth },
+        bp.config.HeaderPair { name: "Content-Type", value: "application/xml" },
+    ]
+    if !session.is_empty() {
+        headers.push(bp.config.HeaderPair { name: "X-Amz-Security-Token", value: session.clone() })
+    }
+    http_json(method, "https://$host$path", headers, body)
+}
+
+priv fn aws_signing_key(secret: str, day: str, aws_region: str) -> [u8; 32] {
+    let k_date: [u8; 32] = std.crypto.hmac_sha256(std.bytes.of_str("AWS4$secret").view_of(), std.bytes.of_str(day).view_of())
+    let k_aws_region: [u8; 32] = std.crypto.hmac_sha256(k_date, std.bytes.of_str(aws_region).view_of())
+    let k_service: [u8; 32] = std.crypto.hmac_sha256(k_aws_region, std.bytes.of_str("route53").view_of())
+    std.crypto.hmac_sha256(k_service, std.bytes.of_str("aws4_request").view_of())
+}
+
+priv fn amz_date() -> str needs { std.sys.Clock } {
+    let rfc: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let compact: str = rfc.replace("-", "").replace(":", "")
+    if compact.len() >= 15 { return "${compact[0..15].clone()}Z" }
+    compact
+}
+
+priv fn hex32(digest: [u8; 32]) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..32 { bytes.push(digest[i]) }
+    std.text.to_hex(bytes)
+}
+
+priv fn strip_hosted(zone_id: str) -> str {
+    if zone_id.starts_with("/hostedzone/") { return zone_id[12..zone_id.len()].clone() }
+    zone_id.clone()
+}
+
+priv fn json_first_id(body: str, key: str) -> Option<str> {
+    json_first_field(body, key, "id")
+}
+
+priv fn json_first_field(body: str, key: str, field: str) -> Option<str> {
+    let json: std.json.Value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(list) = json.get_view(key) else { return .None }
+    if !list.is_array() || list.len() == 0 { return .None }
+    let .Some(first) = list.at_view(0) else { return .None }
+    first.get_view(field)?.as_str()
+}
+
+priv fn json_top(body: str, key: str) -> Option<str> {
+    let json: std.json.Value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    json.get_view(key)?.as_str()
+}
+
+priv fn json_str_local(obj: std.json.Value, key: str) -> Option<str> {
+    obj.get_view(key)?.as_str()
+}
+
+priv fn json_field(obj: view std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn best_named_zone(body: str, list_key: str, name_key: str, domain: str) -> Option<str> {
+    let json: std.json.Value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(list) = json.get_view(list_key) else { return .None }
+    best_zone_list(list, name_key, domain)
+}
+
+priv fn best_array_field(body: str, name_key: str, domain: str) -> Option<str> {
+    let json: std.json.Value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    best_zone_list(json, name_key, domain)
+}
+
+priv fn best_string_array(body: str, domain: str) -> Option<str> {
+    let json: std.json.Value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !json.is_array() { return .None }
+    let best: Option<str> = .None
+    for i in 0..json.len() {
+        let .Some(item) = json.at_view(i) else { continue }
+        let .Some(name) = item.as_str() else { continue }
+        if covers(name, domain) {
+            if best is .None || name.len() > (best ?? "").len() { best = .Some(name.clone()) }
+        }
+    }
+    best
+}
+
+priv fn best_zone_list(list: view std.json.Value, name_key: str, domain: str) -> Option<str> {
+    if !list.is_array() { return .None }
+    let best: Option<str> = .None
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let name: str = json_field(item, name_key)
+        if name.is_empty() { continue }
+        if covers(name, domain) {
+            if best is .None || name.len() > (best ?? "").len() { best = .Some(name.clone()) }
+        }
+    }
+    best
+}
+
+priv fn named_id(body: str, list_key: str, name_key: str, want: str, id_key: str) -> Option<str> {
+    let json: std.json.Value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(list) = json.get_view(list_key) else { return .None }
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        if json_field(item, name_key) != want { continue }
+        let .Some(idv) = item.get_view(id_key) else { continue }
+        if idv.as_str() is .Some(s) { return .Some(s) }
+        return .Some(idv.encode())
+    }
+    .None
+}
+
+priv fn covers(zone: str, domain: str) -> bool {
+    let z: str = strip_dot(zone)
+    let d: str = strip_dot(domain)
+    d == z || d.ends_with(".$z")
+}
+
+priv fn join_from(parts: Vec<str>, start: u64) -> str {
+    let out: str = ""
+    let i: u64 = start
+    while i < parts.len() {
+        if i > start { out.push(".") }
+        out.push(parts[i])
+        i += 1
+    }
+    out
+}
+
+priv fn xml_attr(chunk: str, key: str) -> str {
+    let needle: str = "$key=\""
+    let at: u64 = (try chunk.find(needle)).ok() ?? return ""
+    let start: u64 = at + needle.len()
+    let rest: str = chunk[start..chunk.len()].clone()
+    let end: u64 = (try rest.find("\"")).ok() ?? return ""
+    rest[0..end].clone()
+}
+
+priv fn xml_tag(xml: str, tag: str) -> Option<str> {
+    let open: str = "<$tag>"
+    let close: str = "</$tag>"
+    let at: u64 = (try xml.find(open)).ok() ?? return .None
+    let start: u64 = at + open.len()
+    let rest: str = xml[start..xml.len()].clone()
+    let end: u64 = (try rest.find(close)).ok() ?? return .None
+    .Some(strip_hosted(rest[0..end].clone()))
+}
