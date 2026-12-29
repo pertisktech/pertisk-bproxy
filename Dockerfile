@@ -15,7 +15,7 @@ ARG BLOOD_CPU
 ARG PREBUILT
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates clang curl gcc git libc6-dev lld \
+      ca-certificates clang curl gcc git libc6-dev lld python3 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY docker/.bin /prebuilt

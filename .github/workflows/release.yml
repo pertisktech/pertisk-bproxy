@@ -65,6 +65,13 @@ jobs:
               ;;
           esac
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up QEMU for multi-arch builds
+        if: matrix.goarch != steps.native_plat.outputs.arch
+        uses: docker/setup-qemu-action@v3
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -111,6 +118,10 @@ jobs:
           PLATFORM="linux/${{ matrix.goarch }}"
           OUT="release/linux-${{ matrix.goarch }}"
           mkdir -p "$OUT"
+          if [ "${{ matrix.goarch }}" != "${{ steps.native_plat.outputs.arch }}" ]; then
+            echo "Cross-building $PLATFORM on linux/${{ steps.native_plat.outputs.arch }}; registering binfmt"
+            docker run --privileged --rm tonistiigi/binfmt --install "${{ matrix.goarch }}"
+          fi
           docker buildx build \
             --platform "$PLATFORM" \
             -f docker/Dockerfile.release \
@@ -191,6 +202,9 @@ jobs:
           test -n "$USERNAME" || { echo "::error::HARBOR_USERNAME secret is empty"; exit 1; }
           test -n "$PASSWORD" || { echo "::error::HARBOR_PASSWORD secret is empty"; exit 1; }
           echo "$PASSWORD" | docker login "$REGISTRY" -u "$USERNAME" --password-stdin
+
+      - name: Set up QEMU for multi-arch builds
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main_, develop_]
   pull_request:
 
 jobs:
@@ -16,7 +16,7 @@ jobs:
         id: deps
         run: |
           set -euo pipefail
-          chmod +x build/ci-install-deps.sh
+          chmod +x build/ci-install-deps.sh scripts/install-h3-libs.sh
           if ./build/ci-install-deps.sh; then
             echo "mode=native" >> "$GITHUB_OUTPUT"
             exit 0
@@ -46,10 +46,8 @@ jobs:
             ubuntu:26.04 \
             bash -lc '
               set -euo pipefail
-              apt-get update
-              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                ca-certificates clang curl git lld apache2-utils openssl pkg-config
-              curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+              chmod +x build/ci-install-deps.sh scripts/install-h3-libs.sh
+              ./build/ci-install-deps.sh
               export PATH="/root/.blood/bin:$PATH"
               blood test
               blood lint
