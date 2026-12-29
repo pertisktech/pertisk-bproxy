@@ -1,0 +1,98 @@
+namespace bp.k8s
+
+/// List watched objects and build a data-plane snapshot.
+pub fn reconcile(cluster: Cluster, settings: Settings) -> Snapshot needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } fails { Error } {
+    let path: str = list_path("/apis/networking.k8s.io/v1/ingresses", settings.watch_namespace)
+    let list_json: str = get_list(cluster, path)?
+    let snap: Snapshot = translate_ingress_list(list_json, settings.ingress_class)?
+    append_gateway_routes(cluster, settings, mut snap)
+    append_crds(cluster, settings, mut snap)
+    resolve_snapshot(cluster, mut snap)
+    load_snapshot_tls(cluster, list_json, settings, mut snap)
+    snap
+}
+
+/// Rewrite Service DNS upstreams to ready Endpoint addresses when present.
+pub fn resolve_snapshot(cluster: Cluster, mut snap: Snapshot) needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let root: std.json.Value = std.json.Value.parse(snap.json) catch {
+        std.json.Bad { .. } => return,
+    }
+    let .Some(list) = root.get_view("backends") else { return }
+    if !list.is_array() { return }
+    let backends: str = ""
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let name: str = json_str(item, "name") ?? continue
+        let ups: str = resolved_upstreams(cluster, item)
+        if !backends.is_empty() { backends.push(",") }
+        backends.push("{\"name\":${std.json.encode(name)},\"upstreams\":[$ups]}")
+    }
+    let sites: str = array_inner(root, "sites")
+    snap.json = "{\"sites\":[$sites],\"backends\":[$backends]}"
+}
+
+priv fn resolved_upstreams(cluster: Cluster, item: view std.json.Value) -> str needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let .Some(list) = item.get_view("upstreams") else { return "" }
+    if !list.is_array() { return "" }
+    let out: str = ""
+    for i in 0..list.len() {
+        let .Some(up) = list.at_view(i) else { continue }
+        let addr: str = if up.is_str() { up.as_str() ?? "" } else { json_str(up, "addr") ?? "" }
+        let resolved: Vec<str> = resolve_addr(cluster, addr)
+        for one in resolved {
+            if !out.is_empty() { out.push(",") }
+            out.push(std.json.encode(one))
+        }
+    }
+    out
+}
+
+priv fn resolve_addr(cluster: Cluster, addr: str) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let .Some(parsed) = split_svc_dns(addr) else { return [addr.clone()] }
+    resolve_service(cluster, parsed.1, parsed.0, parsed.2)
+}
+
+priv fn split_svc_dns(addr: str) -> Option<(str, str, u16)> {
+    let hostport: str = addr.clone()
+    let .Some(colon) = (try hostport.find(":")).ok() else { return .None }
+    let host: str = hostport[0..colon].clone()
+    let port: u16 = std.num.parse_u16(hostport[colon + 1..hostport.len()].clone()) ?? return .None
+    let suffix: str = ".svc.cluster.local"
+    if !host.ends_with(suffix) { return .None }
+    let trimmed: str = host[0..host.len() - suffix.len()].clone()
+    let .Some(dot) = (try trimmed.find(".")).ok() else { return .None }
+    .Some((trimmed[0..dot].clone(), trimmed[dot + 1..trimmed.len()].clone(), port))
+}
+
+priv fn load_snapshot_tls(cluster: Cluster, list_json: str, settings: Settings, mut snap: Snapshot) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+    let refs: Vec<(str, str, Vec<str>)> = ingress_tls_refs(list_json, settings.ingress_class) catch {
+        Error { .. } => [],
+    }
+    for item in refs {
+        let reply: Reply = get(cluster, "/api/v1/namespaces/${item.0}/secrets/${item.1}") catch {
+            Error { message, status: _ } => {
+                std.sys.Stdio.eprintln("tls secret ${item.0}/${item.1}: $message")
+                continue
+            },
+        }
+        if reply.status == 404 {
+            std.sys.Stdio.eprintln("tls secret ${item.0}/${item.1} not found yet")
+            continue
+        }
+        if reply.status != 200 { continue }
+        let .Some(pair) = secret_pem(reply.body) else { continue }
+        snap.pems.push(bp.tlsfront.PemBundle { hosts: clone_hosts(item.2), cert_pem: pair.0, key_pem: pair.1 })
+    }
+}
+
+priv fn clone_hosts(hosts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hosts { out.push(h.clone()) }
+    out
+}
+
+/// Watch Ingress objects, falling back to a short sleep.
+pub fn wait_for_change(cluster: Cluster, settings: Settings) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let path: str = list_path("/apis/networking.k8s.io/v1/ingresses", settings.watch_namespace)
+    watch_changed(cluster, path, 8)
+}

@@ -158,6 +158,31 @@ pub fn live_from_path(path: str, watch: bool) -> LiveState needs { std.sys.Fs } 
     LiveState { table, path: path.clone(), watch, modified_ns, consul: clone_consul(doc.consul), config_json }
 }
 
+/// Apply an Ingress snapshot. An empty site list clears the table so deleted routes disappear.
+pub fn apply_snapshot(mut live: LiveState, json: str) -> u64 needs { std.sys.Clock } fails { bp.config.LoadError, bp.router.BuildError } {
+    if snapshot_empty(json) {
+        live.table = bp.router.RouteTable {}
+        live.config_json = json.clone()
+        live.watch = false
+        live.logs.push(bp.metrics.LogEntry {
+            timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+            level: "info",
+            message: "config reloaded routes=0",
+            entry_type: "config_reload",
+        })
+        return 0
+    }
+    apply_json(mut live, json)?
+}
+
+priv fn snapshot_empty(json: str) -> bool {
+    let root: std.json.Value = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(sites) = root.get_view("sites") else { return false }
+    sites.is_array() && sites.len() == 0
+}
+
 /// Apply admin/store JSON onto the live table. File watching stops so PUT owns the routes.
 pub fn apply_json(mut live: LiveState, json: str) -> u64 needs { std.sys.Clock } fails { bp.config.LoadError, bp.router.BuildError } {
     let doc: bp.config.Document = bp.config.load_from_str(json)?

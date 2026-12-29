@@ -1,0 +1,76 @@
+# Blood reverse proxy image: binary, admin dist, CA certs, htpasswd, H3 libs.
+# PREBUILT=1 copies docker/.bin/pertisk-bproxy instead of compiling in-image.
+
+ARG UBUNTU_IMAGE=ubuntu:26.04
+ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_OPT=3
+ARG BLOOD_CPU=
+ARG NGTCP2_VERSION=1.27.1
+ARG PREBUILT=0
+
+FROM ${UBUNTU_IMAGE} AS h3
+ARG NGTCP2_VERSION
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake pkg-config curl ca-certificates openssl libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/install-h3-libs.sh /usr/local/sbin/install-h3-libs.sh
+RUN chmod +x /usr/local/sbin/install-h3-libs.sh \
+    && NGTCP2_VERSION="$NGTCP2_VERSION" /usr/local/sbin/install-h3-libs.sh
+
+FROM ${UBUNTU_IMAGE} AS builder
+ARG BLOOD_VERSION
+ARG BLOOD_OPT
+ARG BLOOD_CPU
+ARG PREBUILT
+ENV DEBIAN_FRONTEND=noninteractive
+COPY --from=h3 /usr/local /usr/local
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates clang curl gcc git libc6-dev libssl-dev lld pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && ldconfig
+WORKDIR /src
+COPY docker/.bin /prebuilt
+COPY docker/install-blood.sh /usr/local/sbin/install-blood.sh
+COPY workspace.blood package.lock ./
+COPY apps ./apps
+COPY pkg ./pkg
+RUN set -eux; \
+    mkdir -p /out; \
+    if [ "$PREBUILT" = "1" ] && [ -x /prebuilt/pertisk-bproxy ]; then \
+      install -m 0755 /prebuilt/pertisk-bproxy /out/pertisk-bproxy; \
+    else \
+      chmod +x /usr/local/sbin/install-blood.sh; \
+      BLOOD_VERSION="$BLOOD_VERSION" /usr/local/sbin/install-blood.sh; \
+      export PATH="/usr/local/bin:/opt/blood/bin:$PATH"; \
+      export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig"; \
+      export LD_LIBRARY_PATH="/usr/local/lib"; \
+      if [ -n "${BLOOD_CPU}" ]; then export BLOOD_CPU; fi; \
+      blood build bproxy.main --release --opt "${BLOOD_OPT}" -o /out/pertisk-bproxy; \
+    fi
+
+FROM ${UBUNTU_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive
+COPY --from=h3 /usr/local/lib/libngtcp2.so* /usr/local/lib/
+COPY --from=h3 /usr/local/lib/libngtcp2_crypto_ossl.so* /usr/local/lib/
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates apache2-utils openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && ldconfig /usr/local/lib \
+    && mkdir -p /var/lib/pertisk-bproxy /usr/share/pertisk-bproxy/admin /etc/pertisk-bproxy \
+    && chown -R 65532:65532 /var/lib/pertisk-bproxy
+COPY --from=builder /out/pertisk-bproxy /usr/local/bin/pertisk-bproxy
+COPY admin/dist /usr/share/pertisk-bproxy/admin/dist
+COPY build/rpm/pertisk-bproxy.conf /etc/pertisk-bproxy/pertisk-bproxy.conf
+ENV PERTISK_DB_PATH=/var/lib/pertisk-bproxy/proxy.sqlite
+ENV PERTISK_ADMIN_DIST=/usr/share/pertisk-bproxy/admin/dist
+ENV PERTISK_MANAGEMENT_ADDR=0.0.0.0:9080
+ENV LISTEN_HTTP=0.0.0.0:80
+ENV LISTEN_HTTPS=0.0.0.0:443
+ENV LISTEN_H3_UDP=0.0.0.0:443
+ENV ENABLE_H3=true
+ENV LD_LIBRARY_PATH=/usr/local/lib
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+VOLUME /var/lib/pertisk-bproxy
+EXPOSE 80 443 443/udp 9080
+ENTRYPOINT ["/usr/local/bin/pertisk-bproxy"]

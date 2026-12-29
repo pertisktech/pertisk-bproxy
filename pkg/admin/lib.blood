@@ -16,6 +16,7 @@ pub struct State {
     pub admin_dist: str = "admin/dist",
     pub env_values: Map<str, str> = Map.new(),
     pub version: str = VERSION,
+    pub tunnel_status_url: str = "http://127.0.0.1:7700/status",
 }
 
 /// Management API and admin static files.
@@ -48,6 +49,7 @@ pub fn State.cloned(state: State) -> State {
         admin_dist: state.admin_dist.clone(),
         env_values: clone_str_map(state.env_values),
         version: state.version.clone(),
+        tunnel_status_url: state.tunnel_status_url.clone(),
     }
 }
 
@@ -76,7 +78,13 @@ pub fn State.from_env(db_path: str, management_addr: str, http_listen: str, http
         admin_dist: std.sys.Env.var("PERTISK_ADMIN_DIST") ?? "admin/dist",
         env_values: values,
         version: reported_version(),
+        tunnel_status_url: tunnel_status_from_env(),
     }
+}
+
+priv fn tunnel_status_from_env() -> str needs { std.sys.Env } {
+    let raw: str = (std.sys.Env.var("PERTISK_TUNNEL_STATUS_URL") ?? "").trim()
+    if raw.is_empty() { "http://127.0.0.1:7700/status" } else { raw }
 }
 
 priv fn reported_version() -> str needs { std.sys.Env } {
@@ -308,7 +316,7 @@ pub struct ManagementBody {
 }
 
 /// Management HTTP App. Opens SQLite per request so the linear Store stays local.
-pub layer Front(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+pub layer Front(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_get(mut b, "/api/health", 1)?
         add_get(mut b, "/api/version", 2)?
@@ -359,6 +367,9 @@ pub layer Front(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State): h
         b.add(http.Method.Put, "/api/dns-providers/{id}", 47)?
         b.add(http.Method.Delete, "/api/dns-providers/{id}", 48)?
         add_get(mut b, "/api/live", 49)?
+        b.add(http.Method.Post, "/*rest", 50)?
+        b.add(http.Method.Put, "/*rest", 51)?
+        b.add(http.Method.Delete, "/*rest", 52)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -384,7 +395,7 @@ priv fn cors_config() -> http.CorsConfig {
     }
 }
 
-priv fn dispatch(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, mut req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn dispatch(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, mut req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if http.unmatched_response(req) is .Some(unmatched) {
         let path: str = req_path(req)
         if path == "/api" || path.starts_with("/api/") {
@@ -435,7 +446,7 @@ priv fn handle_public(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, m
     json_error(404, "API route not found: $path")
 }
 
-priv fn handle_protected(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, mut req: http.Request, path: str, method: http.Method, username: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn handle_protected(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, mut req: http.Request, path: str, method: http.Method, username: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if path == "/api/config" && method == http.Method.Get { return handle_get_config(routes, state) }
     if path == "/api/config" && method == http.Method.Put { return handle_put_config(routes, state, req) }
     if path == "/api/reload" && method == http.Method.Post { return handle_reload(routes, state) }
@@ -461,9 +472,11 @@ priv fn handle_protected(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State
     if path == "/api/dns-providers" || path == "/api/dns-providers/supported" || path.starts_with("/api/dns-providers/") {
         return handle_dns_providers(routes, state, req, path, method)
     }
-    if later_empty_list(path, method) { return json_raw(200, "[]") }
+    if path.starts_with("/api/kubernetes/") {
+        return handle_kubernetes(req, path, method)
+    }
     if path == "/api/tunnel/status" && method == http.Method.Get {
-        return json_raw(200, "{\"online\":false,\"tunnels\":[]}")
+        return handle_tunnel_status(state)
     }
     if path.starts_with("/api/backup") || path.starts_with("/api/notifications") || path == "/api/ws" {
         return json_error(501, "not available")
@@ -471,9 +484,13 @@ priv fn handle_protected(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State
     json_error(404, "API route not found: $path")
 }
 
-priv fn later_empty_list(path: str, method: http.Method) -> bool {
-    if method != http.Method.Get { return false }
-    path.starts_with("/api/kubernetes/")
+priv fn handle_kubernetes(req: http.Request, path: str, method: http.Method) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let verb: str = http.method_name(method)
+    let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+    if bp.k8s.admin_handle(verb, path, query, body_text(req)) is .Some(pair) {
+        return json_raw(pair.0, pair.1)
+    }
+    json_error(404, "API route not found: $path")
 }
 
 priv fn handle_login(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
@@ -1598,7 +1615,7 @@ priv fn live_channel_interval_ms(name: str) -> u64 {
     10_000
 }
 
-priv fn live_channel_json(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, channel: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn live_channel_json(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, channel: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if channel == "management" { return response_text(move handle_management(routes, state)) }
     if channel == "metrics" { return response_text(move handle_metrics(routes, state)) }
     if channel == "logs" {
@@ -1607,7 +1624,7 @@ priv fn live_channel_json(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
     if channel == "config" { return response_text(move handle_get_config(routes, state)) }
     if channel == "certificates" { return response_text(move handle_cert_list(state)) }
     if channel == "routes" { return response_text(move handle_routes(routes)) }
-    if channel == "tunnel" { return "{\"online\":false,\"tunnels\":[]}" }
+    if channel == "tunnel" { return live_tunnel_json(state) }
     if channel == "pods" { return "[]" }
     "{}"
 }
@@ -1616,7 +1633,7 @@ priv fn live_event_data(channel: str, data: str) -> str {
     "{\"channel\":${std.json.encode(channel)},\"data\":$data}"
 }
 
-priv fn handle_live_reply(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn handle_live_reply(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if live_session(state, req) is .None {
         return json_error(401, "unauthorized")
     }

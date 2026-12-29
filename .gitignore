@@ -9,8 +9,11 @@ target/
 *.obj
 /bproxy
 /bproxy-linux
+/bingress
 /apps/proxy/bproxy
 /release/
+/docker/.bin/*
+!/docker/.bin/.keep
 /.rpmbuild/
 admin/node_modules/
 admin/dist/

@@ -1,0 +1,87 @@
+namespace bp.k8s
+
+/// Resolve a Service port to ready Endpoint addresses, or cluster DNS.
+pub fn resolve_service(cluster: Cluster, ns: str, name: str, port: u16) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let dns: str = service_dns(name, ns, port)
+    if is_self_management(name, ns, port) {
+        return ["127.0.0.1:$port"]
+    }
+    let target: u16 = target_port(cluster, ns, name, port) ?? port
+    let eps: Vec<str> = endpoint_addrs(cluster, ns, name, target)
+    if eps.is_empty() { return [dns] }
+    eps
+}
+
+priv fn is_self_management(name: str, ns: str, port: u16) -> bool needs { std.sys.Env } {
+    let mgmt: u16 = 9080
+    if port != mgmt { return false }
+    let helm_ns: str = std.sys.Env.var("PERTISK_HELM_NAMESPACE") ?? "pertisk-proxy"
+    if ns != helm_ns.trim() { return false }
+    if std.sys.Env.var("PERTISK_HELM_SERVICE_NAME") is .Some(svc) {
+        if !svc.trim().is_empty() && name == svc.trim() { return true }
+    }
+    if std.sys.Env.var("PERTISK_HELM_RELEASE") is .Some(rel) {
+        if !rel.trim().is_empty() && name == rel.trim() { return true }
+    }
+    false
+}
+
+priv fn target_port(cluster: Cluster, ns: str, name: str, port: u16) -> Option<u16> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let reply: Reply = get(cluster, "/api/v1/namespaces/$ns/services/$name") catch {
+        Error { .. } => return .None,
+    }
+    if reply.status != 200 { return .None }
+    let root: std.json.Value = std.json.Value.parse(reply.body) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(spec) = root.get_view("spec") else { return .None }
+    let .Some(ports) = spec.get_view("ports") else { return .None }
+    if !ports.is_array() { return .None }
+    for i in 0..ports.len() {
+        let .Some(p) = ports.at_view(i) else { continue }
+        if json_u64(p, "port") is .Some(n) {
+            if n.to_u16() != port { continue }
+            if json_u64(p, "targetPort") is .Some(t) { return .Some(t.to_u16()) }
+            return .Some(port)
+        }
+    }
+    .None
+}
+
+priv fn endpoint_addrs(cluster: Cluster, ns: str, name: str, target: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let out: Vec<str> = []
+    let reply: Reply = get(cluster, "/api/v1/namespaces/$ns/endpoints/$name") catch {
+        Error { .. } => return out,
+    }
+    if reply.status != 200 { return out }
+    let root: std.json.Value = std.json.Value.parse(reply.body) catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(subsets) = root.get_view("subsets") else { return out }
+    if !subsets.is_array() { return out }
+    for s in 0..subsets.len() {
+        let .Some(sub) = subsets.at_view(s) else { continue }
+        if !subset_has_port(sub, target) { continue }
+        let .Some(addrs) = sub.get_view("addresses") else { continue }
+        if !addrs.is_array() { continue }
+        for a in 0..addrs.len() {
+            let .Some(addr) = addrs.at_view(a) else { continue }
+            if json_str(addr, "ip") is .Some(ip) {
+                out.push("$ip:$target")
+            }
+        }
+    }
+    out
+}
+
+priv fn subset_has_port(sub: view std.json.Value, target: u16) -> bool {
+    let .Some(ports) = sub.get_view("ports") else { return true }
+    if !ports.is_array() || ports.len() == 0 { return true }
+    for i in 0..ports.len() {
+        let .Some(p) = ports.at_view(i) else { continue }
+        if json_u64(p, "port") is .Some(n) {
+            if n.to_u16() == target { return true }
+        }
+    }
+    false
+}

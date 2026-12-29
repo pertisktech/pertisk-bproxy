@@ -901,6 +901,11 @@ priv fn body_len(res: http.Response) -> u64 {
     }
 }
 
+/// HTTP method token used by gRPC classification and access logs.
+pub fn method_token(method: http.Method) -> str {
+    method_name(method)
+}
+
 priv fn method_name(method: http.Method) -> str {
     match method {
         .Get => "GET",

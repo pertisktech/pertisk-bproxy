@@ -1,0 +1,115 @@
+namespace bp.k8s
+
+/// Append PertiskIngress / PertiskBackend CRDs when the chart installed them.
+pub fn append_crds(cluster: Cluster, settings: Settings, mut snap: Snapshot) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let ing_path: str = list_path("/apis/proxy.pertisk.tech/v1alpha1/pertiskingresses", settings.watch_namespace)
+    let be_path: str = list_path("/apis/proxy.pertisk.tech/v1alpha1/pertiskbackends", settings.watch_namespace)
+    let ings: str = get_list(cluster, ing_path) catch {
+        Error { .. } => return,
+    }
+    let backs: str = get_list(cluster, be_path) catch {
+        Error { .. } => return,
+    }
+    append_crd_json(ings, backs, settings.ingress_class, mut snap)
+}
+
+priv fn append_crd_json(ings: str, backs: str, class: str, mut snap: Snapshot) {
+    let ingresses: std.json.Value = std.json.Value.parse(ings) catch {
+        std.json.Bad { .. } => return,
+    }
+    let backends_root: std.json.Value = std.json.Value.parse(backs) catch {
+        std.json.Bad { .. } => return,
+    }
+    let extra_sites: str = ""
+    let extra_backends: str = ""
+    let i: u64 = 0
+    while i < items_len(ingresses) {
+        if item_at(ingresses, i) is .Some(item) {
+            append_one_crd(item, backends_root, class, mut extra_sites, mut extra_backends, mut snap)
+        }
+        i += 1
+    }
+    if extra_sites.is_empty() { return }
+    snap.json = merge_snapshot(snap.json, extra_sites, extra_backends)
+}
+
+priv fn append_one_crd(item: view std.json.Value, backends_root: std.json.Value, class: str, mut sites: str, mut backends: str, mut snap: Snapshot) {
+    let .Some(spec) = item.get_view("spec") else { return }
+    if json_str(spec, "ingressClassName") is .Some(got) {
+        if !got.is_empty() && got != class { return }
+    }
+    let ns: str = meta_ns(item)
+    let name: str = meta_name(item)
+    let host: str = json_str(spec, "host") ?? "*"
+    let .Some(bref) = spec.get_view("backendRef") else { return }
+    let bname_ref: str = json_str(bref, "name") ?? return
+    let ups: str = crd_upstreams(backends_root, ns, bname_ref)
+    if ups.is_empty() { return }
+    let pool: str = "$bname_ref.$name.crd"
+    if !backends.is_empty() { backends.push(",") }
+    backends.push("{\"name\":${std.json.encode(pool)},\"upstreams\":[$ups]}")
+    let routes: str = crd_routes(spec)
+    if !sites.is_empty() { sites.push(",") }
+    sites.push("{\"host\":${std.json.encode(host)},\"backend\":${std.json.encode(pool)},\"routes\":[$routes]}")
+    snap.sites += 1
+}
+
+priv fn crd_upstreams(backends_root: std.json.Value, ns: str, name: str) -> str {
+    let i: u64 = 0
+    while i < items_len(backends_root) {
+        if item_at(backends_root, i) is .Some(item) {
+            if meta_ns(item) == ns && meta_name(item) == name {
+                return encode_crd_upstreams(item, ns)
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn encode_crd_upstreams(item: view std.json.Value, ns: str) -> str {
+    let .Some(spec) = item.get_view("spec") else { return "" }
+    let .Some(list) = spec.get_view("upstreams") else { return "" }
+    if !list.is_array() { return "" }
+    let out: str = ""
+    for i in 0..list.len() {
+        let .Some(up) = list.at_view(i) else { continue }
+        let addr: str = json_str(up, "address") ?? continue
+        let resolved: str = crd_addr(addr, ns)
+        if !out.is_empty() { out.push(",") }
+        out.push(std.json.encode(resolved))
+    }
+    out
+}
+
+priv fn crd_addr(addr: str, ns: str) -> str {
+    if addr.contains("://") || addr.contains(".") { return addr.clone() }
+    if (try addr.find(":")).ok() is .Some(at) {
+        let host: str = addr[0..at].clone()
+        let port: str = addr[at + 1..addr.len()].clone()
+        return "$host.$ns.svc.cluster.local:$port"
+    }
+    "$addr.$ns.svc.cluster.local:80"
+}
+
+priv fn crd_routes(spec: view std.json.Value) -> str {
+    let .Some(list) = spec.get_view("routes") else {
+        return "{\"path\":\"/\",\"path_type\":\"prefix\"}"
+    }
+    if !list.is_array() || list.len() == 0 {
+        return "{\"path\":\"/\",\"path_type\":\"prefix\"}"
+    }
+    let out: str = ""
+    for i in 0..list.len() {
+        let .Some(r) = list.at_view(i) else { continue }
+        let path: str = json_str(r, "path") ?? "/"
+        let ptype: str = path_type_json(json_str(r, "pathType") ?? "Prefix")
+        if !out.is_empty() { out.push(",") }
+        out.push("{\"path\":${std.json.encode(path)},\"path_type\":${std.json.encode(ptype)}")
+        if json_str(r, "rewrite") is .Some(rw) {
+            out.push(",\"rewrite\":${std.json.encode(rw)}")
+        }
+        out.push("}")
+    }
+    out
+}

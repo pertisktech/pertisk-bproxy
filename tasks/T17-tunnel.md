@@ -17,10 +17,10 @@ Keep `pertisk-tunnel-server` and `pertisk-tunnel-client` as Rust binaries for th
 
 ## Work
 
-- [ ] Confirm loopback upstreams work.
-- [ ] `GET /api/tunnel/status` proxies the tunnel server status JSON.
-- [ ] Admin Tunnels page renders against Blood.
-- [ ] Document that tunnel packages stay on the current release train.
+- [x] Confirm loopback upstreams work.
+- [x] `GET /api/tunnel/status` proxies the tunnel server status JSON.
+- [x] Admin Tunnels page renders against Blood.
+- [x] Document that tunnel packages stay on the current release train.
 
 ## Later rewrite (optional)
 

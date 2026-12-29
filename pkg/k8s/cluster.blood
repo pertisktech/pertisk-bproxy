@@ -1,0 +1,121 @@
+namespace bp.k8s
+
+/// Load the in-cluster service account, or token env overrides.
+pub fn load_cluster() -> Cluster needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.sys.Env.var("PERTISK_KUBE_API") is .Some(api) {
+        return cluster_from_override(api)?
+    }
+    let .Some(host) = std.sys.Env.var("KUBERNETES_SERVICE_HOST") else {
+        fail Error { message: "not running in a Kubernetes cluster" }
+    }
+    let port_raw: str = std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? "443"
+    cluster_from_host(host, port_raw)?
+}
+
+/// Load cluster credentials without `Env`, for management workers.
+pub fn load_cluster_admin() -> Cluster needs { std.sys.Fs } fails { Error } {
+    if proc_env("PERTISK_KUBE_API") is .Some(api) {
+        return cluster_from_override_fs(api)?
+    }
+    if proc_env("KUBERNETES_SERVICE_HOST") is .Some(host) {
+        let port_raw: str = proc_env("KUBERNETES_SERVICE_PORT") ?? "443"
+        return cluster_from_host(host, port_raw)?
+    }
+    if read_optional("/var/run/secrets/kubernetes.io/serviceaccount/token") is .Some(_) {
+        return cluster_from_host("kubernetes.default", "443")?
+    }
+    fail Error { message: "not running in a Kubernetes cluster" }
+}
+
+priv fn cluster_from_host(host: str, port_raw: str) -> Cluster needs { std.sys.Fs } fails { Error } {
+    let port: u16 = std.num.parse_u16(port_raw.trim().clone()) ?? 443
+    let token: str = read_required("/var/run/secrets/kubernetes.io/serviceaccount/token")?
+    let ca_pem: str = read_required("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")?
+    let ns: str = read_optional("/var/run/secrets/kubernetes.io/serviceaccount/namespace") ?? "default"
+    Cluster { host: host.trim().clone(), port, token: token.trim().clone(), ca_pem, ns }
+}
+
+priv fn cluster_from_override(api: str) -> Cluster needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let token: str = std.sys.Env.var("PERTISK_KUBE_TOKEN") ?? read_optional("/var/run/secrets/kubernetes.io/serviceaccount/token") ?? fail Error { message: "PERTISK_KUBE_TOKEN required" }
+    let ca_path: str = std.sys.Env.var("PERTISK_KUBE_CA") ?? "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    cluster_from_parts(api, token, ca_path)?
+}
+
+priv fn cluster_from_override_fs(api: str) -> Cluster needs { std.sys.Fs } fails { Error } {
+    let token: str = proc_env("PERTISK_KUBE_TOKEN") ?? read_optional("/var/run/secrets/kubernetes.io/serviceaccount/token") ?? fail Error { message: "PERTISK_KUBE_TOKEN required" }
+    let ca_path: str = proc_env("PERTISK_KUBE_CA") ?? "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    cluster_from_parts(api, token, ca_path)?
+}
+
+priv fn cluster_from_parts(api: str, token: str, ca_path: str) -> Cluster needs { std.sys.Fs } fails { Error } {
+    let url: str = api.trim().clone()
+    let rest: str = if url.starts_with("https://") { url[8..url.len()].clone() } else { url.clone() }
+    let hostport: str = if (try rest.find("/")).ok() is .Some(at) { rest[0..at].clone() } else { rest.clone() }
+    let (host, port) = split_host_port(hostport, 443)
+    let ca_pem: str = read_required(ca_path)?
+    Cluster { host, port, token: token.trim().clone(), ca_pem, ns: "default" }
+}
+
+/// Read a process environment variable from `/proc/self/environ`.
+priv fn proc_env(name: str) -> Option<str> needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read("/proc/self/environ") catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let prefix: str = "$name="
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == 0 {
+            if env_entry(cur, prefix) is .Some(v) { return .Some(v) }
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0 { return env_entry(cur, prefix) }
+    .None
+}
+
+priv fn env_entry(cur: std.bytes.Bytes, prefix: str) -> Option<str> {
+    let text: str = cur.to_str() catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !text.starts_with(prefix) { return .None }
+    let value: str = text[prefix.len()..text.len()].clone()
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn split_host_port(raw: str, fallback: u16) -> (str, u16) {
+    if raw.starts_with("[") {
+        if (try raw.find("]:")).ok() is .Some(at) {
+            let host: str = raw[1..at].clone()
+            let port: u16 = std.num.parse_u16(raw[at + 2..raw.len()].clone()) ?? fallback
+            return (host, port)
+        }
+        return (raw.clone(), fallback)
+    }
+    if (try raw.find(":")).ok() is .Some(at) {
+        if (try raw[at + 1..raw.len()].find(":")).ok() is .None {
+            let host: str = raw[0..at].clone()
+            let port: u16 = std.num.parse_u16(raw[at + 1..raw.len()].clone()) ?? fallback
+            return (host, port)
+        }
+    }
+    (raw.clone(), fallback)
+}
+
+priv fn read_required(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: io_path, kind } => fail Error { message: "read $io_path: $kind" },
+        std.Malformed { .. } => fail Error { message: "file is not UTF-8: $path" },
+    }
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let v: str = text.trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}

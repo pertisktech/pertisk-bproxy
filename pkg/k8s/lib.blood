@@ -1,6 +1,135 @@
 namespace bp.k8s
 
+/// Why a Kubernetes API call or translation failed.
+@derive(Show)
+pub struct Error {
+    pub message: str,
+    pub status: u16 = 0,
+}
+
+/// In-cluster or token API endpoint.
+pub struct Cluster {
+    pub host: str,
+    pub port: u16,
+    pub token: str,
+    pub ca_pem: str,
+    pub ns: str,
+}
+
+/// Controller settings from environment.
+pub struct Settings {
+    pub watch_namespace: Option<str> = .None,
+    pub ingress_class: str = "pertisk",
+    pub gateway_class: str = "pertisk",
+    pub gateway_api: bool = true,
+    pub gateway_controller: str = "pertisk.tech/ingress-controller",
+    pub leader: bool = true,
+    pub lease_name: str = "pertisk-ingress-leader",
+    pub lease_namespace: str = "default",
+    pub holder: str = "pertisk-ingress",
+    pub lease_secs: i64 = 15,
+    pub status_address: str = "",
+}
+
+/// One translated TLS identity from a Secret.
+pub struct SecretPem {
+    pub ns: str,
+    pub name: str,
+    pub hosts: Vec<str> = [],
+    pub cert_pem: str,
+    pub key_pem: str,
+}
+
+/// Reconcile output programmed into the data plane.
+pub struct Snapshot {
+    pub json: str,
+    pub pems: Vec<bp.tlsfront.PemBundle> = [],
+    pub ingresses: u64 = 0,
+    pub sites: u64 = 0,
+}
+
 /// Kubernetes Ingress and Gateway API watch.
 pub fn ready() -> bool {
     true
+}
+
+/// True when the process is running with a service-account token.
+pub fn in_cluster() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("KUBERNETES_SERVICE_HOST") is .None { return false }
+    std.sys.Fs.exists("/var/run/secrets/kubernetes.io/serviceaccount/token") catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Ingress class filter. Empty env falls back to `pertisk`.
+pub fn ingress_class() -> str needs { std.sys.Env } {
+    let a: str = std.sys.Env.var("PERTISK_INGRESS_CLASS") ?? ""
+    if !a.trim().is_empty() { return a.trim().clone() }
+    let b: str = std.sys.Env.var("INGRESS_CLASS") ?? ""
+    if !b.trim().is_empty() { return b.trim().clone() }
+    "pertisk"
+}
+
+/// Ingress class for management workers. Reads `/proc/self/environ` on Linux.
+pub fn ingress_class_admin() -> str needs { std.sys.Fs } {
+    if proc_env("PERTISK_INGRESS_CLASS") is .Some(a) {
+        if !a.trim().is_empty() { return a.trim().clone() }
+    }
+    if proc_env("INGRESS_CLASS") is .Some(b) {
+        if !b.trim().is_empty() { return b.trim().clone() }
+    }
+    "pertisk"
+}
+
+/// Load controller settings from the environment.
+pub fn settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let class: str = ingress_class()
+    let gw: str = env_trim("PERTISK_GATEWAY_CLASS") ?? class.clone()
+    let ns: Option<str> = if env_trim("PERTISK_WATCH_NAMESPACE") is .Some(v) { .Some(v) } else { env_trim("WATCH_NAMESPACE") }
+    let pod_ns: str = match env_trim("POD_NAMESPACE") {
+        .Some(v) => v,
+        .None => read_trim("/var/run/secrets/kubernetes.io/serviceaccount/namespace") ?? "default",
+    }
+    let holder: str = env_trim("PERTISK_POD_NAME") ?? env_trim("POD_NAME") ?? env_trim("HOSTNAME") ?? "pertisk-ingress"
+    Settings {
+        watch_namespace: ns,
+        ingress_class: class,
+        gateway_class: gw,
+        gateway_api: env_flag("PERTISK_GATEWAY_API_ENABLED", true),
+        gateway_controller: env_trim("PERTISK_GATEWAY_CONTROLLER_NAME") ?? "pertisk.tech/ingress-controller",
+        leader: env_flag("PERTISK_LEADER_ELECTION_ENABLED", true),
+        lease_name: env_trim("PERTISK_LEADER_ELECTION_NAME") ?? "pertisk-ingress-leader",
+        lease_namespace: env_trim("PERTISK_LEADER_ELECTION_NAMESPACE") ?? pod_ns,
+        holder,
+        lease_secs: 15,
+        status_address: env_trim("PERTISK_STATUS_ADDRESS") ?? env_trim("POD_IP") ?? "",
+    }
+}
+
+/// Service DNS used when Endpoints are empty.
+pub fn service_dns(name: str, ns: str, port: u16) -> str {
+    "$name.$ns.svc.cluster.local:$port"
+}
+
+priv fn env_trim(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    let v: str = raw.trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+priv fn read_trim(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let v: str = text.trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+priv fn env_flag(name: str, default_on: bool) -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return default_on }
+    let v: str = std.text.ascii_lower_str(raw.trim())
+    if v == "0" || v == "false" || v == "off" || v == "no" { return false }
+    if v == "1" || v == "true" || v == "on" || v == "yes" { return true }
+    default_on
 }

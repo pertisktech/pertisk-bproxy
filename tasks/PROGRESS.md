@@ -16,7 +16,7 @@ Planning docs:
 - [x] [T02 Config and router](T02-config-and-router.md)
 - [ ] [T03 HTTP/1 reverse proxy](T03-http1-reverse-proxy.md)
 - [ ] [T04 WebSocket and streaming](T04-websocket-streaming.md)
-- [ ] [T05 TLS, SNI, HTTP/2](T05-tls-sni-http2.md)
+- [x] [T05 TLS, SNI, HTTP/2](T05-tls-sni-http2.md)
 - [x] [T06 Upstreams, LB, discovery](T06-upstreams-lb-discovery.md)
 - [x] [T07 Metrics, health, logs](T07-metrics-health-logs.md)
 
@@ -38,15 +38,15 @@ Planning docs:
 ## Phase 5 — Protocols
 
 - [x] [T14 HTTP/3](T14-http3.md)
-- [ ] [T15 gRPC passthrough](T15-grpc-passthrough.md)
+- [x] [T15 gRPC passthrough](T15-grpc-passthrough.md)
 
 ## Phase 6 — Kubernetes
 
-- [ ] [T16 Ingress controller](T16-ingress-controller.md)
+- [x] [T16 Ingress controller](T16-ingress-controller.md)
 
 ## Phase 7 — Adjacent
 
-- [ ] [T17 Tunnel](T17-tunnel.md)
+- [x] [T17 Tunnel](T17-tunnel.md)
 
 ## Phase 8 — Ship
 

@@ -1,0 +1,201 @@
+namespace bp.k8s
+
+/// Translate an Ingress list JSON document into a routes snapshot.
+pub fn translate_ingress_list(list_json: str, class: str) -> Snapshot fails { Error } {
+    let root: std.json.Value = parse_json(list_json)?
+    let sites: str = ""
+    let backends: str = ""
+    let seen: Map<str, bool> = Map.new()
+    let n_ing: u64 = 0
+    let n_sites: u64 = 0
+    let i: u64 = 0
+    while i < items_len(root) {
+        if item_at(root, i) is .Some(item) {
+            if ingress_wanted(item, class) {
+                n_ing += 1
+                append_ingress(item, mut sites, mut backends, mut seen, mut n_sites)
+            }
+        }
+        i += 1
+    }
+    Snapshot {
+        json: "{\"sites\":[$sites],\"backends\":[$backends]}",
+        pems: [],
+        ingresses: n_ing,
+        sites: n_sites,
+    }
+}
+
+/// True when `ingressClassName` is unset or equals `class`.
+pub fn ingress_wanted(item: view std.json.Value, class: str) -> bool {
+    let .Some(spec) = item.get_view("spec") else { return false }
+    if json_str(spec, "ingressClassName") is .Some(got) {
+        if !got.is_empty() && got != class { return false }
+    }
+    true
+}
+
+priv fn append_ingress(item: view std.json.Value, mut sites: str, mut backends: str, mut seen: Map<str, bool>, mut n_sites: u64) {
+    let ns: str = meta_ns(item)
+    let name: str = meta_name(item)
+    let geo: str = geoip_json(geoip_from(item))
+    let sec: str = security_json(security_from(item))
+    let access: Option<str> = annotation(item, "proxy.pertisk.tech/access-list-id")
+    let waf_id: Option<str> = annotation(item, "proxy.pertisk.tech/waf-policy-id")
+    let .Some(spec) = item.get_view("spec") else { return }
+    if spec.get_view("defaultBackend") is .Some(def) {
+        if backend_service(def) is .Some(svc) {
+            push_site(mut sites, mut backends, mut seen, mut n_sites, "*", svc.0, ns, svc.1, "/", "prefix", name, geo, sec, access, waf_id)
+        }
+    }
+    let .Some(rules) = spec.get_view("rules") else { return }
+    if !rules.is_array() { return }
+    for r in 0..rules.len() {
+        let .Some(rule) = rules.at_view(r) else { continue }
+        let host: str = json_str(rule, "host") ?? "*"
+        let .Some(http) = rule.get_view("http") else { continue }
+        let .Some(paths) = http.get_view("paths") else { continue }
+        if !paths.is_array() { continue }
+        for p in 0..paths.len() {
+            let .Some(path) = paths.at_view(p) else { continue }
+            let .Some(backend) = path.get_view("backend") else { continue }
+            let .Some(svc) = backend_service(backend) else { continue }
+            let pth: str = json_str(path, "path") ?? "/"
+            let ptype: str = path_type_json(json_str(path, "pathType") ?? "Prefix")
+            push_site(mut sites, mut backends, mut seen, mut n_sites, host, svc.0, ns, svc.1, pth, ptype, name, geo, sec, access, waf_id)
+        }
+    }
+}
+
+priv fn backend_service(backend: view std.json.Value) -> Option<(str, u16)> {
+    let .Some(svc) = backend.get_view("service") else { return .None }
+    let name: str = json_str(svc, "name") ?? return .None
+    let mut_port: u16 = 80
+    if svc.get_view("port") is .Some(port) {
+        if json_u64(port, "number") is .Some(n) { mut_port = n.to_u16() }
+    }
+    .Some((name, mut_port))
+}
+
+priv fn push_site(mut sites: str, mut backends: str, mut seen: Map<str, bool>, mut n_sites: u64, host: str, svc: str, ns: str, port: u16, path: str, path_type: str, ingress: str, geo: str, sec: str, access: Option<str>, waf_id: Option<str>) {
+    let bname: str = "$svc.$ingress:$port"
+    if !seen.contains(bname) {
+        if !backends.is_empty() { backends.push(",") }
+        let addr: str = service_dns(svc, ns, port)
+        backends.push("{\"name\":${std.json.encode(bname)},\"upstreams\":[${std.json.encode(addr)}]}")
+        seen.insert(bname.clone(), true)
+    }
+    if !sites.is_empty() { sites.push(",") }
+    sites.push("{\"host\":${std.json.encode(host)},\"backend\":${std.json.encode(bname)},\"forward_client_ip\":true,\"routes\":[{\"path\":${std.json.encode(path)},\"path_type\":${std.json.encode(path_type)}}],\"geoip\":$geo,\"security\":$sec")
+    if access is .Some(id) { sites.push(",\"access_list_id\":${std.json.encode(id)}") }
+    if waf_id is .Some(id) { sites.push(",\"waf_policy_id\":${std.json.encode(id)}") }
+    sites.push("}")
+    n_sites += 1
+}
+
+priv fn path_type_json(raw: str) -> str {
+    let t: str = std.text.ascii_lower_str(raw.trim())
+    if t == "exact" { return "exact" }
+    if t == "implementationspecific" { return "implementation_specific" }
+    "prefix"
+}
+
+priv fn geoip_json(g: bp.config.GeoIpPolicy) -> str {
+    "{\"enabled\":${g.enabled},\"allow_countries\":${std.json.encode(g.allow_countries)},\"deny_countries\":${std.json.encode(g.deny_countries)},\"allow_asns\":${asn_json(g.allow_asns)},\"deny_asns\":${asn_json(g.deny_asns)}}"
+}
+
+priv fn security_json(s: bp.config.SecurityPolicy) -> str {
+    "{\"waf\":{\"enabled\":${s.waf.enabled},\"use_builtin_rules\":${s.waf.use_builtin_rules},\"rules\":[]},\"bot\":{\"enabled\":${s.bot.enabled},\"challenge_score\":${s.bot.challenge_score},\"block_score\":${s.bot.block_score},\"rate_limit_per_min\":${s.bot.rate_limit_per_min}},\"captcha\":{\"enabled\":${s.captcha.enabled},\"cookie_ttl_secs\":${s.captcha.cookie_ttl_secs}}}"
+}
+
+priv fn asn_json(xs: Vec<u32>) -> str {
+    let out: str = "["
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 { out.push(",") }
+        if xs.get_cloned(i) is .Some(n) { out.push("$n") }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+/// Collect TLS secret references from Ingress objects.
+pub fn ingress_tls_refs(list_json: str, class: str) -> Vec<(str, str, Vec<str>)> fails { Error } {
+    let root: std.json.Value = parse_json(list_json)?
+    let out: Vec<(str, str, Vec<str>)> = []
+    let i: u64 = 0
+    while i < items_len(root) {
+        if item_at(root, i) is .Some(item) {
+            if ingress_wanted(item, class) {
+                collect_tls(item, mut out)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn collect_tls(item: view std.json.Value, mut out: Vec<(str, str, Vec<str>)>) {
+    let ns: str = meta_ns(item)
+    let .Some(spec) = item.get_view("spec") else { return }
+    let rule_hosts: Vec<str> = rule_hosts(spec)
+    let .Some(tls) = spec.get_view("tls") else { return }
+    if !tls.is_array() { return }
+    for t in 0..tls.len() {
+        let .Some(entry) = tls.at_view(t) else { continue }
+        let secret: str = json_str(entry, "secretName") ?? continue
+        if secret.is_empty() { continue }
+        let hosts: Vec<str> = []
+        if entry.get_view("hosts") is .Some(list) {
+            if list.is_array() {
+                for h in 0..list.len() {
+                    if list.at_view(h) is .Some(v) {
+                        if v.as_str() is .Some(name) { hosts.push(name) }
+                    }
+                }
+            }
+        }
+        if hosts.is_empty() {
+            for h in rule_hosts { hosts.push(h.clone()) }
+        } else {
+            for h in rule_hosts { hosts.push(h.clone()) }
+        }
+        out.push((ns.clone(), secret, hosts))
+    }
+}
+
+priv fn rule_hosts(spec: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(rules) = spec.get_view("rules") else { return out }
+    if !rules.is_array() { return out }
+    for r in 0..rules.len() {
+        let .Some(rule) = rules.at_view(r) else { continue }
+        if json_str(rule, "host") is .Some(h) { out.push(h) }
+    }
+    out
+}
+
+/// Decode a kubernetes.io/tls Secret into PEM text.
+pub fn secret_pem(secret_json: str) -> Option<(str, str)> {
+    let root: std.json.Value = std.json.Value.parse(secret_json) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(data) = root.get_view("data") else { return .None }
+    let cert_b64: str = json_str(data, "tls.crt") ?? return .None
+    let key_b64: str = json_str(data, "tls.key") ?? return .None
+    let cert: str = decode_b64(cert_b64) ?? return .None
+    let key: str = decode_b64(key_b64) ?? return .None
+    if cert.trim().is_empty() || key.trim().is_empty() { return .None }
+    .Some((cert, key))
+}
+
+priv fn decode_b64(raw: str) -> Option<str> {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec_with(std.bytes.of_str(raw.trim()), .Standard, .Lenient) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let text: str = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}

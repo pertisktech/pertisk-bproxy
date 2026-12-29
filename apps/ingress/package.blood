@@ -1,0 +1,21 @@
+Package {
+    name: "bingress"
+    version: "0.1.0"
+    entry: "bingress.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bp.config" }
+        Dep { name: "bp.router" }
+        Dep { name: "bp.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bp.tlsfront", caps: [.Fs, .Stdio] }
+        Dep { name: "bp.admin", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bp.k8s", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bp.security", caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "bp.log", caps: [.Clock, .Stdio] }
+        Dep { name: "bp.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "bp.metrics", caps: [.Clock, .Stdio] }
+        Dep { name: "bp.h2front", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,65 @@
+namespace bp.k8s
+
+/// Patch Ingress loadBalancer status for objects this controller owns.
+pub fn patch_ingress_status(cluster: Cluster, settings: Settings, list_json: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+    if settings.status_address.trim().is_empty() { return }
+    let root: std.json.Value = std.json.Value.parse(list_json) catch {
+        std.json.Bad { .. } => return,
+    }
+    let i: u64 = 0
+    while i < items_len(root) {
+        if item_at(root, i) is .Some(item) {
+            if ingress_wanted(item, settings.ingress_class) {
+                patch_one(cluster, item, settings.status_address)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn patch_one(cluster: Cluster, item: view std.json.Value, address: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+    let ns: str = meta_ns(item)
+    let name: str = meta_name(item)
+    let field: str = if address.contains(".") && !address.contains(":") { "ip" } else { "hostname" }
+    let body: str = "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"$field\":${std.json.encode(address)}}]}}}"
+    let reply: Reply = patch_merge(cluster, "/apis/networking.k8s.io/v1/namespaces/$ns/ingresses/$name/status", body) catch {
+        Error { message, status: _ } => {
+            std.sys.Stdio.eprintln("ingress status $ns/$name: $message")
+            return
+        },
+    }
+    if reply.status >= 300 {
+        std.sys.Stdio.eprintln("ingress status $ns/$name: HTTP ${reply.status}")
+    }
+}
+
+/// Mark matching GatewayClasses Accepted.
+pub fn patch_gateway_classes(cluster: Cluster, settings: Settings) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+    if !settings.gateway_api { return }
+    let json: str = get_list(cluster, "/apis/gateway.networking.k8s.io/v1/gatewayclasses") catch {
+        Error { .. } => return,
+    }
+    let root: std.json.Value = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return,
+    }
+    let now: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let i: u64 = 0
+    while i < items_len(root) {
+        if item_at(root, i) is .Some(item) {
+            let .Some(spec) = item.get_view("spec") else {
+                i += 1
+                continue
+            }
+            if json_str(spec, "controllerName") is .Some(name) {
+                if name == settings.gateway_controller {
+                    let gc: str = meta_name(item)
+                    let body: str = "{\"status\":{\"conditions\":[{\"type\":\"Accepted\",\"status\":\"True\",\"reason\":\"Accepted\",\"message\":\"Handled by pertisk ingress controller\",\"lastTransitionTime\":${std.json.encode(now)}}]}}"
+                    let _ = patch_merge(cluster, "/apis/gateway.networking.k8s.io/v1/gatewayclasses/$gc/status", body) catch {
+                        Error { .. } => Reply { status: 500, body: "" },
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}

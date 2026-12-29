@@ -91,7 +91,6 @@ pub fn load_server_with(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>
     let mapped: u64 = 0
     for entry in entries {
         if entry.kind == "kubernetes" {
-            std.sys.Stdio.eprintln("tls: skipping kubernetes identity until a later task")
             continue
         }
         if entry.kind == "acme" {
@@ -173,10 +172,45 @@ pub fn load_server_with(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>
     }
     // Host-mapped stores reject unknown SNI. A lone default cert is served for every name.
     let fallback: Option<u64> = if mapped == 0 { store.default_index } else { .None }
+    finish_server(move identities, fallback)?
+}
+
+/// Bind HTTPS with a dummy default identity plus SNI certificates from Secrets.
+pub fn load_ingress_server(dummy: PemBundle, extras: Vec<PemBundle>) -> tls.TlsServer fails { LoadError } {
+    if dummy.cert_pem.trim().is_empty() || dummy.key_pem.trim().is_empty() {
+        fail LoadError { message: "ingress dummy certificate is empty" }
+    }
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
+    let dummy_id: tls.ServerIdentity = tls.ServerIdentity.from_pem(std.bytes.of_str(dummy.cert_pem), std.bytes.of_str(dummy.key_pem), []) catch {
+        err => {
+            wipe_identities(move identities)
+            fail LoadError { message: "tls dummy cert: ${config_error_text(err)}" }
+        },
+    }
+    identities.push_linear(move dummy_id)
+    for extra in extras {
+        if extra.hosts.is_empty() || extra.cert_pem.trim().is_empty() || extra.key_pem.trim().is_empty() { continue }
+        let names: Vec<str> = normalize_hosts(extra.hosts)
+        let identity: tls.ServerIdentity = tls.ServerIdentity.from_pem(std.bytes.of_str(extra.cert_pem), std.bytes.of_str(extra.key_pem), names.clone()) catch {
+            err => {
+                wipe_identities(move identities)
+                fail LoadError { message: "tls secret cert: ${config_error_text(err)}" }
+            },
+        }
+        identities.push_linear(move identity)
+    }
+    finish_server(move identities, .Some(0))?
+}
+
+priv fn finish_server(move identities: Vec<tls.ServerIdentity>, fallback: Option<u64>) -> tls.TlsServer fails { LoadError } {
+    if identities.len() == 0 {
+        wipe_identities(move identities)
+        fail LoadError { message: "no TLS certificates loaded" }
+    }
     let cfg: tls.ServerConfig = tls.ServerConfig {
         identities: move identities,
         fallback,
-        alpn: ["http/1.1"],
+        alpn: ["h2", "http/1.1"],
     }
     tls.TlsServer.from_config(move cfg) catch {
         err => fail LoadError { message: config_error_text(err) },

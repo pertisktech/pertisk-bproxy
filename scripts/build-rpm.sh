@@ -15,7 +15,7 @@ if [ -z "$BIN_SRC" ]; then
     echo "blood is required to build the binary" >&2
     exit 1
   fi
-  blood build bproxy.main --release -o "$ROOT/bproxy-linux"
+  blood build bproxy.main --release --opt "${BLOOD_OPT:-3}" -o "$ROOT/bproxy-linux"
   BIN_SRC="$ROOT/bproxy-linux"
 fi
 

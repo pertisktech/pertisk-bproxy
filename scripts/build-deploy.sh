@@ -80,7 +80,7 @@ chmod +x scripts/build-rpm.sh
 command -v blood >/dev/null
 command -v rpmbuild >/dev/null
 test -f admin/dist/index.html
-blood build bproxy.main --release -o ./bproxy-linux
+blood build bproxy.main --release --opt 3 -o ./bproxy-linux
 BIN_SRC=./bproxy-linux VERSION='$VERSION' ./scripts/build-rpm.sh
 "
   fi

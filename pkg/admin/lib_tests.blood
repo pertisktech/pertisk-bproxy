@@ -279,3 +279,45 @@ test "public health and CORS preflight" {
         }
     }
 }
+
+test "parses tunnel status URLs" {
+    let local: TunnelUrl = parse_http_url("http://127.0.0.1:7700/status")?
+    assert local.host == "127.0.0.1"
+    assert local.port == 7700
+    assert local.path == "/status"
+    let named: TunnelUrl = parse_http_url("http://localhost/status?x=1")?
+    assert named.host == "localhost"
+    assert named.port == 80
+    assert named.path == "/status?x=1"
+    let v6: TunnelUrl = parse_http_url("http://[::1]:7700/status")?
+    assert v6.host == "::1"
+    assert v6.port == 7700
+}
+
+test "GET /api/tunnel/status requires auth and reports unreachable status" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-tunnel")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            bp.store.Store.close(move store)
+        }
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        let state: State = State { db_path: path, tunnel_status_url: "http://127.0.0.1:1/status" }
+        provide { Front(routes.share(), state), http.Call.Loopback } {
+            let denied: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/tunnel/status"))?
+            assert denied.status == 401
+            let login: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin\"}"))?
+            assert login.status == 200
+            let session: LoginOk = login.json()?
+            let status: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/tunnel/status").with_bearer(session.token)?)?
+            assert status.status == 502
+            let body: str = status.text()?
+            assert body.contains("tunnel status")
+            assert body.contains("error")
+        }
+    }
+}

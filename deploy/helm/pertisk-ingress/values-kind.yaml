@@ -1,0 +1,53 @@
+# Kind / local cluster overrides for the Blood ingress chart.
+#   helm upgrade --install pertisk-bproxy-ingress deploy/helm/pertisk-ingress \
+#     -n pertisk-t18 --create-namespace -f deploy/helm/pertisk-ingress/values-kind.yaml
+
+replicaCount: 1
+
+autoscaling:
+  enabled: false
+
+image:
+  registry: ""
+  repository: pertisk-ingress
+  tag: t18
+  pullPolicy: Never
+
+ingressClassName: pertisk
+gatewayClassName: pertisk
+ingressClassResource:
+  enabled: true
+  default: false
+gatewayClassResource:
+  enabled: false
+gatewayApi:
+  enabled: false
+
+adminIngress:
+  enabled: false
+
+service:
+  type: ClusterIP
+  ipFamilyPolicy: SingleStack
+  ipFamilies:
+    - IPv4
+  http3Port: null
+
+sqlite:
+  enabled: true
+  persistence:
+    type: emptyDir
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 50m
+    memory: 64Mi

@@ -19,7 +19,7 @@ pub struct LiveConn {
 }
 
 /// Management Exchange that streams `/api/live` and lifts the rest through [[http.App]].
-pub layer LiveFront(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, move live: Shared<Mutex<LiveHub>>): http.Exchange needs { http.App, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+pub layer LiveFront(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, move live: Shared<Mutex<LiveHub>>): http.Exchange needs { http.App, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
     }
@@ -48,14 +48,14 @@ pub layer LiveFront(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State
 }
 
 /// Pushes live channel snapshots to open EventSource connections.
-pub layer LiveTicker(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, move live: Shared<Mutex<LiveHub>>): http.Ticker needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+pub layer LiveTicker(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, move live: Shared<Mutex<LiveHub>>): http.Ticker needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     fn on_tick(now_ms: u64) -> http.TickAction {
         publish_due(routes, state, live, now_ms)
         http.TickAction.Continue
     }
 }
 
-priv fn live_exchange(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn live_exchange(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if no_conn(meta.conn_id) || !http.SseHub.is_active() {
         return http.Outcome.Reply(with_live_cors(handle_live_reply(routes, state, req)))
     }
@@ -97,7 +97,7 @@ priv fn drop_live(live: Shared<Mutex<LiveHub>>, conn: http.ConnId) {
     }
 }
 
-priv fn publish_due(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, now_ms: u64) needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn publish_due(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, now_ms: u64) needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let keys: Vec<u64> = Shared.with_mutex(live) { mut hub => live_keys(hub) }
     for key in keys {
         let conn: Option<http.ConnId> = Shared.with_mutex(live) { mut hub => live_conn_id(hub, key) }
@@ -126,7 +126,7 @@ priv fn live_conn_id(hub: LiveHub, key: u64) -> Option<http.ConnId> {
     .None
 }
 
-priv fn push_live_snapshots(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, conn: http.ConnId, now_ms: u64, force: bool) needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn push_live_snapshots(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, conn: http.ConnId, now_ms: u64, force: bool) needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let channels: Vec<str> = Shared.with_mutex(live) { mut hub => live_channels_of(hub, conn.raw()) }
     for channel in channels {
         let name: str = channel.clone()

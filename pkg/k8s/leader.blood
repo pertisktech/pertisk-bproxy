@@ -1,0 +1,100 @@
+namespace bp.k8s
+
+/// Try to acquire or renew the controller Lease. Returns true when this holder is leader.
+pub fn elect(cluster: Cluster, settings: Settings) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+    if !settings.leader { return true }
+    try_elect(cluster, settings) catch {
+        Error { message, status: _ } => {
+            std.sys.Stdio.eprintln("leader election: $message")
+            false
+        },
+    }
+}
+
+priv fn try_elect(cluster: Cluster, settings: Settings) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+    let path: str = "/apis/coordination.k8s.io/v1/namespaces/${settings.lease_namespace}/leases/${settings.lease_name}"
+    let now: str = micro_time(std.time.format_rfc3339(std.sys.Clock.wall()))
+    let reply: Reply = get(cluster, path)?
+    if reply.status == 404 {
+        let body: str = lease_json(settings, now, .None)
+        let created: Reply = post(cluster, "/apis/coordination.k8s.io/v1/namespaces/${settings.lease_namespace}/leases", body)?
+        if created.status == 201 || created.status == 200 { return true }
+        if created.status == 409 { return false }
+        fail Error { message: "create lease status ${created.status}", status: created.status }
+    }
+    if reply.status != 200 {
+        fail Error { message: "get lease status ${reply.status}", status: reply.status }
+    }
+    let root: std.json.Value = parse_json(reply.body)?
+    let holder: str = lease_holder(root)
+    let expired: bool = lease_expired(root, settings.lease_secs)
+    if !expired && holder != settings.holder && !holder.is_empty() {
+        return false
+    }
+    let rv: Option<str> = lease_rv(root)
+    let body: str = lease_json(settings, now, rv)
+    let updated: Reply = put(cluster, path, body)?
+    if updated.status == 200 { return true }
+    if updated.status == 409 { return false }
+    fail Error { message: "renew lease status ${updated.status}", status: updated.status }
+}
+
+priv fn lease_json(settings: Settings, now: str, rv: Option<str>) -> str {
+    let meta: str = if rv is .Some(v) {
+        "{\"name\":${std.json.encode(settings.lease_name)},\"namespace\":${std.json.encode(settings.lease_namespace)},\"resourceVersion\":${std.json.encode(v)}}"
+    } else {
+        "{\"name\":${std.json.encode(settings.lease_name)},\"namespace\":${std.json.encode(settings.lease_namespace)}}"
+    }
+    "{\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":$meta,\"spec\":{\"holderIdentity\":${std.json.encode(settings.holder)},\"leaseDurationSeconds\":${settings.lease_secs},\"acquireTime\":${std.json.encode(now)},\"renewTime\":${std.json.encode(now)}}}"
+}
+
+priv fn lease_holder(root: std.json.Value) -> str {
+    let .Some(spec) = root.get_view("spec") else { return "" }
+    json_str(spec, "holderIdentity") ?? ""
+}
+
+priv fn lease_rv(root: std.json.Value) -> Option<str> {
+    let .Some(meta) = root.get_view("metadata") else { return .None }
+    json_str(meta, "resourceVersion")
+}
+
+priv fn micro_time(raw: str) -> str {
+    let cut: u64 = raw.len()
+    let suffix: str = "Z"
+    if raw.ends_with("Z") {
+        cut = raw.len() - 1
+    } else if (try raw.find("+")).ok() is .Some(at) {
+        cut = at
+        suffix = raw[at..raw.len()].clone()
+    }
+    let body: str = raw[0..cut].clone()
+    if (try body.find(".")).ok() is .Some(dot) {
+        let head: str = body[0..dot].clone()
+        let frac: str = pad_micros(body[dot + 1..body.len()].clone())
+        return "$head.$frac$suffix"
+    }
+    "$body.000000$suffix"
+}
+
+priv fn pad_micros(frac: str) -> str {
+    let digits: str = ""
+    let i: u64 = 0
+    while i < frac.len() && digits.len() < 6 {
+        let ch: u8 = frac.byte(i)
+        if ch >= 48 && ch <= 57 { digits.push(frac[i..i + 1].clone()) }
+        i += 1
+    }
+    while digits.len() < 6 { digits.push("0") }
+    digits
+}
+
+priv fn lease_expired(root: std.json.Value, lease_secs: i64) -> bool needs { std.sys.Clock } {
+    let .Some(spec) = root.get_view("spec") else { return true }
+    let .Some(raw) = json_str(spec, "renewTime") else { return true }
+    let renewed: std.time.Timestamp = std.time.parse_rfc3339(raw) catch {
+        std.Malformed { .. } => return true,
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let elapsed: i64 = now.ns - renewed.ns
+    elapsed > lease_secs * 1_000_000_000
+}

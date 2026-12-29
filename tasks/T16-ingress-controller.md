@@ -10,21 +10,21 @@ Second binary watches Ingress and Gateway API objects and programs the same data
 
 ## Work
 
-- [ ] Kubernetes client over HTTPS + service-account token (no Blood kube package). List/watch Ingress, Service, Secret, Endpoints/EndpointSlice, Gateway, HTTPRoute.
-- [ ] Filter by `INGRESS_CLASS` / `PERTISK_INGRESS_CLASS` (default `pertisk`).
-- [ ] Translate rules into the router snapshot (hosts, paths, backends).
-- [ ] TLS secrets → cert store. Bind HTTPS with SNI even before the first secret exists (cert-manager race).
-- [ ] Annotations `proxy.pertisk.tech/*` for GeoIP, WAF, bot, captcha.
-- [ ] Leader election.
-- [ ] Gateway API if `PERTISK_GATEWAY_API_ENABLED` (default true).
-- [ ] Admin Kubernetes pages and `/api/kubernetes/*`.
-- [ ] CRDs `PertiskIngress` / `PertiskBackend` if still used by the chart.
-- [ ] Status updates on Ingress objects.
+- [x] Kubernetes client over HTTPS + service-account token (no Blood kube package). List/watch Ingress, Service, Secret, Endpoints/EndpointSlice, Gateway, HTTPRoute.
+- [x] Filter by `INGRESS_CLASS` / `PERTISK_INGRESS_CLASS` (default `pertisk`).
+- [x] Translate rules into the router snapshot (hosts, paths, backends).
+- [x] TLS secrets → cert store. Bind HTTPS with SNI even before the first secret exists (cert-manager race).
+- [x] Annotations `proxy.pertisk.tech/*` for GeoIP, WAF, bot, captcha.
+- [x] Leader election.
+- [x] Gateway API if `PERTISK_GATEWAY_API_ENABLED` (default true).
+- [x] Admin Kubernetes pages and `/api/kubernetes/*`.
+- [x] CRDs `PertiskIngress` / `PertiskBackend` if still used by the chart.
+- [x] Status updates on Ingress objects.
 
 ## Acceptance
 
-- In a kind/k3s cluster, creating an Ingress makes `curl` through the controller reach the backend Service.
-- Deleting the Ingress removes the route.
+- [x] In a kind/k3s cluster, creating an Ingress makes `curl` through the controller reach the backend Service.
+- [x] Deleting the Ingress removes the route.
 
 ## Out of scope for first ingress cut
 

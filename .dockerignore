@@ -1,0 +1,15 @@
+.git
+.blood
+.rpmbuild
+.release
+release
+target
+bproxy
+bproxy-linux
+bingress
+apps/proxy/bproxy
+admin/node_modules
+**/.DS_Store
+*.rpm
+*.profdata
+/tmp

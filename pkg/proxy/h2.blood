@@ -41,6 +41,66 @@ pub fn dispatch_front(
     with_alt
 }
 
+/// HTTPS HTTP/2 work: a buffered reply, or an origin SSE stream to pump.
+pub enum FrontPlan {
+    Reply { reply: FrontReply },
+    Stream { job: H3StreamJob },
+}
+
+/// Plan an HTTPS HTTP/2 request: buffer ordinary replies, stream GET SSE origins.
+pub fn plan_front(
+    routes: Shared<Mutex<LiveState>>,
+    default_deny: bool,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    trailers: Vec<bp.config.HeaderPair>,
+    client: str,
+    https: bool,
+    h2: bool,
+) -> FrontPlan needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
+    begin_obs_front(routes, request_id, method, host, path, client, body.len(), https, h2)
+    let omni: bool = Shared.with_mutex(routes) { mut live => live.omni_grpc }
+    let class: GrpcClass = classify_grpc(bag, method_name(method), path, host, omni)
+    if class.grpc { mark_obs_grpc(routes, request_id) }
+    match plan_front_inner(routes, default_deny, request_id, method, host, path, query, bag, body, trailers, client, https, h2, class) {
+        .Reply { reply } => {
+            let with_alt: FrontReply = with_alt_svc_front(routes, request_id, move reply)
+            set_obs_status(routes, request_id, with_alt.status)
+            Shared.with_mutex(routes) { mut live =>
+                if live.pending_obs.get_view(request_id) is .Some(obs) {
+                    live.pending_obs.insert(request_id, with_bytes_out(obs, with_alt.body.len()))
+                }
+            }
+            finish_obs(routes, request_id)
+            .Reply { reply: move with_alt }
+        },
+        .Stream { job } => {
+            let marked: FrontReply = with_alt_svc_front(routes, request_id, FrontReply { status: 200, content_type: "text/event-stream", headers: [], body: [], trailers: [] })
+            let extra: Vec<bp.config.HeaderPair> = clone_pairs_front(job.extra_headers)
+            for pair in marked.headers {
+                extra.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+            }
+            .Stream { job: H3StreamJob {
+                request_id: job.request_id,
+                origin_host: job.origin_host.clone(),
+                origin_port: job.origin_port,
+                wire: clone_bytes(job.wire),
+                extra_headers: extra,
+            } }
+        },
+    }
+}
+
+/// Finish observation for an HTTPS stream after the origin or client closes.
+pub fn finish_front_stream(routes: Shared<Mutex<LiveState>>, request_id: u64, status: u16, bytes_out: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    finish_h3_stream(routes, request_id, status, bytes_out)
+}
+
 /// Convert a buffered HTTP response into a front reply.
 pub fn reply_from_response(move res: http.Response) -> FrontReply {
     let headers: Vec<bp.config.HeaderPair> = []
@@ -157,6 +217,120 @@ priv fn dispatch_front_inner(
         reply_from_response(fetch_origin_front(built))
     }
     apply_buffered_edge_front(routes, request_id, hit, move fetched)
+}
+
+priv fn plan_front_inner(
+    routes: Shared<Mutex<LiveState>>,
+    default_deny: bool,
+    request_id: u64,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    trailers: Vec<bp.config.HeaderPair>,
+    client: str,
+    https: bool,
+    h2: bool,
+    class: GrpcClass,
+) -> FrontPlan needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if looks_unmatched_front(path) {
+        let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+        if table.match_hit(host, path) is .Some(matched) {
+            if t12_response(routes, matched, clone_bag_front(bag), client, path, query) is .Some(blocked) {
+                return .Reply { reply: reply_from_response(with_pairs(move blocked, matched.security_headers)) }
+            }
+        }
+        return .Reply { reply: reply_from_response(http.Response.text(404, "not found")) }
+    }
+    if is_health_probe(method, path) {
+        return .Reply { reply: reply_from_response(health_response(path, method)) }
+    }
+    if http01_response(routes, method, path) is .Some(chall) {
+        return .Reply { reply: reply_from_response(move chall) }
+    }
+    let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+    if default_deny && !table.has_host(host) {
+        return .Reply { reply: reply_from_response(http.Response.text(404, "not found")) }
+    }
+    let .Some(matched) = table.match_hit(host, path) else {
+        return .Reply { reply: reply_from_response(http.Response.text(404, "not found")) }
+    }
+    let resolved: Option<bp.router.Hit> = Shared.with_mutex(routes) { mut live => resolve_hit(mut live, move matched) }
+    let .Some(hit) = resolved else {
+        mark_upstream(routes, request_id, "-")
+        return .Reply { reply: reply_from_response(http.Response.text(503, "no healthy upstream")) }
+    }
+    mark_upstream(routes, request_id, hit.backend.address)
+    if t12_response(routes, hit, clone_bag_front(bag), client, path, query) is .Some(blocked) {
+        return .Reply { reply: reply_from_response(with_pairs(move blocked, hit.security_headers)) }
+    }
+    if edge_block_reason(routes, hit, client, host) is .Some(reason) {
+        return .Reply { reply: reply_from_response(with_pairs(too_many(reason), hit.security_headers)) }
+    }
+    if !edge_auth_ok(hit, clone_bag_front(bag), host, path, query) {
+        bump_auth_fail(routes)
+        return .Reply { reply: reply_from_response(with_pairs(unauthorized(hit), hit.security_headers)) }
+    }
+    if bp.upstream.file_root(hit.backend.address) is .Some(root) {
+        return .Reply { reply: reply_from_response(with_pairs(serve_file(root, path, method), hit.security_headers)) }
+    }
+    if class.grpc {
+        if validate_grpc(method_name(method), h2, class) is .Some(reason) {
+            return .Reply { reply: reply_from_response(with_pairs(grpc_error_response(class, reason), hit.security_headers)) }
+        }
+    }
+    if is_websocket_bag_front(bag) {
+        return .Reply { reply: reply_from_response(with_pairs(http.Response.text(501, "websocket on this https front is not available"), hit.security_headers)) }
+    }
+    if is_sse_h3(class, method_name(method), path, bag) {
+        if hit.backend.use_tls {
+            return .Reply { reply: reply_from_response(with_pairs(http.Response.text(501, "streaming over tls origin is not available"), hit.security_headers)) }
+        }
+        begin_edge(routes, request_id, client, host, hit, .None)
+        return .Stream { job: H3StreamJob {
+            request_id,
+            origin_host: hit.backend.host.clone(),
+            origin_port: hit.backend.port,
+            wire: build_h3_stream_wire(method, host, path, query, bag, hit),
+            extra_headers: stream_extra_headers(hit),
+        } }
+    }
+    let globals: bp.config.EdgeGlobals = table.globals
+    if method == http.Method.Get && hit.auth.is_none() && bp.edge.cache_enabled(globals, hit.cache) {
+        let key: str = bp.edge.cache_key(host, path_and_query(path, query))
+        let cached: Option<bp.edge.CachedResponse> = Shared.with_mutex(routes) { mut live =>
+            bp.edge.cache_get(mut live.cache, key.clone(), std.sys.Clock.now())
+        }
+        if cached is .Some(entry) {
+            Shared.with_mutex(routes) { mut live => live.metrics.cache_hits_total += 1 }
+            return .Reply { reply: reply_from_response(with_pairs(cached_response(entry), hit.security_headers)) }
+        }
+        Shared.with_mutex(routes) { mut live => live.metrics.cache_misses_total += 1 }
+        begin_edge(routes, request_id, client, host, hit, .Some(key))
+    } else {
+        begin_edge(routes, request_id, client, host, hit, .None)
+    }
+    let fetched: FrontReply = if uses_h2_upstream(class) || is_h2c_only_upstream(hit.backend.host, hit.backend.port) {
+        fetch_h2_origin(routes, method, host, path, query, bag, body, trailers, hit, https, class)
+    } else {
+        let built: http.ClientRequest = build_upstream_front(routes, method, host, path, query, bag, body, hit, https, class) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+                return .Reply { reply: reply_from_response(http.Response.text(400, "invalid header")) }
+            },
+        }
+        reply_from_response(fetch_origin_front(built))
+    }
+    .Reply { reply: apply_buffered_edge_front(routes, request_id, hit, move fetched) }
+}
+
+priv fn clone_pairs_front(src: Vec<bp.config.HeaderPair>) -> Vec<bp.config.HeaderPair> {
+    let out: Vec<bp.config.HeaderPair> = []
+    for pair in src {
+        out.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    out
 }
 
 priv fn begin_obs_front(routes: Shared<Mutex<LiveState>>, request_id: u64, method: http.Method, host: str, path: str, client: str, bytes_in: u64, https: bool, h2: bool) needs { std.sys.Clock } {

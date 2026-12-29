@@ -10,14 +10,14 @@ Transparently proxy gRPC, gRPC-Web, and Connect JSON the way the Rust proxy does
 
 ## Work
 
-- [ ] Classify requests by `Content-Type` (`application/grpc`, `application/grpc-web`) and Connect headers.
-- [ ] HTTP/2 downstream with streaming mode and trailers (`grpc-status`, `grpc-message`).
-- [ ] h2c upstream where the origin requires it.
-- [ ] gRPC-Web on HTTP/1.1.
-- [ ] Long-lived streams: do not apply short idle timeouts.
-- [ ] Cookie header merge behavior from the Rust module.
-- [ ] Omni-specific host rules only if still in production use; otherwise gate them behind config.
-- [ ] Metric `pertisk_grpc_requests_total`.
+- [x] Classify requests by `Content-Type` (`application/grpc`, `application/grpc-web`) and Connect headers.
+- [x] HTTP/2 downstream with streaming mode and trailers (`grpc-status`, `grpc-message`).
+- [x] h2c upstream where the origin requires it.
+- [x] gRPC-Web on HTTP/1.1.
+- [x] Long-lived streams: do not apply short idle timeouts.
+- [x] Cookie header merge behavior from the Rust module.
+- [x] Omni-specific host rules only if still in production use; otherwise gate them behind config.
+- [x] Metric `pertisk_grpc_requests_total`.
 
 ## Acceptance
 

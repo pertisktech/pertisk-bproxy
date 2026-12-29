@@ -38,7 +38,7 @@ Vite stays on `:5173` and proxies `/api`, `/live`, `/ready`, `/healthz`, and `/r
 
 ## Later APIs
 
-`/api/access-lists` and `/api/waf-policies` persist named GeoIP and WAF policies in the stored config JSON. `/api/dns-providers` stores DNS-01 credentials for ACME. `PUT /api/config` kicks Auto-SSL. Tunnel status is offline with no tunnels. `GET /api/live` streams `text/event-stream` snapshots for `channels=config,management,metrics,...` and keeps the connection open with a 15s heartbeat. Backup, SMTP, S3, and `/api/ws` return `501` `{ "error": "not available" }`. Those pages stay usable until T17 and T19. GeoIP, WAF, bot, and captcha notes: [security.md](security.md). ACME notes: [tls.md](tls.md).
+`/api/access-lists` and `/api/waf-policies` persist named GeoIP and WAF policies in the stored config JSON. `/api/dns-providers` stores DNS-01 credentials for ACME. `PUT /api/config` kicks Auto-SSL. `GET /api/tunnel/status` fetches `PERTISK_TUNNEL_STATUS_URL` (default `http://127.0.0.1:7700/status`) with a 3s timeout and returns the tunnel server JSON, or `502` `{ "error": "..." }` when that URL is down. `GET /api/live` streams `text/event-stream` snapshots for `channels=config,management,metrics,...` and keeps the connection open with a 15s heartbeat. Backup, SMTP, S3, and `/api/ws` return `501` `{ "error": "not available" }`. Those pages stay usable until T19. GeoIP, WAF, bot, and captcha notes: [security.md](security.md). ACME notes: [tls.md](tls.md). Tunnel notes: [tunnel.md](tunnel.md).
 
 ## Lab bcrypt
 

@@ -1,0 +1,62 @@
+namespace bp.k8s
+
+priv fn parse_json(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail Error { message: "invalid Kubernetes JSON" },
+    }
+}
+
+priv fn json_str(obj: view std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn json_u64(obj: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_i64() is .Some(n) {
+        if n < 0 { return .None }
+        return .Some(n.to_u64())
+    }
+    .None
+}
+
+priv fn json_bool_flag(raw: str) -> bool {
+    let v: str = std.text.ascii_lower_str(raw.trim())
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+priv fn meta_name(item: view std.json.Value) -> str {
+    let .Some(meta) = item.get_view("metadata") else { return "" }
+    json_str(meta, "name") ?? ""
+}
+
+priv fn meta_ns(item: view std.json.Value) -> str {
+    let .Some(meta) = item.get_view("metadata") else { return "default" }
+    json_str(meta, "namespace") ?? "default"
+}
+
+priv fn meta_created(item: view std.json.Value) -> Option<str> {
+    let .Some(meta) = item.get_view("metadata") else { return .None }
+    json_str(meta, "creationTimestamp")
+}
+
+priv fn annotation(item: view std.json.Value, key: str) -> Option<str> {
+    let .Some(meta) = item.get_view("metadata") else { return .None }
+    let .Some(ann) = meta.get_view("annotations") else { return .None }
+    json_str(ann, key)
+}
+
+priv fn list_items(move root: std.json.Value) -> std.json.Value {
+    root
+}
+
+priv fn items_len(root: view std.json.Value) -> u64 {
+    let .Some(items) = root.get_view("items") else { return 0 }
+    if items.is_array() { items.len() } else { 0 }
+}
+
+priv fn item_at(root: view std.json.Value, i: u64) -> Option<view std.json.Value> {
+    let .Some(items) = root.get_view("items") else { return .None }
+    items.at_view(i)
+}

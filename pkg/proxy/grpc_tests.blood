@@ -95,3 +95,9 @@ test "native grpc requires http2 post" {
     assert validate_grpc("POST", false, class).is_some()
     assert validate_grpc("POST", true, class).is_none()
 }
+
+test "grpc-web unary is allowed on http1" {
+    let class: GrpcClass = GrpcClass { grpc: true, grpc_web: true, connect: false }
+    assert validate_grpc("POST", false, class).is_none()
+    assert !uses_h2_upstream(class)
+}

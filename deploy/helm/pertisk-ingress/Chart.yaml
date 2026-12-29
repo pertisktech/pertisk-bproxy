@@ -1,0 +1,16 @@
+apiVersion: v2
+name: pertisk-ingress
+description: Pertisk BProxy Ingress Controller - Kubernetes Ingress with TLS from Secrets, HTTP/1.1, and HTTP/2. Management API is viewer-only.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - ingress
+  - proxy
+  - tls
+home: https://github.com/pertisktech/pertisk-bproxy
+sources:
+  - https://github.com/pertisktech/pertisk-bproxy
+maintainers:
+  - name: Pertisk Tech
+    url: https://github.com/pertisktech

@@ -1,0 +1,49 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  blood:
+    name: blood test, lint, image build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26
+        run: |
+          set -euo pipefail
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: blood test
+        run: blood test
+
+      - name: blood lint
+        run: blood lint
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build admin UI
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Build admin dist
+        run: |
+          cd admin && pnpm install --frozen-lockfile && pnpm run build
+          test -f admin/dist/index.html
+
+      - name: Build ingress image
+        run: docker build -f docker/Dockerfile.ingress -t pertisk-ingress:ci .
+
+      - name: Build proxy image
+        run: docker build -f docker/Dockerfile.proxy -t pertisk-bproxy:ci .

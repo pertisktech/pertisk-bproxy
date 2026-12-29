@@ -1,0 +1,294 @@
+namespace bp.admin
+
+priv const TUNNEL_TIMEOUT_MS: u64 = 3_000
+priv const TUNNEL_BODY_LIMIT: u64 = 1_048_576
+priv const DEFAULT_TUNNEL_STATUS_URL: str = "http://127.0.0.1:7700/status"
+
+/// Loopback HTTP URL for the tunnel server status JSON.
+priv struct TunnelUrl {
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+priv struct TunnelError {
+    pub message: str,
+}
+
+/// Status URL from process env, or the tunnel server default.
+priv fn tunnel_status_url(state: State) -> str {
+    let raw: str = state.tunnel_status_url.trim().clone()
+    if raw.is_empty() { DEFAULT_TUNNEL_STATUS_URL } else { raw }
+}
+
+/// Fetch and re-encode the tunnel server status JSON.
+priv fn fetch_tunnel_status(state: State) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { TunnelError } {
+    let url: str = tunnel_status_url(state)
+    let parsed: TunnelUrl = parse_http_url(url)?
+    let reply: TunnelReply = http_get(parsed, url, TUNNEL_TIMEOUT_MS)?
+    if reply.status < 200 || reply.status >= 300 {
+        fail TunnelError { message: "tunnel status at $url returned HTTP ${reply.status}" }
+    }
+    let root: std.json.Value = std.json.Value.parse(reply.body) catch {
+        std.json.Bad { .. } => fail TunnelError { message: "invalid tunnel status JSON" },
+    }
+    std.json.Value.encode(root)
+}
+
+/// Authenticated GET that proxies tunnel server status, matching the Rust 502 shape.
+priv fn handle_tunnel_status(state: State) -> http.Response needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } {
+    let body: str = fetch_tunnel_status(state) catch {
+        TunnelError { message } => return json_error(502, message),
+    }
+    json_raw(200, body)
+}
+
+/// Live `tunnel` channel snapshot. Unreachable status stays valid JSON for EventSource.
+priv fn live_tunnel_json(state: State) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } {
+    fetch_tunnel_status(state) catch {
+        TunnelError { .. } => "{\"online\":false,\"tunnels\":[]}",
+    }
+}
+
+priv struct TunnelReply {
+    pub status: u16,
+    pub body: str,
+}
+
+priv fn parse_http_url(url: str) -> TunnelUrl fails { TunnelError } {
+    let raw: str = url.trim().clone()
+    if raw.starts_with("https://") {
+        fail TunnelError { message: "tunnel status URL must be http:// (got $raw)" }
+    }
+    if !raw.starts_with("http://") {
+        fail TunnelError { message: "tunnel status URL must be http:// (got $raw)" }
+    }
+    let rest: str = raw[7..raw.len()].clone()
+    if rest.is_empty() { fail TunnelError { message: "tunnel status URL is missing a host" } }
+    let path_at: u64 = rest.len()
+    if (try rest.find("/")).ok() is .Some(at) { path_at = at }
+    let hostport: str = rest[0..path_at].clone()
+    let path: str = if path_at < rest.len() { rest[path_at..rest.len()].clone() } else { "/" }
+    if hostport.is_empty() { fail TunnelError { message: "tunnel status URL is missing a host" } }
+    split_host_port(hostport, path)?
+}
+
+priv fn split_host_port(hostport: str, path: str) -> TunnelUrl fails { TunnelError } {
+    if hostport.starts_with("[") {
+        let .Some(close) = (try hostport.find("]")).ok() else {
+            fail TunnelError { message: "tunnel status URL has a bad IPv6 host" }
+        }
+        let host: str = hostport[1..close].clone()
+        if host.is_empty() { fail TunnelError { message: "tunnel status URL is missing a host" } }
+        let mut_port: u16 = 80
+        if close + 1 < hostport.len() {
+            if hostport.byte(close + 1) != 58 {
+                fail TunnelError { message: "tunnel status URL has a bad IPv6 host" }
+            }
+            mut_port = std.num.parse_u16(hostport[close + 2..hostport.len()].clone()) ?? fail TunnelError { message: "tunnel status URL has a bad port" }
+        }
+        return TunnelUrl { host, port: mut_port, path: path.clone() }
+    }
+    if (try hostport.find(":")).ok() is .Some(at) {
+        let host: str = hostport[0..at].clone()
+        if host.is_empty() { fail TunnelError { message: "tunnel status URL is missing a host" } }
+        let port: u16 = std.num.parse_u16(hostport[at + 1..hostport.len()].clone()) ?? fail TunnelError { message: "tunnel status URL has a bad port" }
+        return TunnelUrl { host, port, path: path.clone() }
+    }
+    TunnelUrl { host: hostport.clone(), port: 80, path: path.clone() }
+}
+
+priv fn http_get(url: TunnelUrl, raw: str, timeout_ms: u64) -> TunnelReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { TunnelError } {
+    let addr: std.sys.SocketAddr = resolve_host(url.host, url.port, raw)?
+    let timeout: std.os.Timespec = std.os.Timespec {
+        sec: (timeout_ms / 1_000).to_i64(),
+        nsec: ((timeout_ms % 1_000) * 1_000_000).to_i64(),
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { kind, path: _ } => fail TunnelError { message: "tunnel status unreachable ($raw): $kind. Is pertisk-tunnel-server running?" },
+    }
+    let sock: http.Socket = http.Socket.from_fd(move fd) catch {
+        std.sys.IoError { kind, path: _ } => fail TunnelError { message: "tunnel status unreachable ($raw): $kind. Is pertisk-tunnel-server running?" },
+    }
+    let reply: TunnelReply = exchange_get(mut sock, url, raw, timeout_ms) catch {
+        err => {
+            http.Socket.close(move sock)
+            fail err
+        },
+    }
+    http.Socket.close(move sock)
+    reply
+}
+
+priv fn resolve_host(host: str, port: u16, raw: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { TunnelError } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) {
+        return addr
+    }
+    let ips: Vec<str> = std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => {
+            fail TunnelError { message: "tunnel status unreachable ($raw): resolve $host failed. Is pertisk-tunnel-server running?" }
+        },
+    }
+    if ips.is_empty() {
+        fail TunnelError { message: "tunnel status unreachable ($raw): resolve $host returned no addresses. Is pertisk-tunnel-server running?" }
+    }
+    let .Some(ip) = ips.get_cloned(0) else {
+        fail TunnelError { message: "tunnel status unreachable ($raw): resolve $host returned no addresses. Is pertisk-tunnel-server running?" }
+    }
+    std.sys.SocketAddr.parse_ip(ip, port) catch {
+        std.Malformed { .. } => fail TunnelError { message: "tunnel status unreachable ($raw): bad address $ip. Is pertisk-tunnel-server running?" },
+    }
+}
+
+priv fn exchange_get(mut sock: http.Socket, url: TunnelUrl, raw: str, timeout_ms: u64) -> TunnelReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { TunnelError } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let host_hdr: str = host_header(url)
+    let req: str = "GET ${url.path} HTTP/1.1\r\nHost: $host_hdr\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    http.Socket.write_all(mut sock, std.bytes.of_str(req), deadline) catch {
+        std.sys.IoError { kind, path: _ } => fail TunnelError { message: "tunnel status unreachable ($raw): $kind. Is pertisk-tunnel-server running?" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail TunnelError { message: "tunnel status write failed" },
+    }
+    let status_line: str = read_line(mut sock, deadline, raw)?
+    let status: u16 = parse_status(status_line)?
+    let headers: Map<str, str> = read_headers(mut sock, deadline, raw)?
+    let bytes: Vec<u8> = read_body(mut sock, headers, deadline, raw)?
+    let body: str = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => fail TunnelError { message: "invalid tunnel status JSON: body is not UTF-8" },
+    }
+    TunnelReply { status, body }
+}
+
+priv fn host_header(url: TunnelUrl) -> str {
+    if url.host.contains(":") {
+        return "[${url.host}]:${url.port}"
+    }
+    "${url.host}:${url.port}"
+}
+
+priv fn read_line(mut sock: http.Socket, deadline: u64, raw: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { TunnelError } {
+    let line: Option<str> = http.Socket.read_line_str(mut sock, 16_384, deadline) catch {
+        std.sys.IoError { kind, path: _ } => fail TunnelError { message: "tunnel status unreachable ($raw): $kind. Is pertisk-tunnel-server running?" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail TunnelError { message: "tunnel status read failed" },
+        std.io.TooLong { .. } => fail TunnelError { message: "tunnel status header line too long" },
+        std.Malformed { .. } => fail TunnelError { message: "tunnel status header is not UTF-8" },
+    }
+    line ?? fail TunnelError { message: "tunnel status closed before headers" }
+}
+
+priv fn parse_status(line: str) -> u16 fails { TunnelError } {
+    let parts: Vec<str> = line.trim().split(" ")
+    if parts.len() < 2 { fail TunnelError { message: "bad tunnel status line" } }
+    let .Some(code) = parts.get_view(1) else { fail TunnelError { message: "bad tunnel status line" } }
+    std.num.parse_u16(code) ?? fail TunnelError { message: "bad tunnel status code" }
+}
+
+priv fn read_headers(mut sock: http.Socket, deadline: u64, raw: str) -> Map<str, str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { TunnelError } {
+    let headers: Map<str, str> = Map.new()
+    loop {
+        let line: str = read_line(mut sock, deadline, raw)?
+        let trimmed: str = line.trim().clone()
+        if trimmed.is_empty() { break }
+        if (try trimmed.find(":")).ok() is .Some(at) {
+            let name: str = std.text.ascii_lower_str(trimmed[0..at].trim())
+            let value: str = trimmed[at + 1..trimmed.len()].trim().clone()
+            headers.insert(name, value)
+        }
+    }
+    headers
+}
+
+priv fn read_body(mut sock: http.Socket, headers: Map<str, str>, deadline: u64, raw: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { TunnelError } {
+    if headers.get_cloned("transfer-encoding") is .Some(enc) {
+        if std.text.ascii_lower_str(enc).contains("chunked") {
+            return read_chunked(mut sock, deadline, raw)?
+        }
+    }
+    if headers.get_cloned("content-length") is .Some(len_raw) {
+        let n: u64 = std.num.parse_u64(len_raw.trim().clone()) ?? 0
+        return read_exact(mut sock, n, deadline, raw)?
+    }
+    read_until_close(mut sock, deadline, raw)?
+}
+
+priv fn read_exact(mut sock: http.Socket, n: u64, deadline: u64, raw: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { TunnelError } {
+    if n > TUNNEL_BODY_LIMIT { fail TunnelError { message: "tunnel status body too large" } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out.len() < n {
+        let want: u64 = n - out.len()
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = http.Socket.read(mut sock, mut chunk, want, deadline) catch {
+            std.sys.IoError { kind, path: _ } => fail TunnelError { message: "tunnel status unreachable ($raw): $kind. Is pertisk-tunnel-server running?" },
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail TunnelError { message: "tunnel status read failed" },
+        }
+        if got == 0 { fail TunnelError { message: "tunnel status body truncated" } }
+        out.push_bytes(chunk.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_until_close(mut sock: http.Socket, deadline: u64, raw: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { TunnelError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = http.Socket.read(mut sock, mut chunk, 8_192, deadline) catch {
+            std.sys.IoError { kind, path: _ } => {
+                if out.len() > 0 { break }
+                fail TunnelError { message: "tunnel status unreachable ($raw): $kind. Is pertisk-tunnel-server running?" }
+            },
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+                if out.len() > 0 { break }
+                fail TunnelError { message: "tunnel status read failed" }
+            },
+        }
+        if got == 0 { break }
+        if out.len() + got > TUNNEL_BODY_LIMIT { fail TunnelError { message: "tunnel status body too large" } }
+        out.push_bytes(chunk.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_chunked(mut sock: http.Socket, deadline: u64, raw: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { TunnelError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let line: str = read_line(mut sock, deadline, raw)?
+        let hex: str = chunk_size_text(line)
+        let size: u64 = parse_hex(hex)?
+        if size == 0 {
+            loop {
+                let trailer: str = read_line(mut sock, deadline, raw)?
+                if trailer.trim().is_empty() { break }
+            }
+            break
+        }
+        if out.len() + size > TUNNEL_BODY_LIMIT { fail TunnelError { message: "tunnel status body too large" } }
+        let part: Vec<u8> = read_exact(mut sock, size, deadline, raw)?
+        out.push_bytes(part.view_of())
+        let crlf: Vec<u8> = read_exact(mut sock, 2, deadline, raw)?
+        if crlf.len() != 2 { fail TunnelError { message: "bad tunnel status chunk terminator" } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn chunk_size_text(line: str) -> str {
+    let trimmed: str = line.trim().clone()
+    if (try trimmed.find(";")).ok() is .Some(at) { return trimmed[0..at].trim().clone() }
+    trimmed
+}
+
+priv fn parse_hex(raw: str) -> u64 fails { TunnelError } {
+    let s: str = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { fail TunnelError { message: "empty tunnel status chunk size" } }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else {
+            fail TunnelError { message: "bad tunnel status chunk size" }
+        }
+        n = n * 16 + d
+    }
+    n
+}

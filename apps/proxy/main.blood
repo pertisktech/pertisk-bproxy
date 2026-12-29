@@ -508,7 +508,7 @@ priv fn serve_management(
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     state: bp.admin.State,
     drain: u64,
-) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns } {
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("management nonblocking failed on $path: $kind")
@@ -586,7 +586,7 @@ priv fn run_data_plane(
     db_path: str,
     want_metrics: bool,
     metrics_addr: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, quic.Native } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, quic.Native } {
     let served: u8 = 0
     let https_loop: bool = want_tls || wait_https
     let want_h3: bool = enable_h3() && https_loop
@@ -807,7 +807,7 @@ priv fn serve_https_reload(
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup } {
     let http_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
@@ -855,6 +855,9 @@ priv fn serve_https_reload(
                         deny,
                         https,
                         drain,
+                        clone_tls_entries(entries),
+                        cert_path.clone(),
+                        key_path.clone(),
                         db_path,
                         move tls_server,
                     )
@@ -882,110 +885,77 @@ priv fn serve_https_once(
     deny: bool,
     https: u16,
     drain: u64,
+    entries: Vec<bp.config.TlsEntry>,
+    cert_path: Option<str>,
+    key_path: Option<str>,
     db_path: str,
     move tls_server: tls.TlsServer,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, http.HostLookup } {
+    let _https: u16 = https
+    let _drain: u64 = drain
     let https_listen: str = listen_https_addr()
-    let https_fd: std.os.Fd = bind_listen(https_listen) catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("https bind failed on $path: $kind")
-            tls.TlsServer.close(move tls_server)
-            Shared.release_mutex(move routes)
-            std.sync.Sink.release(move sink)
-            std.sys.Clock.sleep(std.time.seconds(1))
-            return 0
-        },
-    }
-    std.sys.Net.set_nonblocking(https_fd, true) catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("https nonblocking failed on $path: $kind")
-            std.sys.Net.close_quiet(move https_fd)
-            tls.TlsServer.close(move tls_server)
-            Shared.release_mutex(move routes)
-            std.sync.Sink.release(move sink)
-            return 1
-        },
-    }
-    let https_bind_port: u16 = std.sys.Net.local_port(https_fd) catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("https local port failed on $path: $kind")
-            std.sys.Net.close_quiet(move https_fd)
-            tls.TlsServer.close(move tls_server)
-            Shared.release_mutex(move routes)
-            std.sync.Sink.release(move sink)
-            return 1
-        },
-    }
-    let (bound, handle) = http.BoundServer.from_listener(
-        move https_fd,
-        http.BoundAddr.Tcp { addr: 0, port: https_bind_port },
-        server_config(https_bind_port, drain),
-    )
-    std.sys.Stdio.write_out("listening tls on $https_listen alpn=http/1.1 tls=1.3\n") catch {
-        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tls listen log failed on $path: $kind"),
-    }
     let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
+    let identities: Shared<Mutex<tls.TlsServer>> = Shared.new_mutex(move tls_server)
     let watch_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
-    let watch_handle: http.ServerHandle = handle.share()
-    let https_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
-    let https_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
-    let https_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
+    let watch_identities: Shared<Mutex<tls.TlsServer>> = identities.share()
     let served: u8 = 0
     scope {
         let watcher = fork {
-            watch_https_generation(watch_routes.share(), watch_handle.share(), db_path.clone(), seen)
+            watch_https_generation(watch_routes.share(), watch_identities.share(), entries, cert_path, key_path, db_path.clone(), seen)
         }
-        try {
-            provide {
-                bp.proxy.Engine(move https_routes, https_sink, deny, false, https, true),
-                bp.proxy.Reloader(move https_reload),
-                http.SseHub.None,
-                http.WorkerLane.None,
-                http.PipeLane.Live(pipe_config()),
-                http.DnsLookup,
-            } {
-                http.BoundServer.run_tls(move bound, move tls_server)?
-            }
-        } catch {
-            std.sys.IoError { path: io_path, kind } => {
-                std.sys.Stdio.eprintln("https io error on $io_path: $kind")
-                served = 1
-            },
-            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                log_route_conflict()
-                served = 1
-            },
-        }
-        http.ServerHandle.shutdown(handle)
+        served = bp.h2front.serve_once(routes.share(), https_listen, identities.share(), deny)
         match std.tasks.Task.join(move watcher) {
             .Ok(_) => {},
             .Err(_) => {},
         }
-        http.ServerHandle.release(move handle)
-        http.ServerHandle.release(move watch_handle)
-        std.sync.Sink.release(move https_sink)
     }
+    match Shared.try_unwrap_mutex(move identities) {
+        .Ok(server) => tls.TlsServer.close(move server),
+        .Err(left) => Shared.release_mutex_with(move left) { move server => tls.TlsServer.close(move server) },
+    }
+    Shared.release_mutex_with(move watch_identities) { move server => tls.TlsServer.close(move server) }
     Shared.release_mutex(move watch_routes)
     Shared.release_mutex(move routes)
     std.sync.Sink.release(move sink)
     served
 }
 
-priv fn watch_https_generation(move routes: Shared<Mutex<bp.proxy.LiveState>>, move handle: http.ServerHandle, db_path: str, seen: u64) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn watch_https_generation(
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    move identities: Shared<Mutex<tls.TlsServer>>,
+    entries: Vec<bp.config.TlsEntry>,
+    cert_path: Option<str>,
+    key_path: Option<str>,
+    db_path: str,
+    seen: u64,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let running: bool = true
+    let current: u64 = seen
     while running {
         maybe_auto_ssl(db_path, routes.share())
         let snap: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.stop, live.tls_generation) }
-        if snap.0 || snap.1 != seen {
-            http.ServerHandle.shutdown(handle)
-            Shared.release_mutex(move routes)
-            http.ServerHandle.release(move handle)
-            return 0
+        if snap.0 {
+            running = false
+            continue
+        }
+        if snap.1 != current {
+            match (try load_https(entries, cert_path, key_path, db_path)) {
+                .Err(bp.tlsfront.LoadError { message }) => {
+                    std.sys.Stdio.eprintln("tls: reload skipped ($message)")
+                },
+                .Ok(server) => {
+                    bp.h2front.replace_identities(identities.share(), move server)
+                    current = snap.1
+                    std.sys.Stdio.write_out("reloaded tls identities generation=${current}\n") catch {
+                        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tls reload log failed on $path: $kind"),
+                    }
+                },
+            }
         }
         std.sys.Clock.sleep(std.time.seconds(1))
     }
+    Shared.release_mutex_with(move identities) { move server => tls.TlsServer.close(move server) }
     Shared.release_mutex(move routes)
-    http.ServerHandle.release(move handle)
     0
 }
 

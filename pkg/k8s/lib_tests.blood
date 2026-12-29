@@ -3,3 +3,81 @@ namespace bp.k8s
 test "k8s package loads" {
     assert ready()
 }
+
+test "default ingress class is pertisk" {
+    provide { std.sys.Host } {
+        assert ingress_class() == "pertisk" || !(std.sys.Env.var("PERTISK_INGRESS_CLASS") is .None && std.sys.Env.var("INGRESS_CLASS") is .None)
+    }
+}
+
+test "translates a matching Ingress into a site and cluster DNS backend" {
+    let json: str = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"apps\"},\"spec\":{\"ingressClassName\":\"pertisk\",\"rules\":[{\"host\":\"app.example.com\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"web\",\"port\":{\"number\":80}}}}]}}]}}]}"
+    let snap: Snapshot = translate_ingress_list(json, "pertisk")?
+    assert snap.ingresses == 1
+    assert snap.sites == 1
+    assert snap.json.contains("app.example.com")
+    assert snap.json.contains("web.apps.svc.cluster.local:80")
+}
+
+test "skips Ingress objects from another class" {
+    let json: str = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"apps\"},\"spec\":{\"ingressClassName\":\"nginx\",\"rules\":[{\"host\":\"app.example.com\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"web\",\"port\":{\"number\":80}}}}]}}]}}]}"
+    let snap: Snapshot = translate_ingress_list(json, "pertisk")?
+    assert snap.ingresses == 0
+    assert snap.sites == 0
+}
+
+test "keeps Ingress objects with no class name" {
+    let json: str = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"apps\"},\"spec\":{\"rules\":[{\"host\":\"plain.example.com\",\"http\":{\"paths\":[{\"path\":\"/api\",\"pathType\":\"Exact\",\"backend\":{\"service\":{\"name\":\"api\",\"port\":{\"number\":8080}}}}]}}]}}]}"
+    let snap: Snapshot = translate_ingress_list(json, "pertisk")?
+    assert snap.sites == 1
+    assert snap.json.contains("plain.example.com")
+    assert snap.json.contains("\"path_type\":\"exact\"")
+}
+
+test "maps GeoIP and WAF annotations onto the site" {
+    let json: str = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"apps\",\"annotations\":{\"proxy.pertisk.tech/geoip-enabled\":\"true\",\"proxy.pertisk.tech/geoip-deny-countries\":\"CN,RU\",\"proxy.pertisk.tech/waf-enabled\":\"true\"}},\"spec\":{\"ingressClassName\":\"pertisk\",\"rules\":[{\"host\":\"secure.example.com\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"web\",\"port\":{\"number\":80}}}}]}}]}}]}"
+    let snap: Snapshot = translate_ingress_list(json, "pertisk")?
+    assert snap.json.contains("\"enabled\":true")
+    assert snap.json.contains("CN")
+    assert snap.json.contains("use_builtin_rules\":true")
+}
+
+test "collects TLS secret hosts from an Ingress" {
+    let json: str = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"apps\"},\"spec\":{\"ingressClassName\":\"pertisk\",\"tls\":[{\"secretName\":\"web-tls\",\"hosts\":[\"app.example.com\"]}],\"rules\":[{\"host\":\"app.example.com\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"web\",\"port\":{\"number\":80}}}}]}}]}}]}"
+    let refs: Vec<(str, str, Vec<str>)> = ingress_tls_refs(json, "pertisk")?
+    assert refs.len() == 1
+    let .Some(first) = refs.get_cloned(0) else {
+        assert false
+        return
+    }
+    assert first.0 == "apps"
+    assert first.1 == "web-tls"
+}
+
+test "decodes a TLS secret PEM" {
+    let cert: str = std.enc.base64_str(std.bytes.of_str("CERTPEM"), .Standard)
+    let key: str = std.enc.base64_str(std.bytes.of_str("KEYPEM"), .Standard)
+    let json: str = "{\"data\":{\"tls.crt\":${std.json.encode(cert)},\"tls.key\":${std.json.encode(key)}}}"
+    let .Some(pair) = secret_pem(json) else {
+        assert false
+        return
+    }
+    assert pair.0 == "CERTPEM"
+    assert pair.1 == "KEYPEM"
+}
+
+test "service DNS helper" {
+    assert service_dns("web", "apps", 80) == "web.apps.svc.cluster.local:80"
+}
+
+test "empty ingress list yields empty snapshot arrays" {
+    let snap: Snapshot = translate_ingress_list("{\"items\":[]}", "pertisk")?
+    assert snap.sites == 0
+    assert snap.json == "{\"sites\":[],\"backends\":[]}"
+}
+
+test "lease timestamps use six-digit MicroTime fractions" {
+    assert micro_time("2026-12-29T07:00:00Z") == "2026-12-29T07:00:00.000000Z"
+    assert micro_time("2026-12-29T07:00:00.123Z") == "2026-12-29T07:00:00.123000Z"
+    assert micro_time("2026-12-29T07:00:00.123456789Z") == "2026-12-29T07:00:00.123456Z"
+}

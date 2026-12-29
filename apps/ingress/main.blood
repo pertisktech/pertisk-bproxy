@@ -1,0 +1,496 @@
+namespace bingress
+
+/// Shared TLS identities programmed from Kubernetes Secrets.
+pub struct CertState {
+    pub pems: Vec<bp.tlsfront.PemBundle> = [],
+    pub fingerprint: str = "",
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            std.sys.Stdio.write_out("pertisk-bproxy-ingress\n")?
+            run_ingress()?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("ingress io error on $path: $kind")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("ingress malformed input")
+                1
+            },
+            bp.k8s.Error { message, status: _ } => {
+                std.sys.Stdio.eprintln("ingress: $message")
+                1
+            },
+            bp.tlsfront.LoadError { message } => {
+                std.sys.Stdio.eprintln("ingress tls: $message")
+                1
+            },
+        }
+    }
+}
+
+fn run_ingress() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, bp.k8s.Error, bp.tlsfront.LoadError } {
+    let cluster: bp.k8s.Cluster = bp.k8s.load_cluster()?
+    let settings: bp.k8s.Settings = bp.k8s.settings()
+    let listen: str = env_or("LISTEN_HTTP", env_or("PERTISK_HTTP_ADDR", "0.0.0.0:8080"))
+    let https_listen: str = env_or("LISTEN_HTTPS", env_or("PERTISK_HTTPS_ADDR", "0.0.0.0:8443"))
+    let deny: bool = env_flag("PERTISK_DEFAULT_DENY", true)
+    let drain: u64 = drain_ms()
+    let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+    live.security = bp.security.Runtime.load()
+    let dummy: bp.tlsfront.PemBundle = load_dummy()?
+    let listener: std.os.Fd = bind_listen(listen)?
+    let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+    let certs: Shared<Mutex<CertState>> = Shared.new_mutex(CertState {})
+    let jobs: std.sync.Channel<bp.proxy.SpliceJob> = std.sync.Channel.new(0)
+    let sink: std.sync.Sink<bp.proxy.SpliceJob> = jobs.sink()
+    bp.log.info("starting ingress class=${settings.ingress_class} listen=$listen https=$https_listen")
+    provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(client_cfg()) } {
+        scope {
+            let splicer = fork { bp.proxy.run_splicer(jobs) }
+            let http_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+            let http_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+            let http_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
+            let http_raw: i32 = std.os.into_raw(move listener)
+            let http_task = fork {
+                serve_http(http_raw, http_routes.share(), http_reload.share(), http_sink.share(), deny, drain)
+            }
+            let https_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+            let https_certs: Shared<Mutex<CertState>> = certs.share()
+            let https_addr: str = https_listen.clone()
+            let https_deny: bool = deny
+            let https_task = fork {
+                serve_https(https_routes.share(), https_certs.share(), https_addr, https_deny, clone_pem(dummy))
+            }
+            let mgmt_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+            let mgmt_addr: str = env_or("PERTISK_MANAGEMENT_ADDR", "0.0.0.0:9080")
+            let store_path: str = std.sys.Env.var("PERTISK_DB_PATH") ?? bp.admin.default_db_path()
+            let mgmt_state: bp.admin.State = bp.admin.State.from_env(store_path, mgmt_addr.clone(), listen.clone(), https_listen.clone(), "0.0.0.0:9990", "", std.sys.Clock.now())
+            let mgmt_task = fork {
+                serve_management(mgmt_routes.share(), mgmt_state, mgmt_addr, drain)
+            }
+            controller_loop(routes.share(), certs.share(), cluster, settings)
+            Shared.with_mutex(routes) { mut state => bp.proxy.request_stop(mut state) }
+            match std.tasks.Task.join(move http_task) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            match std.tasks.Task.join(move https_task) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            match std.tasks.Task.join(move mgmt_task) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            match std.tasks.Task.join(move splicer) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            std.sync.Channel.close(jobs)
+            Shared.release_mutex(move http_routes)
+            Shared.release_mutex(move http_reload)
+            std.sync.Sink.release(move http_sink)
+            Shared.release_mutex(move https_routes)
+            Shared.release_mutex(move https_certs)
+            Shared.release_mutex(move mgmt_routes)
+        }
+    }
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move certs)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move jobs)
+    0
+}
+
+priv fn controller_loop(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, cluster: bp.k8s.Cluster, settings: bp.k8s.Settings) needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+    let running: bool = true
+    while running {
+        if (Shared.with_mutex(routes) { mut live => live.stop }) {
+            running = false
+            continue
+        }
+        let leader: bool = bp.k8s.elect(cluster, settings)
+        match (try bp.k8s.reconcile(cluster, settings)) {
+            .Err(bp.k8s.Error { message, status: _ }) => {
+                std.sys.Stdio.eprintln("reconcile: $message")
+            },
+            .Ok(snap) => {
+                apply_snap(routes.share(), certs.share(), snap, leader, cluster, settings)
+            },
+        }
+        if !bp.k8s.wait_for_change(cluster, settings) {
+            std.sys.Clock.sleep(std.time.seconds(2))
+        }
+    }
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move certs)
+}
+
+priv fn apply_snap(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, snap: bp.k8s.Snapshot, leader: bool, cluster: bp.k8s.Cluster, settings: bp.k8s.Settings) needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let applied: Result<u64, str> = Shared.with_mutex(routes) { mut live =>
+        try {
+            .Ok(bp.proxy.apply_snapshot(mut live, snap.json.clone())?)
+        } catch {
+            bp.config.LoadError { message } => .Err(message),
+            bp.router.BuildError { message } => .Err(message),
+        }
+    }
+    match applied {
+        .Err(message) => std.sys.Stdio.eprintln("apply skipped: $message"),
+        .Ok(count) => {
+            std.sys.Stdio.write_out("ingress routes=$count sites=${snap.sites}\n") catch {
+                std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("ingress log failed on $path: $kind"),
+            }
+        },
+    }
+    let fp: str = pem_fingerprint(snap.pems)
+    let changed: bool = Shared.with_mutex(certs) { mut state =>
+        if state.fingerprint == fp {
+            false
+        } else {
+            state.pems = clone_pems(snap.pems)
+            state.fingerprint = fp.clone()
+            true
+        }
+    }
+    if changed {
+        Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
+    }
+    if leader {
+        let path: str = bp.k8s.list_path("/apis/networking.k8s.io/v1/ingresses", settings.watch_namespace)
+        let list_json: str = bp.k8s.get_list(cluster, path) catch {
+            bp.k8s.Error { .. } => "",
+        }
+        if !list_json.is_empty() {
+            bp.k8s.patch_ingress_status(cluster, settings, list_json)
+        }
+        bp.k8s.patch_gateway_classes(cluster, settings)
+    }
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move certs)
+}
+
+priv fn serve_http(http_raw: i32, move routes: Shared<Mutex<bp.proxy.LiveState>>, move reload: Shared<Mutex<bp.proxy.LiveState>>, move sink: std.sync.Sink<bp.proxy.SpliceJob>, deny: bool, drain: u64) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, http.PipeLane } {
+    let listener: std.os.Fd = std.os.from_raw(http_raw)
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("http nonblocking failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move reload)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let port: u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("http local port failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move reload)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let (bound, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: 0, port }, http.ServerConfig { port, config: http.Config { max_body: 33_554_432, idle_ms: 300_000, write_ms: 300_000 }, tick_ms: .Some(500), drain_ms: drain })
+    let watcher: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("http signals failed on $path: $kind")
+            http.BoundServer.close(move bound)
+            http.ServerHandle.release(move handle)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move reload)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    try {
+        provide {
+            bp.proxy.Engine(move routes, sink, deny, false, 8443, false),
+            bp.proxy.Reloader(move reload),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.DnsLookup,
+        } {
+            http.BoundServer.run_on_signals(move bound, watcher)?
+        }
+    } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("http io error on $path: $kind"),
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            std.sys.Stdio.eprintln("route conflict")
+        },
+    }
+    std.sys.Signals.close(move watcher) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("signal close failed on $path: $kind"),
+    }
+    http.ServerHandle.release(move handle)
+    std.sync.Sink.release(move sink)
+    0
+}
+
+priv fn serve_https(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, listen: str, deny: bool, dummy: bp.tlsfront.PemBundle) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let waiting: bool = true
+    while waiting {
+        if (Shared.with_mutex(routes) { mut live => live.stop }) {
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move certs)
+            return 0
+        }
+        let pems: Vec<bp.tlsfront.PemBundle> = Shared.with_mutex(certs) { mut state => clone_pems(state.pems) }
+        match (try bp.tlsfront.load_ingress_server(clone_pem(dummy), pems)) {
+            .Err(bp.tlsfront.LoadError { message }) => {
+                std.sys.Stdio.eprintln("tls: $message")
+                std.sys.Clock.sleep(std.time.seconds(1))
+            },
+            .Ok(server) => {
+                return serve_https_bound(move routes, move certs, listen, deny, dummy, move server)
+            },
+        }
+    }
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move certs)
+    0
+}
+
+priv fn serve_https_bound(
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    move certs: Shared<Mutex<CertState>>,
+    listen: str,
+    deny: bool,
+    dummy: bp.tlsfront.PemBundle,
+    move server: tls.TlsServer,
+) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let identities: Shared<Mutex<tls.TlsServer>> = Shared.new_mutex(move server)
+    let watch_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let watch_certs: Shared<Mutex<CertState>> = certs.share()
+    let watch_identities: Shared<Mutex<tls.TlsServer>> = identities.share()
+    let watch_dummy: bp.tlsfront.PemBundle = clone_pem(dummy)
+    let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
+    let served: u8 = 0
+    scope {
+        let watcher = fork {
+            watch_https_certs(watch_routes.share(), watch_certs.share(), watch_identities.share(), watch_dummy, seen)
+        }
+        served = bp.h2front.serve_once(routes.share(), listen, identities.share(), deny)
+        match std.tasks.Task.join(move watcher) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    match Shared.try_unwrap_mutex(move identities) {
+        .Ok(server) => tls.TlsServer.close(move server),
+        .Err(left) => Shared.release_mutex_with(move left) { move server => tls.TlsServer.close(move server) },
+    }
+    Shared.release_mutex_with(move watch_identities) { move server => tls.TlsServer.close(move server) }
+    Shared.release_mutex(move watch_certs)
+    Shared.release_mutex(move watch_routes)
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move certs)
+    served
+}
+
+priv fn watch_https_certs(
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    move certs: Shared<Mutex<CertState>>,
+    move identities: Shared<Mutex<tls.TlsServer>>,
+    dummy: bp.tlsfront.PemBundle,
+    seen: u64,
+) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let running: bool = true
+    let current: u64 = seen
+    while running {
+        let snap: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.stop, live.tls_generation) }
+        if snap.0 {
+            running = false
+            continue
+        }
+        if snap.1 != current {
+            let pems: Vec<bp.tlsfront.PemBundle> = Shared.with_mutex(certs) { mut state => clone_pems(state.pems) }
+            match (try bp.tlsfront.load_ingress_server(clone_pem(dummy), pems)) {
+                .Err(bp.tlsfront.LoadError { message }) => {
+                    std.sys.Stdio.eprintln("tls: reload skipped ($message)")
+                },
+                .Ok(server) => {
+                    bp.h2front.replace_identities(identities.share(), move server)
+                    current = snap.1
+                },
+            }
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    Shared.release_mutex_with(move identities) { move server => tls.TlsServer.close(move server) }
+    Shared.release_mutex(move certs)
+    Shared.release_mutex(move routes)
+    0
+}
+
+priv fn serve_management(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: bp.admin.State, addr: str, drain: u64) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns } {
+    let listener: std.os.Fd = bind_listen(addr) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("management bind failed on $path: $kind")
+            Shared.release_mutex(move routes)
+            return 1
+        },
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("management nonblocking failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            return 1
+        },
+    }
+    let port: u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("management local port failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            return 1
+        },
+    }
+    let (bound, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: 0, port }, http.ServerConfig { port, tick_ms: .Some(500), drain_ms: drain })
+    let watcher: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("management signals failed on $path: $kind")
+            http.BoundServer.close(move bound)
+            http.ServerHandle.release(move handle)
+            Shared.release_mutex(move routes)
+            return 1
+        },
+    }
+    let live: Shared<Mutex<bp.admin.LiveHub>> = Shared.new_mutex(bp.admin.LiveHub {})
+    try {
+        provide {
+            bp.admin.Front(routes.share(), state.cloned()),
+            bp.admin.LiveFront(routes.share(), state.cloned(), live.share()),
+            bp.admin.LiveTicker(routes.share(), state, live.share()),
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([112u8, 101u8, 114u8, 116u8, 105u8, 115u8, 107u8, 45u8, 98u8, 112u8, 114u8, 111u8, 120u8, 121u8, 45u8, 108u8]), http.SseHubConfig {}),
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            http.BoundServer.run_on_signals(move bound, watcher)?
+        }
+    } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("management io error on $path: $kind"),
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            std.sys.Stdio.eprintln("management route conflict")
+        },
+    }
+    std.sys.Signals.close(move watcher) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("signal close failed on $path: $kind"),
+    }
+    http.ServerHandle.release(move handle)
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move live)
+    0
+}
+
+fn bind_listen(raw: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = parse_listen_addr(raw)
+    let v6_only: Option<bool> = if addr.is_v6() { .Some(false) } else { .None }
+    std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128, v6_only })?
+}
+
+fn parse_listen_addr(raw: str) -> std.sys.SocketAddr {
+    let s: str = raw.trim().clone()
+    if s.starts_with(":") {
+        let port: u16 = std.num.parse_u16(s[1..s.len()].clone()) ?? 8080
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+    }
+    std.sys.SocketAddr.parse(s) catch {
+        std.Malformed { .. } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 8080),
+    }
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback
+}
+
+fn env_flag(name: str, default_on: bool) -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return default_on }
+    let v: str = std.text.ascii_lower_str(raw.trim())
+    if v == "0" || v == "false" || v == "off" || v == "no" { return false }
+    if v == "1" || v == "true" || v == "on" || v == "yes" { return true }
+    default_on
+}
+
+fn drain_ms() -> u64 needs { std.sys.Env } {
+    let raw: str = env_or("PERTISK_GRACE_PERIOD_SECONDS", "15")
+    let secs: u64 = std.num.parse_u64(raw.trim().clone()) ?? 15
+    if secs == 0 { 15_000 } else { secs * 1_000 }
+}
+
+fn pipe_config() -> http.PipeConfig {
+    http.PipeConfig {
+        client: client_cfg(),
+        max_in_flight: 256,
+    }
+}
+
+fn client_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(8)
+        .with_max_idle_total(64)
+        .with_idle_pool_timeout_ms(30_000)
+}
+
+fn load_dummy() -> bp.tlsfront.PemBundle needs { std.sys.Env, std.sys.Fs } fails { bp.tlsfront.LoadError } {
+    let cert_path: str = std.sys.Env.var("PERTISK_INGRESS_DUMMY_CERT") ?? first_existing(["apps/ingress/testdata/dummy.crt", "/etc/pertisk-ingress/dummy.crt"])?
+    let key_path: str = std.sys.Env.var("PERTISK_INGRESS_DUMMY_KEY") ?? first_existing(["apps/ingress/testdata/dummy.key", "/etc/pertisk-ingress/dummy.key"])?
+    bp.tlsfront.PemBundle {
+        hosts: [],
+        cert_pem: std.sys.Fs.read_text(cert_path) catch {
+            std.sys.IoError { path, kind } => fail bp.tlsfront.LoadError { message: "dummy cert $path: $kind" },
+            std.Malformed { .. } => fail bp.tlsfront.LoadError { message: "dummy cert is not UTF-8" },
+        },
+        key_pem: std.sys.Fs.read_text(key_path) catch {
+            std.sys.IoError { path, kind } => fail bp.tlsfront.LoadError { message: "dummy key $path: $kind" },
+            std.Malformed { .. } => fail bp.tlsfront.LoadError { message: "dummy key is not UTF-8" },
+        },
+    }
+}
+
+fn first_existing(paths: [str]) -> str needs { std.sys.Fs } fails { bp.tlsfront.LoadError } {
+    for path in paths {
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
+            return path.clone()
+        }
+    }
+    fail bp.tlsfront.LoadError { message: "dummy ingress certificate not found" }
+}
+
+fn clone_pem(p: bp.tlsfront.PemBundle) -> bp.tlsfront.PemBundle {
+    bp.tlsfront.PemBundle { hosts: clone_hosts(p.hosts), cert_pem: p.cert_pem.clone(), key_pem: p.key_pem.clone() }
+}
+
+fn clone_pems(src: Vec<bp.tlsfront.PemBundle>) -> Vec<bp.tlsfront.PemBundle> {
+    let out: Vec<bp.tlsfront.PemBundle> = []
+    for p in src { out.push(clone_pem(p)) }
+    out
+}
+
+fn clone_hosts(hosts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hosts { out.push(h.clone()) }
+    out
+}
+
+fn pem_fingerprint(pems: Vec<bp.tlsfront.PemBundle>) -> str {
+    let out: str = ""
+    for p in pems {
+        out.push(p.cert_pem)
+        out.push("|")
+        for h in p.hosts {
+            out.push(h)
+            out.push(",")
+        }
+        out.push(";")
+    }
+    out
+}

@@ -22,7 +22,7 @@ Keep the Rust proxy as the public edge. Blood TLS is still lab-only.
 1. **Listen `0.0.0.0` and forward to `127.0.0.1`:** yes. Private IPs and cleartext must be enabled; Blood defaults refuse both and return 502.
 2. **Streaming:** response bodies are spliced (`Transfer-Encoding: chunked` on the client hop). A 64 KiB POST reached the origin (`posted=65536`). Inbound bodies are still buffered up to `max_body` before `handle`; `BodyPlan.Pipe` is not a full request-stream lane yet.
 3. **Hop-by-hop strip:** request `Connection`, `Keep-Alive`, `TE`, `Upgrade`, and `Connection`-nominated names are dropped. PipeLane strips hop-by-hop on the origin response.
-4. **HTTPS + HTTP/2 + SNI:** TLS 1.3 HTTP/1.1 and SNI landed in T05. HTTP/2 is blocked by `BoundServer.run_tls` ALPN (`http/1.1` only). See [docs/tls.md](tls.md).
+4. **HTTPS + HTTP/2 + SNI:** TLS 1.3 terminates with ALPN `h2` and `http/1.1`. See [docs/tls.md](tls.md).
 5. **WebSocket splice:** T04. Origin handshake runs first, then client `101`, then a worker splices bytes. Cleartext WS still uses Blood `std.crypto` for `Sec-WebSocket-Accept` (unaudited).
 6. **Refused origin:** `502 Bad Gateway`. `/healthz` stayed `200` after the origin was killed.
 7. **Parse error:** `NOTHTTP` got `400`. The next request still returned `200`.

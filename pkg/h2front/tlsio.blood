@@ -1,0 +1,30 @@
+namespace bp.h2front
+
+/// Finish a TLS 1.3 server handshake and return the decrypted socket.
+pub fn handshake_tls(move fd: std.os.Fd, server: tls.TlsServer, timeout_ms: u64) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } fails { http.FetchError } {
+    let seed_vec: Vec<u8> = std.sys.Random.bytes(32) catch {
+        std.os.Errno { code } => {
+            std.sys.Net.close_quiet(move fd)
+            fail http.FetchError.Network { err: std.sys.io_of(code, "random") }
+        },
+    }
+    if seed_vec.len() != 32 {
+        std.sys.Net.close_quiet(move fd)
+        fail http.FetchError.Network { err: std.sys.io_of(std.os.EINVAL, "random") }
+    }
+    let seed: [u8; 32] = tls.array32(seed_vec.view_of())
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+    let hs: tls.io.Handshake = tls.io.Handshake.server(server, move fd, seed, now_ms, timeout_ms)
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
+    http.Socket.handshake(move hs, deadline) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind == std.sys.IoKind.TimedOut {
+                fail http.FetchError.Timeout {}
+            }
+            fail http.FetchError.Network { err: std.sys.io_of(std.os.EIO, "tls handshake") }
+        },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+            fail http.FetchError.Tls { err: tls.Error.Protocol { rule: tls.Rule.NoApplicationProtocol, at: tls.Phase.Connected } }
+        },
+    }
+}

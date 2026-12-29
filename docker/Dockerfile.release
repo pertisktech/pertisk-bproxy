@@ -1,0 +1,50 @@
+# Cross-arch Linux release binaries for Blood proxy + ingress.
+#   docker build --platform linux/arm64 -f docker/Dockerfile.release --target artifacts \
+#     -o type=local,dest=release/linux-arm64 .
+#
+# Proxy links ngtcp2/OpenSSL. Ingress needs only libc/libm.
+
+ARG UBUNTU_IMAGE=ubuntu:26.04
+ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_OPT=3
+ARG BLOOD_CPU=
+ARG NGTCP2_VERSION=1.27.1
+
+FROM ${UBUNTU_IMAGE} AS h3
+ARG NGTCP2_VERSION
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake pkg-config curl ca-certificates openssl libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/install-h3-libs.sh /usr/local/sbin/install-h3-libs.sh
+RUN chmod +x /usr/local/sbin/install-h3-libs.sh \
+    && NGTCP2_VERSION="$NGTCP2_VERSION" /usr/local/sbin/install-h3-libs.sh
+
+FROM ${UBUNTU_IMAGE} AS builder
+ARG BLOOD_VERSION
+ARG BLOOD_OPT
+ARG BLOOD_CPU
+ENV DEBIAN_FRONTEND=noninteractive
+COPY --from=h3 /usr/local /usr/local
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates clang curl gcc git libc6-dev libssl-dev lld pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && ldconfig
+COPY docker/install-blood.sh /usr/local/sbin/install-blood.sh
+RUN chmod +x /usr/local/sbin/install-blood.sh \
+    && BLOOD_VERSION="$BLOOD_VERSION" /usr/local/sbin/install-blood.sh
+WORKDIR /src
+COPY workspace.blood package.lock ./
+COPY apps ./apps
+COPY pkg ./pkg
+ENV PATH="/usr/local/bin:/opt/blood/bin:${PATH}"
+ENV PKG_CONFIG_PATH="/usr/local/lib/pkgconfig"
+ENV LD_LIBRARY_PATH="/usr/local/lib"
+RUN set -eux; \
+    if [ -n "${BLOOD_CPU}" ]; then export BLOOD_CPU; fi; \
+    blood build bproxy.main --release --opt "${BLOOD_OPT}" -o /out/pertisk-bproxy; \
+    blood build bingress.main --release --opt "${BLOOD_OPT}" -o /out/pertisk-ingress; \
+    chmod 0755 /out/pertisk-bproxy /out/pertisk-ingress
+
+FROM scratch AS artifacts
+COPY --from=builder /out/ /

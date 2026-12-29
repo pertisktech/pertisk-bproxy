@@ -10,7 +10,7 @@ HTTPS binds `LISTEN_HTTPS` (default `0.0.0.0:443`) when a readable identity exis
 - `TLS_CERT_PATH` + `TLS_KEY_PATH`
 - PEM rows in the certificates table (uploaded or ACME)
 
-`tls:` `source.type: acme` waits on HTTP and binds HTTPS after Auto-SSL writes the first cert. The HTTPS loop reloads identities when `tls_generation` changes, so a new cert is served without a process restart. While no identity is loaded, stderr repeats `tls: waiting for certificate (...)`. Auto-SSL writes sweep, skip, obtain, and failure lines, including `certificate was not generated` when a pass cannot issue. Ingress always-on SNI bind is T16.
+`tls:` `source.type: acme` waits on HTTP and binds HTTPS after Auto-SSL writes the first cert. The HTTPS listener stays bound and swaps identities when `tls_generation` changes, so a new cert is served without dropping `:443` or a process restart. While no identity is loaded, stderr repeats `tls: waiting for certificate (...)`. Auto-SSL writes sweep, skip, obtain, and failure lines, including `certificate was not generated` when a pass cannot issue. Ingress always-on SNI bind is T16.
 
 HTTP keeps listening on `LISTEN_HTTP`. HTTP-01 answers `GET /.well-known/acme-challenge/{token}` on that listener. The HTTPS reactor reuses the T03 reverse-proxy engine and sets `X-Forwarded-Proto: https`.
 
@@ -51,9 +51,9 @@ Blood TLS prefers an exact name over a wildcard. Wildcard identities are ordered
 
 ## ALPN and HTTP/2
 
-`http.BoundServer.run_tls` speaks HTTP/1.1 over TLS 1.3. Negotiated ALPN other than none or `http/1.1` fails closed. This proxy advertises `http/1.1` only.
+HTTPS terminates TLS 1.3 with ALPN `h2` and `http/1.1`. `h2` serves HTTP/2, including native gRPC trailers. `http/1.1` serves the admin UI, EventSource, and gRPC-Web.
 
-`curl --http2` offers `h2,http/1.1` and falls back to HTTP/1.1. HTTP/2 reverse proxy stays open until the Blood TLS server accepts `h2`.
+`curl --http2` negotiates `h2`. HTTP/3 still rejects native gRPC.
 
 ## Suites
 
@@ -73,5 +73,6 @@ python3 scripts/origin.py &
 LISTEN_HTTP=127.0.0.1:18092 LISTEN_HTTPS=127.0.0.1:18444 \
   ROUTES_CONFIG=examples/routes-tls.yaml ROUTES_WATCH=false ./bproxy
 curl -k --resolve app.example.com:18444:127.0.0.1 https://app.example.com:18444/api/x
+curl -k --http2 --resolve app.example.com:18444:127.0.0.1 https://app.example.com:18444/api/x
 curl -k --resolve other.example.com:18444:127.0.0.1 https://other.example.com:18444/api/y
 ```

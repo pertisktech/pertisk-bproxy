@@ -3,3 +3,21 @@ namespace bp.h2front
 test "h2 front package loads" {
     assert ready()
 }
+
+test "chunked decoder yields sse payload bytes" {
+    let pump: LivePump = LivePump { chunked: true }
+    let wire: Vec<u8> = std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n")
+    let decoded: (Vec<u8>, bool) = decode_chunked(mut pump, wire.view_of())
+    assert decoded.1
+    assert (std.text.from_utf8(decoded.0) ?? "") == "hello"
+}
+
+test "native grpc stays on http2 and grpc-web is allowed on http1" {
+    let native: bp.proxy.GrpcClass = bp.proxy.GrpcClass { grpc: true, grpc_web: false, connect: false }
+    assert bp.proxy.validate_grpc("POST", true, native).is_none()
+    assert bp.proxy.validate_grpc("POST", false, native).is_some()
+    let web: bp.proxy.GrpcClass = bp.proxy.GrpcClass { grpc: true, grpc_web: true, connect: false }
+    assert bp.proxy.validate_grpc("POST", false, web).is_none()
+    assert bp.proxy.uses_h2_upstream(native)
+    assert !bp.proxy.uses_h2_upstream(web)
+}

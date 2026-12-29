@@ -1,0 +1,203 @@
+namespace bp.k8s
+
+/// Append Gateway API HTTPRoute sites onto an existing ingress snapshot JSON.
+pub fn append_gateway_routes(cluster: Cluster, settings: Settings, mut snap: Snapshot) -> (u64, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    if !settings.gateway_api { return (0, 0) }
+    let gw_path: str = list_path("/apis/gateway.networking.k8s.io/v1/gateways", settings.watch_namespace)
+    let gw_json: str = get_list(cluster, gw_path) catch {
+        Error { .. } => return (0, 0),
+    }
+    let route_path: str = list_path("/apis/gateway.networking.k8s.io/v1/httproutes", settings.watch_namespace)
+    let route_json: str = get_list(cluster, route_path) catch {
+        Error { .. } => return (0, 0),
+    }
+    append_gateway_json(gw_json, route_json, settings.gateway_class, mut snap)
+}
+
+priv fn append_gateway_json(gw_json: str, route_json: str, class: str, mut snap: Snapshot) -> (u64, u64) {
+    let gws: std.json.Value = std.json.Value.parse(gw_json) catch {
+        std.json.Bad { .. } => return (0, 0),
+    }
+    let routes: std.json.Value = std.json.Value.parse(route_json) catch {
+        std.json.Bad { .. } => return (0, 0),
+    }
+    let managed: Map<str, Vec<str>> = Map.new()
+    let i: u64 = 0
+    while i < items_len(gws) {
+        if item_at(gws, i) is .Some(gw) {
+            if gateway_wanted(gw, class) {
+                let key: str = "${meta_ns(gw)}/${meta_name(gw)}"
+                managed.insert(key, listener_hosts(gw))
+            }
+        }
+        i += 1
+    }
+    let n_gw: u64 = managed.len()
+    if n_gw == 0 { return (0, 0) }
+    let extra_sites: str = ""
+    let extra_backends: str = ""
+    let n_routes: u64 = 0
+    let r: u64 = 0
+    while r < items_len(routes) {
+        if item_at(routes, r) is .Some(route) {
+            if append_httproute(route, managed, mut extra_sites, mut extra_backends) {
+                n_routes += 1
+            }
+        }
+        r += 1
+    }
+    if !extra_sites.is_empty() {
+        snap.json = merge_snapshot(snap.json, extra_sites, extra_backends)
+        snap.sites += n_routes
+    }
+    (n_gw, n_routes)
+}
+
+priv fn gateway_wanted(gw: view std.json.Value, class: str) -> bool {
+    let .Some(spec) = gw.get_view("spec") else { return false }
+    let got: str = json_str(spec, "gatewayClassName") ?? return false
+    got == class
+}
+
+priv fn listener_hosts(gw: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(spec) = gw.get_view("spec") else { return out }
+    let .Some(listeners) = spec.get_view("listeners") else { return out }
+    if !listeners.is_array() { return out }
+    for i in 0..listeners.len() {
+        let .Some(ls) = listeners.at_view(i) else { continue }
+        let proto: str = std.text.ascii_lower_str(json_str(ls, "protocol") ?? "")
+        if proto != "http" && proto != "https" { continue }
+        if json_str(ls, "hostname") is .Some(h) { out.push(h) }
+    }
+    out
+}
+
+priv fn append_httproute(route: view std.json.Value, managed: Map<str, Vec<str>>, mut sites: str, mut backends: str) -> bool {
+    let .Some(spec) = route.get_view("spec") else { return false }
+    if !route_attached(spec, route, managed) { return false }
+    let hosts: Vec<str> = route_hosts(spec, managed, route)
+    if hosts.is_empty() { return false }
+    let ns: str = meta_ns(route)
+    let name: str = meta_name(route)
+    let .Some(rules) = spec.get_view("rules") else { return false }
+    if !rules.is_array() { return false }
+    let added: bool = false
+    for host in hosts {
+        for ri in 0..rules.len() {
+            let .Some(rule) = rules.at_view(ri) else { continue }
+            let .Some(backend_refs) = rule.get_view("backendRefs") else { continue }
+            if !backend_refs.is_array() || backend_refs.len() == 0 { continue }
+            let .Some(bref) = backend_refs.at_view(0) else { continue }
+            let svc: str = json_str(bref, "name") ?? continue
+            let port: u16 = (json_u64(bref, "port") ?? 80).to_u16()
+            let path: str = match_path(rule)
+            let ptype: str = match_type(rule)
+            let bname: str = "$svc.$name.gw:$port"
+            if !sites.is_empty() { sites.push(",") }
+            if !backends.contains(std.json.encode(bname)) {
+                if !backends.is_empty() { backends.push(",") }
+                backends.push("{\"name\":${std.json.encode(bname)},\"upstreams\":[${std.json.encode(service_dns(svc, ns, port))}]}")
+            }
+            sites.push("{\"host\":${std.json.encode(host)},\"backend\":${std.json.encode(bname)},\"routes\":[{\"path\":${std.json.encode(path)},\"path_type\":${std.json.encode(ptype)}}]}")
+            added = true
+        }
+    }
+    added
+}
+
+priv fn route_attached(spec: view std.json.Value, route: view std.json.Value, managed: Map<str, Vec<str>>) -> bool {
+    let .Some(parents) = spec.get_view("parentRefs") else { return false }
+    if !parents.is_array() { return false }
+    for i in 0..parents.len() {
+        let .Some(p) = parents.at_view(i) else { continue }
+        let name: str = json_str(p, "name") ?? continue
+        let ns: str = json_str(p, "namespace") ?? meta_ns(route)
+        if managed.contains("$ns/$name") { return true }
+    }
+    false
+}
+
+priv fn route_hosts(spec: view std.json.Value, managed: Map<str, Vec<str>>, route: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if spec.get_view("hostnames") is .Some(list) {
+        if list.is_array() {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(v) {
+                    if v.as_str() is .Some(h) { out.push(h) }
+                }
+            }
+        }
+    }
+    if !out.is_empty() { return out }
+    let .Some(parents) = spec.get_view("parentRefs") else { return ["*"] }
+    if parents.is_array() {
+        for i in 0..parents.len() {
+            let .Some(p) = parents.at_view(i) else { continue }
+            let name: str = json_str(p, "name") ?? continue
+            let ns: str = json_str(p, "namespace") ?? meta_ns(route)
+            if managed.get_cloned("$ns/$name") is .Some(hosts) {
+                for h in hosts { out.push(h.clone()) }
+            }
+        }
+    }
+    if out.is_empty() { out.push("*") }
+    out
+}
+
+priv fn match_path(rule: view std.json.Value) -> str {
+    let .Some(matches) = rule.get_view("matches") else { return "/" }
+    if !matches.is_array() || matches.len() == 0 { return "/" }
+    let .Some(m) = matches.at_view(0) else { return "/" }
+    let .Some(path) = m.get_view("path") else { return "/" }
+    json_str(path, "value") ?? "/"
+}
+
+priv fn match_type(rule: view std.json.Value) -> str {
+    let .Some(matches) = rule.get_view("matches") else { return "prefix" }
+    if !matches.is_array() || matches.len() == 0 { return "prefix" }
+    let .Some(m) = matches.at_view(0) else { return "prefix" }
+    let .Some(path) = m.get_view("path") else { return "prefix" }
+    let raw: str = json_str(path, "type") ?? "PathPrefix"
+    if raw == "Exact" { return "exact" }
+    "prefix"
+}
+
+priv fn merge_snapshot(base: str, sites: str, backends: str) -> str {
+    let root: std.json.Value = std.json.Value.parse(base) catch {
+        std.json.Bad { .. } => return "{\"sites\":[$sites],\"backends\":[$backends]}",
+    }
+    let old_sites: str = array_inner(root, "sites")
+    let old_backs: str = array_inner(root, "backends")
+    let s: str = join_json(old_sites, sites)
+    let b: str = join_json(old_backs, backends)
+    "{\"sites\":[$s],\"backends\":[$b]}"
+}
+
+priv fn array_inner(root: std.json.Value, key: str) -> str {
+    let .Some(list) = root.get_view(key) else { return "" }
+    let encoded: str = list.encode()
+    if encoded.len() < 2 { return "" }
+    encoded[1..encoded.len() - 1].clone()
+}
+
+priv fn join_json(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    "$a,$b"
+}
+
+/// Cluster or namespaced list path.
+pub fn list_path(base: str, ns: Option<str>) -> str {
+    if ns is .Some(n) {
+        if base.starts_with("/api/v1/") {
+            return "/api/v1/namespaces/$n/${base[8..base.len()]}"
+        }
+        if (try base.find("/v1/")).ok() is .Some(at) {
+            let prefix: str = base[0..at + 4].clone()
+            let rest: str = base[at + 4..base.len()].clone()
+            return "${prefix}namespaces/$n/$rest"
+        }
+    }
+    base.clone()
+}
