@@ -48,7 +48,12 @@ pub fn health_response(path: str, method: http.Method) -> http.Response {
 
 /// Prometheus scrape response.
 pub fn metrics_response(c: bp.metrics.Counters) -> http.Response {
-    http.Response.text(200, bp.metrics.prometheus_text(c)).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+    metrics_response_sites(c, Map.new(), Map.new())
+}
+
+/// Prometheus scrape including per-host HTTP/3 counters.
+pub fn metrics_response_sites(c: bp.metrics.Counters, site_h3: Map<str, u64>, site_h2: Map<str, u64>) -> http.Response {
+    http.Response.text(200, bp.metrics.prometheus_with_sites(c, site_h3, site_h2)).with_content_type("text/plain; version=0.0.4; charset=utf-8")
 }
 
 /// Apply rewrite or strip-prefix, then keep a leading slash.
@@ -94,7 +99,7 @@ pub fn copy_request_headers(req: http.Request, mut creq: http.ClientRequest) fai
         if line_end >= end { break }
         let name: str = slice_text(rx, pos, colon) ?? ""
         let value: str = trim_ows(rx, colon + 1, line_end)
-        if !name.is_empty() && !skip_header(name, nominated) {
+        if !name.is_empty() && !skip_header_value(name, value, nominated) && !std.text.eq_ignore_ascii_case(name, "cookie") {
             creq.headers.append(name, value)?
         }
         pos = line_end + 1
@@ -130,6 +135,7 @@ pub fn build_upstream(req: http.Request, hit: bp.router.Hit, proto: str) -> http
     let url: str = origin_url(hit.backend, fwd_path, query)
     let creq: http.ClientRequest = http.ClientRequest.new(req.method(), url)
     copy_request_headers(req, mut creq)?
+    apply_merged_cookie(bag_from_request(req), mut creq)?
     apply_request_headers(hit, mut creq)?
     let host: str = req.header("Host") ?? ""
     inject_forwarded(req, mut creq, host, proto, hit.forward_client_ip)?
@@ -153,7 +159,7 @@ pub layer Engine(
     auto_https: bool,
     https_port: u16,
     downstream_https: bool,
-): http.Exchange needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+): http.Exchange needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_all_methods(mut b, "/*rest", 1)?
         b.add_with_plan(http.Method.Get, "/healthz", 2, http.BodyPlan.Discard)?
@@ -174,7 +180,7 @@ pub layer Engine(
             if table.match_hit(host, path) is .Some(matched) {
                 let client: str = client_ip(req)
                 let query: str = std.text.from_utf8_slice(req.query()) ?? ""
-                if t12_response(routes, matched, req, client, path, query) is .Some(blocked) {
+                if t12_response(routes, matched, bag_from_request(req), client, path, query) is .Some(blocked) {
                     return reply_obs(routes, meta.request_id, with_pairs(move blocked, matched.security_headers))
                 }
             }
@@ -187,8 +193,10 @@ pub layer Engine(
             return reply_obs(routes, meta.request_id, move chall)
         }
         if path == "/metrics" {
-            let counters: bp.metrics.Counters = Shared.with_mutex(routes) { mut live => clone_counters(live.metrics) }
-            return reply_obs(routes, meta.request_id, metrics_response(counters))
+            let snap: (bp.metrics.Counters, Map<str, u64>, Map<str, u64>) = Shared.with_mutex(routes) { mut live =>
+                (clone_counters(live.metrics), clone_u64_map(live.site_h3_requests_total), clone_u64_map(live.site_h2_requests_total))
+            }
+            return reply_obs(routes, meta.request_id, metrics_response_sites(snap.0, snap.1, snap.2))
         }
         let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
         if default_deny && !table.has_host(host) {
@@ -209,18 +217,26 @@ pub layer Engine(
         mark_upstream(routes, meta.request_id, hit.backend.address)
         let client: str = client_ip(req)
         let query: str = std.text.from_utf8_slice(req.query()) ?? ""
-        if t12_response(routes, hit, req, client, path, query) is .Some(blocked) {
+        if t12_response(routes, hit, bag_from_request(req), client, path, query) is .Some(blocked) {
             return reply_obs(routes, meta.request_id, with_pairs(move blocked, hit.security_headers))
         }
         if edge_block_reason(routes, hit, client, host) is .Some(reason) {
             return reply_obs(routes, meta.request_id, with_pairs(too_many(reason), hit.security_headers))
         }
-        if !edge_auth_ok(hit, req, host, path, query) {
+        if !edge_auth_ok(hit, bag_from_request(req), host, path, query) {
             bump_auth_fail(routes)
             return reply_obs(routes, meta.request_id, with_pairs(unauthorized(hit), hit.security_headers))
         }
         if bp.upstream.file_root(hit.backend.address) is .Some(root) {
             return reply_obs(routes, meta.request_id, with_pairs(serve_file(root, path, req.method()), hit.security_headers))
+        }
+        let bag: HeaderBag = bag_from_request(req)
+        let class: GrpcClass = classify_grpc(bag, method_name(req.method()), path, host, omni_enabled())
+        if class.grpc {
+            mark_obs_grpc(routes, meta.request_id)
+            if validate_grpc(method_name(req.method()), false, class) is .Some(reason) {
+                return reply_obs(routes, meta.request_id, with_pairs(grpc_error_response(class, reason), hit.security_headers))
+            }
         }
         if is_websocket_upgrade(req) {
             if hit.backend.use_tls {
@@ -249,12 +265,18 @@ pub layer Engine(
                 return reply_obs(routes, meta.request_id, http.Response.text(400, "invalid header"))
             },
         }
-        http.Outcome.Pipe { upstream: move built, flight: http.FlightId.new(meta.request_id) }
+        let timed: http.ClientRequest = if is_long_lived(class, method_name(req.method()), path, bag) {
+            built.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: grpc_timeout_ms(), total_ms: 0, idle_ms: 0 })
+        } else {
+            built
+        }
+        http.Outcome.Pipe { upstream: move timed, flight: http.FlightId.new(meta.request_id) }
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         set_obs_status(routes, meta.request_id, head.status)
         apply_edge_head(routes, meta.request_id, mut head)
+        apply_alt_svc_head(routes, meta.request_id, mut head)
         if head.status == 101 {
             finish_obs(routes, meta.request_id)
         }
@@ -311,8 +333,10 @@ pub layer MetricsFront(move routes: Shared<Mutex<LiveState>>): http.Exchange {
         }
         let path: str = std.text.from_utf8_slice(req.path()) ?? "/"
         if path == "/metrics" {
-            let counters: bp.metrics.Counters = Shared.with_mutex(routes) { mut live => clone_counters(live.metrics) }
-            return http.Outcome.Reply(metrics_response(counters))
+            let snap: (bp.metrics.Counters, Map<str, u64>, Map<str, u64>) = Shared.with_mutex(routes) { mut live =>
+                (clone_counters(live.metrics), clone_u64_map(live.site_h3_requests_total), clone_u64_map(live.site_h2_requests_total))
+            }
+            return http.Outcome.Reply(metrics_response_sites(snap.0, snap.1, snap.2))
         }
         if path == "/health" {
             return http.Outcome.Reply(http.Response.text(200, "OK"))
@@ -406,6 +430,13 @@ priv fn add_all_methods(mut b: http.RouterBuilder, pattern: str, base: u32) fail
 }
 
 priv fn skip_header(name: str, nominated: Vec<str>) -> bool {
+    skip_header_value(name, "", nominated)
+}
+
+priv fn skip_header_value(name: str, value: str, nominated: Vec<str>) -> bool {
+    if std.text.eq_ignore_ascii_case(name, "te") {
+        return !std.text.eq_ignore_ascii_case(value.trim(), "trailers")
+    }
     if is_hop_by_hop(name) { return true }
     if std.text.eq_ignore_ascii_case(name, "x-forwarded-proto") { return true }
     if std.text.eq_ignore_ascii_case(name, "x-forwarded-host") { return true }
@@ -456,13 +487,14 @@ priv fn copy_bytes(src: [u8]) -> Vec<u8> {
 }
 
 priv fn reply_obs(routes: Shared<Mutex<LiveState>>, request_id: u64, move res: http.Response) -> http.Outcome {
-    let n: u64 = body_len(res)
+    let answered: http.Response = with_alt_svc(routes, request_id, move res)
+    let n: u64 = body_len(answered)
     Shared.with_mutex(routes) { mut live =>
         if live.pending_obs.get_view(request_id) is .Some(obs) {
             live.pending_obs.insert(request_id, with_bytes_out(obs, n))
         }
     }
-    http.Outcome.Reply(move res)
+    http.Outcome.Reply(move answered)
 }
 
 priv fn begin_obs(routes: Shared<Mutex<LiveState>>, meta: http.RequestMeta, req: http.Request, host: str, path: str, https: bool) needs { std.sys.Clock } {
@@ -477,6 +509,7 @@ priv fn begin_obs(routes: Shared<Mutex<LiveState>>, meta: http.RequestMeta, req:
         https,
         probe,
         bytes_in: req.body_bytes().len(),
+        h3: false,
     }
     Shared.with_mutex(routes) { mut live =>
         live.pending_obs.insert(meta.request_id, move obs)
@@ -516,6 +549,17 @@ priv fn finish_obs(routes: Shared<Mutex<LiveState>>, request_id: u64) needs { st
         let .Some(obs) = live.pending_obs.shift_remove(request_id) else { return }
         if !obs.probe && live.metrics.active_connections > 0 {
             live.metrics.active_connections -= 1
+        }
+        if obs.h3 {
+            live.metrics.h3_requests_total += 1
+            bump_site(mut live.site_h3_requests_total, obs.host)
+        }
+        if obs.h2 {
+            live.metrics.h2_requests_total += 1
+            bump_site(mut live.site_h2_requests_total, obs.host)
+        }
+        if obs.grpc {
+            live.metrics.grpc_requests_total += 1
         }
         if obs.https {
             live.metrics.https_requests_total += 1
@@ -559,6 +603,21 @@ priv fn clone_counters(c: bp.metrics.Counters) -> bp.metrics.Counters {
         bot_blocked_total: c.bot_blocked_total,
         captcha_passed_total: c.captcha_passed_total,
         captcha_failed_total: c.captcha_failed_total,
+        grpc_requests_total: c.grpc_requests_total,
+    }
+}
+
+priv fn apply_merged_cookie(bag: HeaderBag, mut creq: http.ClientRequest) fails { http.InvalidHeader } {
+    if merged_cookie(bag) is .Some(cookie) {
+        creq.headers.set("Cookie", cookie)?
+    }
+}
+
+priv fn mark_obs_grpc(routes: Shared<Mutex<LiveState>>, request_id: u64) {
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            live.pending_obs.insert(request_id, with_grpc(obs))
+        }
     }
 }
 
@@ -625,11 +684,11 @@ priv fn bump_auth_fail(routes: Shared<Mutex<LiveState>>) {
     Shared.with_mutex(routes) { mut live => live.metrics.auth_failures_total += 1 }
 }
 
-priv fn edge_auth_ok(hit: bp.router.Hit, req: http.Request, host: str, path: str, query: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Dns } {
+priv fn edge_auth_ok(hit: bp.router.Hit, bag: HeaderBag, host: str, path: str, query: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Dns } {
     let .Some(auth) = bp.config.clone_auth(hit.auth) else { return true }
     match auth {
-        .Forward { url } => bp.edge.forward_ok(url, host, path, req.header("Authorization")),
-        other => bp.edge.auth_ok(other, req.header("Authorization"), req.header("x-api-key"), query),
+        .Forward { url } => bp.edge.forward_ok(url, host, path, bag.get("Authorization")),
+        other => bp.edge.auth_ok(other, bag.get("Authorization"), bag.get("x-api-key"), query),
     }
 }
 
@@ -643,6 +702,7 @@ priv fn begin_edge(routes: Shared<Mutex<LiveState>>, request_id: u64, client: st
             response_headers: bp.config.clone_headers(hit.response_headers),
             cache_key: cache_key.clone(),
             cache_collect: cache_key.is_some(),
+            alt_svc: hit.http3_alt_svc_enabled,
         })
     }
 }
@@ -667,6 +727,7 @@ priv fn apply_edge_head(routes: Shared<Mutex<LiveState>>, request_id: u64, mut h
                 cache_key: pending.cache_key.clone(),
                 cache_collect: cacheable_head(head),
                 cache_status: head.status,
+                alt_svc: pending.alt_svc,
                 cache_type: head.content_type() ?? "application/octet-stream",
                 cache_control: head.header("Cache-Control"),
                 cache_body: clone_bytes(pending.cache_body),
@@ -707,6 +768,7 @@ priv fn collect_cache_chunk(routes: Shared<Mutex<LiveState>>, request_id: u64, c
             cache_type: pending.cache_type.clone(),
             cache_control: pending.cache_control.clone(),
             cache_body: append_bytes(pending.cache_body, chunk),
+            alt_svc: pending.alt_svc,
         }
         if next.cache_body.len() > 1_048_576 {
             next.cache_collect = false
@@ -745,6 +807,7 @@ priv fn clone_pending(pending: PendingEdge) -> PendingEdge {
         cache_type: pending.cache_type.clone(),
         cache_control: pending.cache_control.clone(),
         cache_body: clone_bytes(pending.cache_body),
+        alt_svc: pending.alt_svc,
     }
 }
 
@@ -767,6 +830,9 @@ priv fn with_status(obs: bp.metrics.Observation, status: u16) -> bp.metrics.Obse
         bytes_in: obs.bytes_in,
         bytes_out: obs.bytes_out,
         status,
+        h3: obs.h3,
+        h2: obs.h2,
+        grpc: obs.grpc,
     }
 }
 
@@ -783,6 +849,28 @@ priv fn with_bytes_out(obs: bp.metrics.Observation, bytes_out: u64) -> bp.metric
         bytes_in: obs.bytes_in,
         bytes_out,
         status: obs.status,
+        h3: obs.h3,
+        h2: obs.h2,
+        grpc: obs.grpc,
+    }
+}
+
+priv fn with_grpc(obs: bp.metrics.Observation) -> bp.metrics.Observation {
+    bp.metrics.Observation {
+        host: obs.host.clone(),
+        path: obs.path.clone(),
+        method: obs.method.clone(),
+        client: obs.client.clone(),
+        upstream: obs.upstream.clone(),
+        start_ns: obs.start_ns,
+        https: obs.https,
+        probe: obs.probe,
+        bytes_in: obs.bytes_in,
+        bytes_out: obs.bytes_out,
+        status: obs.status,
+        h3: obs.h3,
+        h2: obs.h2,
+        grpc: true,
     }
 }
 
@@ -799,6 +887,9 @@ priv fn with_upstream(obs: bp.metrics.Observation, upstream: str) -> bp.metrics.
         bytes_in: obs.bytes_in,
         bytes_out: obs.bytes_out,
         status: obs.status,
+        h3: obs.h3,
+        h2: obs.h2,
+        grpc: obs.grpc,
     }
 }
 
@@ -827,13 +918,17 @@ priv fn method_name(method: http.Method) -> str {
 }
 
 priv fn client_ip(req: http.Request) -> str {
-    let .Some(raw) = req.header("X-Forwarded-For") else { return "-" }
+    client_ip_bag(bag_from_request(req))
+}
+
+priv fn client_ip_bag(bag: HeaderBag) -> str {
+    let .Some(raw) = bag.get("X-Forwarded-For") else { return "-" }
     let first: str = raw.split(",").get_cloned(0) ?? raw
     let trimmed: str = first.trim().clone()
     if trimmed.is_empty() { "-" } else { trimmed }
 }
 
-priv fn t12_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, req: http.Request, client: str, path: str, query: str) -> Option<http.Response> needs { std.sys.Clock, std.sys.Random } {
+priv fn t12_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, bag: HeaderBag, client: str, path: str, query: str) -> Option<http.Response> needs { std.sys.Clock, std.sys.Random } {
     let ip: Option<str> = if client == "-" { .None } else { .Some(client.clone()) }
     let geo: bp.security.GeoDecision = Shared.with_mutex(routes) { mut live =>
         bp.security.evaluate_geoip(live.security, bp.config.clone_geoip(hit.geoip), ip.clone())
@@ -850,17 +945,17 @@ priv fn t12_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, req: 
         .Allow => {},
     }
     if bp.security.is_captcha_path(path) {
-        return .Some(captcha_response(routes, hit, req, ip, path, query))
+        return .Some(captcha_response(routes, hit, ip, path, query))
     }
     if !bp.config.security_active(hit.security) { return .None }
     let view: bp.security.RequestView = bp.security.RequestView {
-        method: method_name(req.method()),
+        method: bag.method.clone(),
         path: path.clone(),
         query: query.clone(),
-        user_agent: req.header("User-Agent"),
-        accept: req.header("Accept"),
-        accept_language: req.header("Accept-Language"),
-        cookie: req.header("Cookie"),
+        user_agent: bag.get("User-Agent"),
+        accept: bag.get("Accept"),
+        accept_language: bag.get("Accept-Language"),
+        cookie: bag.get("Cookie"),
         client_ip: ip.clone(),
     }
     let now_sec: u64 = bp.edge.unix_second()
@@ -893,7 +988,7 @@ priv fn t12_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, req: 
     }
 }
 
-priv fn captcha_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, req: http.Request, ip: Option<str>, path: str, query: str) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+priv fn captcha_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, ip: Option<str>, path: str, query: str) -> http.Response needs { std.sys.Clock, std.sys.Random } {
     let now_sec: u64 = bp.edge.unix_second()
     let ttl: u64 = if hit.security.captcha.enabled { hit.security.captcha.cookie_ttl_secs } else { 86_400 }
     let secret: Vec<u8> = Shared.with_mutex(routes) { mut live => clone_bytes(live.security.captcha_secret) }
@@ -985,4 +1080,96 @@ priv fn hex_nibble(b: u8) -> Option<u8> {
     if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
     if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
     .None
+}
+
+/// Case-insensitive inbound headers plus the request method name.
+pub struct HeaderBag {
+    pub method: str = "GET",
+    pub pairs: Vec<bp.config.HeaderPair> = [],
+}
+
+/// Look up the first header matching `name`.
+pub fn HeaderBag.get(bag: HeaderBag, name: str) -> Option<str> {
+    for pair in bag.pairs {
+        if std.text.eq_ignore_ascii_case(pair.name, name) {
+            return .Some(pair.value.clone())
+        }
+    }
+    .None
+}
+
+/// Case-insensitive inbound headers from an HTTP/1.1 request.
+pub fn bag_from_request(req: http.Request) -> HeaderBag {
+    let bag: HeaderBag = HeaderBag { method: method_name(req.method()), pairs: [] }
+    let rx: [u8] = req.rx.view_of()
+    let start: u64 = req.head.headers.off.to_u64()
+    let end: u64 = start + req.head.headers.len.to_u64()
+    if end > rx.len() { return bag }
+    let pos: u64 = start
+    while pos < end {
+        let colon: u64 = find_byte_from(rx, pos, end, ':')
+        if colon >= end { break }
+        let line_end: u64 = find_byte_from(rx, colon, end, '\r')
+        if line_end >= end { break }
+        let name: str = slice_text(rx, pos, colon) ?? ""
+        let value: str = trim_ows(rx, colon + 1, line_end)
+        if !name.is_empty() {
+            bag.pairs.push(bp.config.HeaderPair { name, value })
+        }
+        pos = line_end + 1
+        if pos < end && rx[pos] == '\n' { pos += 1 }
+    }
+    bag
+}
+
+/// RFC 7838 Alt-Svc value advertising HTTP/3 on `port`.
+pub fn alt_svc_header_value(port: u16) -> str {
+    "h3=\":$port\"; ma=86400; persist=1, h3-29=\":$port\"; ma=86400; persist=1"
+}
+
+priv fn bump_site(mut series: Map<str, u64>, host: str) {
+    if host.trim().is_empty() { return }
+    let key: str = bp.router.normalize_host(host)
+    let next: u64 = (series.lookup(key) ?? 0) + 1
+    series.insert(key, next)
+}
+
+priv fn with_alt_svc(routes: Shared<Mutex<LiveState>>, request_id: u64, move res: http.Response) -> http.Response {
+    let snap: (bool, u16, bool) = Shared.with_mutex(routes) { mut live =>
+        let https: bool = false
+        let host: str = ""
+        let path: str = "/"
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            https = obs.https
+            host = obs.host.clone()
+            path = obs.path.clone()
+        }
+        let site_ok: bool = site_alt_svc(live.table, host, path)
+        (live.enable_h3, live.h3_port, https && site_ok)
+    }
+    if !snap.0 || !snap.2 { return res }
+    res.with_header("Alt-Svc", alt_svc_header_value(snap.1))
+}
+
+priv fn apply_alt_svc_head(routes: Shared<Mutex<LiveState>>, request_id: u64, mut head: http.ResponseHead) {
+    let snap: (bool, u16, bool) = Shared.with_mutex(routes) { mut live =>
+        let https: bool = false
+        let host: str = ""
+        let path: str = "/"
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            https = obs.https
+            host = obs.host.clone()
+            path = obs.path.clone()
+        }
+        (live.enable_h3, live.h3_port, https && site_alt_svc(live.table, host, path))
+    }
+    if !snap.0 || !snap.2 { return }
+    head = set_head_header(move head, "Alt-Svc", alt_svc_header_value(snap.1))
+}
+
+priv fn site_alt_svc(table: bp.router.RouteTable, host: str, path: str) -> bool {
+    if table.match_hit(host, path) is .Some(hit) {
+        return hit.http3_alt_svc_enabled
+    }
+    true
 }

@@ -27,7 +27,7 @@ pub fn obtain(order: Order, account: [u8; 32], cert_key: [u8; 32], set_http01: (
     let order_json: std.json.Value = parse_json(order_body)?
     let nonce3: str = wait_authorizations(order_json, account, kid, nonce2, order.challenge, set_http01, clear_http01, set_txt)?
     let finalize: str = json_str(order_json, "finalize") ?? fail Error { message: "ACME order missing finalize" }
-    let csr: Vec<u8> = csr_p256(cert_key, hosts.clone()) catch {
+    let csr: Vec<u8> = csr_p256(cert_key, hosts) catch {
         DerError { message } => fail Error { message },
     }
     let (_, nonce4, _) = post_kid(account, kid, nonce3, finalize, "{\"csr\":\"${b64url(csr.view_of())}\"}")?
@@ -94,7 +94,7 @@ priv fn post_kid(account: [u8; 32], kid: str, nonce: str, url: str, payload: str
 }
 
 priv fn post_jose(url: str, jws: str) -> http.ClientResponse needs { http.Client } fails { Error } {
-    let req: http.ClientRequest = http.ClientRequest.post(url).with_text_body(jws).with_header("Content-Type", "application/jose+json").with_header("User-Agent", "pertisk-b-proxy") catch {
+    let req: http.ClientRequest = http.ClientRequest.post(url).with_text_body(jws).with_header("Content-Type", "application/jose+json").with_header("User-Agent", "pertisk-bproxy") catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
             fail Error { message: "ACME request header failed" }
         },
@@ -135,8 +135,17 @@ priv fn wait_authorizations(order: std.json.Value, account: [u8; 32], kid: str, 
                     fail err
                 },
             }
-            clear_http01(token)
             nonce = posted
+            let polled: str = match (try poll_authz(url, account, kid, nonce)) {
+                .Ok(next3) => next3,
+                .Err(err) => {
+                    clear_http01(token)
+                    fail err
+                },
+            }
+            clear_http01(token)
+            nonce = polled
+            continue
         }
         nonce = poll_authz(url, account, kid, nonce)?
     }

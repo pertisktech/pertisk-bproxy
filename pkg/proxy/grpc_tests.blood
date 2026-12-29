@@ -1,0 +1,86 @@
+namespace bp.proxy
+
+fn bag_ct(method: str, content_type: str) -> HeaderBag {
+    HeaderBag {
+        method: method.clone(),
+        pairs: [bp.config.HeaderPair { name: "content-type", value: content_type.clone() }],
+    }
+}
+
+test "grpc-web content type is not native grpc" {
+    let bag: HeaderBag = bag_ct("POST", "application/grpc-web+proto")
+    assert !is_native_grpc(bag)
+    assert is_grpc_web(bag, "POST", "/api/omni.resources.ResourceService/Get")
+}
+
+test "grpc-metadata classifies grpc-web on rpc paths only" {
+    let bag: HeaderBag = HeaderBag {
+        method: "POST",
+        pairs: [bp.config.HeaderPair { name: "grpc-metadata-foo", value: "bar" }],
+    }
+    assert !is_grpc_web(bag, "GET", "/assets/config.json")
+    assert is_grpc_web(bag, "POST", "/api/omni.resources.ResourceService/Get")
+}
+
+test "connect json is not grpc" {
+    let bag: HeaderBag = HeaderBag {
+        method: "POST",
+        pairs: [
+            bp.config.HeaderPair { name: "content-type", value: "application/json" },
+            bp.config.HeaderPair { name: "connect-protocol-version", value: "1" },
+        ],
+    }
+    let class: GrpcClass = classify_grpc(bag, "POST", "/api/omni.resources.ResourceService/Watch", "omni.pertisk.com", true)
+    assert !class.grpc
+    assert !class.grpc_web
+    assert class.connect
+    assert is_long_lived(class, "POST", "/api/omni.resources.ResourceService/Watch", bag)
+}
+
+test "omni ui forces grpc-web on /api native content type" {
+    let bag: HeaderBag = bag_ct("POST", "application/grpc")
+    let class: GrpcClass = classify_grpc(bag, "POST", "/api/omni.resources.ResourceService/Get", "omni.pertisk.com", true)
+    assert class.grpc
+    assert class.grpc_web
+    assert !uses_h2_upstream(class)
+}
+
+test "machine api keeps native grpc on /api paths" {
+    let bag: HeaderBag = bag_ct("POST", "application/grpc")
+    let class: GrpcClass = classify_grpc(bag, "POST", "/api/cosi.resource.State/Get", "api.omni.pertisk.com", true)
+    assert class.grpc
+    assert !class.grpc_web
+    assert uses_h2_upstream(class)
+    assert is_h2c_only_upstream("api.omni.pertisk.com", 8090)
+}
+
+test "native grpc without api prefix uses h2" {
+    let bag: HeaderBag = bag_ct("POST", "application/grpc")
+    let class: GrpcClass = classify_grpc(bag, "POST", "/omni.resources.ResourceService/Watch", "svc.example", false)
+    assert class.grpc
+    assert !class.grpc_web
+    assert uses_h2_upstream(class)
+    assert native_upstream_path("/api/pkg.Svc/Meth", true) == "/pkg.Svc/Meth"
+}
+
+test "cookie headers merge" {
+    let bag: HeaderBag = HeaderBag {
+        method: "GET",
+        pairs: [
+            bp.config.HeaderPair { name: "Cookie", value: "a=1" },
+            bp.config.HeaderPair { name: "cookie", value: "b=2" },
+        ],
+    }
+    let .Some(cookie) = merged_cookie(bag) else {
+        assert false
+        return
+    }
+    assert cookie == "a=1; b=2"
+}
+
+test "native grpc requires http2 post" {
+    let class: GrpcClass = GrpcClass { grpc: true, grpc_web: false, connect: false }
+    assert validate_grpc("GET", true, class).is_some()
+    assert validate_grpc("POST", false, class).is_some()
+    assert validate_grpc("POST", true, class).is_none()
+}

@@ -24,6 +24,7 @@ pub struct Counters {
     pub bot_blocked_total: u64 = 0,
     pub captcha_passed_total: u64 = 0,
     pub captcha_failed_total: u64 = 0,
+    pub grpc_requests_total: u64 = 0,
 }
 
 /// One admin Logs-page entry.
@@ -61,6 +62,9 @@ pub struct Observation {
     pub bytes_in: u64 = 0,
     pub bytes_out: u64 = 0,
     pub status: u16 = 0,
+    pub h3: bool = false,
+    pub h2: bool = false,
+    pub grpc: bool = false,
 }
 
 /// Prometheus metrics, access logs, and the in-process ring.
@@ -114,6 +118,11 @@ pub fn Ring.to_json(ring: Ring, limit: u64) -> str {
 
 /// Prometheus text exposition for the `pertisk_*` series.
 pub fn prometheus_text(c: Counters) -> str {
+    prometheus_with_sites(c, Map.new(), Map.new())
+}
+
+/// Prometheus text including per-host HTTP/3 counters.
+pub fn prometheus_with_sites(c: Counters, site_h3: Map<str, u64>, site_h2: Map<str, u64>) -> str {
     let out: str = ""
     push_counter(mut out, "pertisk_http_requests_total", "Total number of HTTP requests processed", c.http_requests_total)
     push_counter(mut out, "pertisk_https_requests_total", "Total number of HTTPS requests processed", c.https_requests_total)
@@ -121,8 +130,10 @@ pub fn prometheus_text(c: Counters) -> str {
     push_counter(mut out, "pertisk_h2_requests_total", "Total number of HTTP/2 requests processed", c.h2_requests_total)
     out.push("# HELP pertisk_h3_vs_h2_ratio Ratio of HTTP/3 requests to HTTP/2 requests\n")
     out.push("# TYPE pertisk_h3_vs_h2_ratio gauge\n")
-    out.push("pertisk_h3_vs_h2_ratio 0\n")
-    push_counter(mut out, "pertisk_grpc_requests_total", "Total number of gRPC requests processed", 0)
+    out.push("pertisk_h3_vs_h2_ratio ${h3_ratio(c)}\n")
+    push_site_counters(mut out, "pertisk_site_h3_requests_total", "Total number of HTTP/3 requests per host", site_h3)
+    push_site_counters(mut out, "pertisk_site_h2_requests_total", "Total number of HTTP/2 requests per host", site_h2)
+    push_counter(mut out, "pertisk_grpc_requests_total", "Total number of gRPC requests processed", c.grpc_requests_total)
     push_counter(mut out, "pertisk_upstream_errors_total", "Total number of upstream errors", c.upstream_errors_total)
     out.push("# HELP pertisk_active_connections Current number of active connections\n")
     out.push("# TYPE pertisk_active_connections gauge\n")
@@ -162,7 +173,7 @@ pub fn response_entry(obs: Observation, duration_ms: u64) -> LogEntry needs { st
         duration_ms: .Some(duration_ms),
         message: "",
         entry_type: "response",
-        protocol: .Some(if obs.https { "https" } else { "http/1.1" }),
+        protocol: .Some(if obs.h3 { "h3" } else if obs.h2 { "h2" } else if obs.https { "https" } else { "http/1.1" }),
         encoding: .None,
         method: .Some(obs.method.clone()),
     }
@@ -264,4 +275,21 @@ priv fn push_counter(mut out: str, name: str, help: str, value: u64) {
     out.push("# HELP $name $help\n")
     out.push("# TYPE $name counter\n")
     out.push("$name $value\n")
+}
+
+priv fn push_site_counters(mut out: str, name: str, help: str, series: Map<str, u64>) {
+    out.push("# HELP $name $help\n")
+    out.push("# TYPE $name counter\n")
+    for host in series.keys_view() {
+        if series.lookup(host) is .Some(value) {
+            out.push("$name{host=\"$host\"} $value\n")
+        }
+    }
+}
+
+/// HTTP/3 share of HTTP/2+HTTP/3 traffic. Zero when neither protocol has requests.
+pub fn h3_ratio(c: Counters) -> f64 {
+    let den: u64 = c.h2_requests_total + c.h3_requests_total
+    if den == 0 { return 0.0 }
+    c.h3_requests_total.to_f64() / den.to_f64()
 }

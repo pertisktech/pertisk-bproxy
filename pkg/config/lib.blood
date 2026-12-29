@@ -160,6 +160,7 @@ pub struct Site {
     pub waf_policy_id: Option<str> = .None,
     pub geoip: GeoIpPolicy = GeoIpPolicy {},
     pub security: SecurityPolicy = SecurityPolicy {},
+    pub http3_alt_svc_enabled: bool = true,
 }
 
 /// Legacy `routes:` list entry used by `routes.yaml`.
@@ -532,6 +533,7 @@ priv fn parse_sites(root: std.json.Value) -> Vec<Site> {
         }
         let geoip: GeoIpPolicy = if item.get_view("geoip") is .Some(g) { parse_geoip(g) } else { GeoIpPolicy {} }
         let security: SecurityPolicy = if item.get_view("security") is .Some(s) { parse_security(s) } else { SecurityPolicy {} }
+        let alt_svc: bool = json_bool(item, "http3_alt_svc_enabled") ?? true
         out.push(Site {
             host: move host,
             backend: move backend,
@@ -542,6 +544,7 @@ priv fn parse_sites(root: std.json.Value) -> Vec<Site> {
             waf_policy_id: json_str(item, "waf_policy_id"),
             geoip,
             security,
+            http3_alt_svc_enabled: alt_svc,
         })
     }
     out

@@ -1,0 +1,11 @@
+routes:
+  - host: acme.example.com
+    path: /
+    path_type: prefix
+    upstream: http://127.0.0.1:18081
+tls:
+  - hosts: [acme.example.com]
+    source:
+      type: acme
+      email: lab@pertisk.tech
+      challenge: http01

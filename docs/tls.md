@@ -4,20 +4,41 @@ Blood toolchain 0.0.26. Lab only: Blood TLS and crypto are unaudited.
 
 ## Listen
 
-HTTPS binds `LISTEN_HTTPS` (default `0.0.0.0:443`) only when at least one readable file cert exists:
+HTTPS binds `LISTEN_HTTPS` (default `0.0.0.0:443`) when a readable identity exists:
 
 - `tls:` file entries in `ROUTES_CONFIG`
-- or `TLS_CERT_PATH` + `TLS_KEY_PATH`
+- `TLS_CERT_PATH` + `TLS_KEY_PATH`
+- PEM rows in the certificates table (uploaded or ACME)
 
-Pending ACME does not bind yet (T13). Ingress always-on SNI bind is T16.
+`tls:` `source.type: acme` waits on HTTP and binds HTTPS after Auto-SSL writes the first cert. The HTTPS loop reloads identities when `tls_generation` changes, so a new cert is served without a process restart. Ingress always-on SNI bind is T16.
 
-HTTP keeps listening on `LISTEN_HTTP`. The HTTPS reactor reuses the T03 reverse-proxy engine and sets `X-Forwarded-Proto: https`.
+HTTP keeps listening on `LISTEN_HTTP`. HTTP-01 answers `GET /.well-known/acme-challenge/{token}` on that listener. The HTTPS reactor reuses the T03 reverse-proxy engine and sets `X-Forwarded-Proto: https`.
 
 ## Certificates
 
 `tls.ServerIdentity.from_pem` loads the chain and key. Mismatched pairs fail with `KeyMismatch`. Encrypted PEM keys fail with `EncryptedKey`.
 
-Lab certs in `pkg/tlsfront/testdata/` are RSA-2048 leaves (`CA:FALSE`, `serverAuth`). Blood rejected the LibreSSL P-256 certs generated on this machine (`UnsupportedKey`).
+Lab certs in `pkg/tlsfront/testdata/` include RSA-2048 leaves (`CA:FALSE`, `serverAuth`) and a P-256 PKCS#8 pair used by ACME identities.
+
+## ACME
+
+Blood 0.0.26 has no ACME package. `bp.acme` talks to the directory with `http.Client` and ES256 JOSE. Staging is the default (`PERTISK_ACME_STAGING` unset or truthy). Override the directory with `PERTISK_ACME_DIRECTORY`. Production Let's Encrypt needs `PERTISK_ACME_STAGING=0` after T20.
+
+Auto-SSL waits 3s after boot, retries at 120s, then runs on config kick or every 12h. Renewal drops ACME rows that expire within 30 days. Account keys live next to the DB at `acme/account.hex`.
+
+HTTP-01 is the default challenge. Wildcards need DNS-01. DNS providers: Cloudflare, DigitalOcean, Route53, GoDaddy, Linode, Hetzner, DuckDNS, Namecheap, OVH, Google Cloud DNS, Azure, Gandi.
+
+Lab mock (signs the proxy CSR after fetching HTTP-01):
+
+```sh
+ACME_HTTP01_BASE=http://127.0.0.1:18180 python3 scripts/acme_mock.py
+LISTEN_HTTP=127.0.0.1:18180 LISTEN_HTTPS=127.0.0.1:18445 \
+  PERTISK_ACME_DIRECTORY=http://127.0.0.1:14000/directory \
+  ROUTES_CONFIG=examples/routes-acme.yaml ROUTES_WATCH=false ./bproxy
+curl --resolve acme.example.com:18445:127.0.0.1 https://acme.example.com:18445/api/x -k
+```
+
+Account keys and JOSE inherit the unaudited Blood crypto warning.
 
 ## SNI
 

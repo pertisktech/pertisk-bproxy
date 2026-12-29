@@ -163,6 +163,8 @@ priv fn env_or_default(key: str, defaults: Vec<str>) -> str needs { std.sys.Env,
 
 priv fn country_defaults() -> Vec<str> {
     [
+        "/var/lib/pertisk-bproxy/geoip/GeoLite2-Country.mmdb",
+        "/var/lib/pertisk-bproxy/geoip/country.tsv",
         "/var/lib/pertisk-b-proxy/geoip/GeoLite2-Country.mmdb",
         "/var/lib/pertisk-b-proxy/geoip/country.tsv",
         "/var/lib/pertisk-proxy/geoip/GeoLite2-Country.mmdb",
@@ -173,6 +175,8 @@ priv fn country_defaults() -> Vec<str> {
 
 priv fn asn_defaults() -> Vec<str> {
     [
+        "/var/lib/pertisk-bproxy/geoip/GeoLite2-ASN.mmdb",
+        "/var/lib/pertisk-bproxy/geoip/ip2asn-combined.tsv",
         "/var/lib/pertisk-b-proxy/geoip/GeoLite2-ASN.mmdb",
         "/var/lib/pertisk-b-proxy/geoip/ip2asn-combined.tsv",
         "/var/lib/pertisk-proxy/geoip/GeoLite2-ASN.mmdb",

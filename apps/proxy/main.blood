@@ -1,7 +1,7 @@
 namespace bproxy
 
 pub fn banner() -> str {
-    "pertisk-b-proxy\n"
+    "pertisk-bproxy\n"
 }
 
 /// Parse `LISTEN_HTTP` into a socket address, including `[::]` dual-stack binds.
@@ -99,13 +99,38 @@ fn clone_hosts(hosts: Vec<str>) -> Vec<str> {
 
 fn clone_tls_entries(entries: Vec<bp.config.TlsEntry>) -> Vec<bp.config.TlsEntry> {
     let out: Vec<bp.config.TlsEntry> = []
-    for entry in entries { out.push(bp.config.clone_tls_entry(entry)) }
+    for entry in entries {
+        out.push(bp.config.TlsEntry {
+            hosts: clone_hosts(entry.hosts),
+            kind: entry.kind.clone(),
+            cert: entry.cert.clone(),
+            key: entry.key.clone(),
+            email: entry.email.clone(),
+            challenge: entry.challenge.clone(),
+            dns_provider: entry.dns_provider.clone(),
+            dns_provider_type: entry.dns_provider_type.clone(),
+            dns_credentials: clone_str_map(entry.dns_credentials),
+        })
+    }
     out
 }
 
-fn clone_opt_text(value: Option<str>) -> Option<str> {
-    if value is .Some(text) { return .Some(text.clone()) }
-    .None
+fn clone_str_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for key in src.keys_view() {
+        if src.get_cloned(key) is .Some(value) {
+            out.insert(key.clone(), value)
+        }
+    }
+    out
+}
+
+fn acme_in_json(json: str) -> bool {
+    if json.trim().is_empty() { return false }
+    let doc: bp.config.Document = bp.config.load_from_str(json) catch {
+        bp.config.LoadError { .. } => return false,
+    }
+    bp.config.has_acme_entries(doc.tls)
 }
 
 fn load_https(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, db_path: str) -> tls.TlsServer needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { bp.tlsfront.LoadError } {
@@ -159,6 +184,97 @@ fn maybe_auto_ssl(db_path: str, move routes: Shared<Mutex<bp.proxy.LiveState>>) 
 
 fn listen_https_addr() -> str needs { std.sys.Env } {
     env_or("LISTEN_HTTPS", env_or("PERTISK_HTTPS_ADDR", "0.0.0.0:443"))
+}
+
+fn enable_h3() -> bool needs { std.sys.Env } {
+    env_flag("ENABLE_H3", true)
+}
+
+fn listen_h3_addr() -> str needs { std.sys.Env } {
+    std.sys.Env.var("LISTEN_H3_UDP") ?? std.sys.Env.var("PERTISK_HTTP3_ADDR") ?? listen_https_addr()
+}
+
+fn load_h3_pem(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, db_path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if cert_path is .Some(cert) && key_path is .Some(key) {
+        if ((try std.sys.Fs.exists(cert)).ok() ?? false) && ((try std.sys.Fs.exists(key)).ok() ?? false) {
+            let cert_pem: str = std.sys.Fs.read_text(cert) catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("h3 cert read failed on $path: $kind")
+                    ""
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("h3 cert is not UTF-8 PEM: $cert")
+                    ""
+                },
+            }
+            let key_pem: str = std.sys.Fs.read_text(key) catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("h3 key read failed on $path: $kind")
+                    ""
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("h3 key is not UTF-8 PEM: $key")
+                    ""
+                },
+            }
+            if !cert_pem.trim().is_empty() && !key_pem.trim().is_empty() {
+                return .Some((cert_pem, key_pem))
+            }
+        }
+    }
+    for entry in entries {
+        if entry.kind == "kubernetes" || entry.kind == "acme" { continue }
+        let .Some(cert) = entry.cert else { continue }
+        let .Some(key) = entry.key else { continue }
+        let cert_pem: str = std.sys.Fs.read_text(cert) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let key_pem: str = std.sys.Fs.read_text(key) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if cert_pem.trim().is_empty() || key_pem.trim().is_empty() { continue }
+        return .Some((cert_pem, key_pem))
+    }
+    for bundle in db_pems(db_path) {
+        if bundle.cert_pem.trim().is_empty() || bundle.key_pem.trim().is_empty() { continue }
+        return .Some((bundle.cert_pem.clone(), bundle.key_pem.clone()))
+    }
+    .None
+}
+
+priv fn serve_h3_loop(
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    listen: str,
+    deny: bool,
+    entries: Vec<bp.config.TlsEntry>,
+    cert_path: Option<str>,
+    key_path: Option<str>,
+    db_path: str,
+) -> u8 needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
+    let running: bool = true
+    while running {
+        if (Shared.with_mutex(routes) { mut live => live.stop }) {
+            running = false
+            continue
+        }
+        match load_h3_pem(entries, cert_path, key_path, db_path) {
+            .None => {
+                std.sys.Clock.sleep(std.time.seconds(1))
+            },
+            .Some(pair) => {
+                let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
+                let code: u8 = bp.h3front.serve_once(routes.share(), listen, pair.0, pair.1, deny, seen)
+                if code != 0 {
+                    Shared.release_mutex(move routes)
+                    return code
+                }
+            },
+        }
+    }
+    Shared.release_mutex(move routes)
+    0
 }
 
 fn pipe_config() -> http.PipeConfig {
@@ -459,24 +575,43 @@ priv fn run_data_plane(
     https: u16,
     drain: u64,
     want_tls: bool,
+    wait_https: bool,
     entries: Vec<bp.config.TlsEntry>,
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
     want_metrics: bool,
     metrics_addr: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, quic.Native } {
     let served: u8 = 0
+    let https_loop: bool = want_tls || wait_https
+    let want_h3: bool = enable_h3() && https_loop
+    let h3_listen: str = listen_h3_addr()
+    let h3_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let h3_entries: Vec<bp.config.TlsEntry> = clone_tls_entries(entries)
+    let h3_cert: Option<str> = cert_path.clone()
+    let h3_key: Option<str> = key_path.clone()
+    let h3_db: str = db_path.clone()
     scope {
+        let h3_task = fork {
+            if !want_h3 {
+                Shared.release_mutex(h3_routes.share())
+                0
+            } else {
+                provide { http.Client.Reactor(acme_client()), http.DnsLookup } {
+                    serve_h3_loop(h3_routes.share(), h3_listen, deny, h3_entries, h3_cert, h3_key, h3_db)
+                }
+            }
+        }
     if want_metrics {
         match (try bind_listen(metrics_addr)) {
             .Err(std.sys.IoError { path: io_path, kind }) => {
                 bp.log.warn("metrics port unavailable on $io_path: $kind")
-                if want_tls {
+                if https_loop {
                     match (try load_https(entries, cert_path, key_path, db_path)) {
                         .Err(bp.tlsfront.LoadError { message }) => {
-                            if bp.config.has_acme_entries(entries) {
-                                std.sys.Stdio.eprintln("tls: waiting for ACME certificate ($message)")
+                            if wait_https {
+                                std.sys.Stdio.eprintln("tls: waiting for certificate ($message)")
                                 served = serve_https_reload(
                                     move listener,
                                     routes.share(),
@@ -532,11 +667,11 @@ priv fn run_data_plane(
                 let metrics_task = fork {
                     serve_metrics(std.os.from_raw(metrics_raw), metrics_routes.share(), drain)
                 }
-                if want_tls {
+                if https_loop {
                     match (try load_https(entries, cert_path, key_path, db_path)) {
                         .Err(bp.tlsfront.LoadError { message }) => {
-                            if bp.config.has_acme_entries(entries) {
-                                std.sys.Stdio.eprintln("tls: waiting for ACME certificate ($message)")
+                            if wait_https {
+                                std.sys.Stdio.eprintln("tls: waiting for certificate ($message)")
                                 served = serve_https_reload(
                                     move listener,
                                     routes.share(),
@@ -592,11 +727,11 @@ priv fn run_data_plane(
                 Shared.release_mutex(move metrics_routes)
             },
         }
-    } else if want_tls {
+    } else if https_loop {
         match (try load_https(entries, cert_path, key_path, db_path)) {
             .Err(bp.tlsfront.LoadError { message }) => {
-                if bp.config.has_acme_entries(entries) {
-                    std.sys.Stdio.eprintln("tls: waiting for ACME certificate ($message)")
+                if wait_https {
+                    std.sys.Stdio.eprintln("tls: waiting for certificate ($message)")
                     served = serve_https_reload(
                         move listener,
                         routes.share(),
@@ -645,6 +780,11 @@ priv fn run_data_plane(
             drain,
         )
     }
+        match std.tasks.Task.join(move h3_task) {
+            .Ok(code) => { if code != 0 { served = code } },
+            .Err(_) => { served = 1 },
+        }
+        Shared.release_mutex(move h3_routes)
     }
     Shared.release_mutex(move routes)
     std.sync.Sink.release(move sink)
@@ -663,7 +803,7 @@ priv fn serve_https_reload(
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup } {
     let http_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
@@ -686,6 +826,7 @@ priv fn serve_https_reload(
             code
         }
         let running: bool = true
+        let logged_load: bool = false
         while running {
             if (Shared.with_mutex(routes) { mut live => live.stop }) {
                 running = false
@@ -693,7 +834,13 @@ priv fn serve_https_reload(
             }
             maybe_auto_ssl(db_path, routes.share())
             match (try load_https(entries, cert_path, key_path, db_path)) {
-                .Err(_) => std.sys.Clock.sleep(std.time.seconds(1)),
+                .Err(bp.tlsfront.LoadError { message }) => {
+                    if !logged_load && !db_pems(db_path).is_empty() {
+                        std.sys.Stdio.eprintln("tls: $message")
+                        logged_load = true
+                    }
+                    std.sys.Clock.sleep(std.time.seconds(1))
+                },
                 .Ok(tls_server) => {
                     let code: u8 = serve_https_once(
                         routes.share(),
@@ -728,111 +875,20 @@ priv fn serve_https_once(
     https: u16,
     drain: u64,
     move tls_server: tls.TlsServer,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.PipeLane } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup } {
     let https_listen: str = listen_https_addr()
-    let https_fd: std.os.Fd = bind_listen(https_listen) catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("https bind failed on $path: $kind")
-            tls.TlsServer.close(move tls_server)
-            Shared.release_mutex(move routes)
-            std.sync.Sink.release(move sink)
-            std.sys.Clock.sleep(std.time.seconds(1))
-            return 0
-        },
-    }
-    std.sys.Net.set_nonblocking(https_fd, true) catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("https nonblocking failed on $path: $kind")
-            std.sys.Net.close_quiet(move https_fd)
-            tls.TlsServer.close(move tls_server)
-            Shared.release_mutex(move routes)
-            std.sync.Sink.release(move sink)
-            return 1
-        },
-    }
-    let https_bind_port: u16 = std.sys.Net.local_port(https_fd) catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("https local port failed on $path: $kind")
-            std.sys.Net.close_quiet(move https_fd)
-            tls.TlsServer.close(move tls_server)
-            Shared.release_mutex(move routes)
-            std.sync.Sink.release(move sink)
-            return 1
-        },
-    }
-    let (bound, handle) = http.BoundServer.from_listener(
-        move https_fd,
-        http.BoundAddr.Tcp { addr: 0, port: https_bind_port },
-        server_config(https_bind_port, drain),
-    )
-    std.sys.Stdio.write_out("listening tls on $https_listen alpn=http/1.1 tls=1.3\n") catch {
-        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tls listen log failed on $path: $kind"),
-    }
+    let _https_port: u16 = https
+    let _drain_ms: u64 = drain
     let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
-    let watch_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
-    let watch_handle: http.ServerHandle = handle.share()
-    let https_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
-    let https_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
-    let https_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
-    let served: u8 = 0
-    scope {
-        let watcher = fork {
-            watch_https_generation(watch_routes.share(), watch_handle.share(), seen)
-        }
-        try {
-            provide {
-                bp.proxy.Engine(move https_routes, https_sink, deny, false, https, true),
-                bp.proxy.Reloader(move https_reload),
-                http.SseHub.None,
-                http.WorkerLane.None,
-                http.PipeLane.Live(pipe_config()),
-                http.DnsLookup,
-            } {
-                http.BoundServer.run_tls(move bound, move tls_server)?
-            }
-        } catch {
-            std.sys.IoError { path: io_path, kind } => {
-                std.sys.Stdio.eprintln("https io error on $io_path: $kind")
-                served = 1
-            },
-            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                log_route_conflict()
-                served = 1
-            },
-        }
-        http.ServerHandle.shutdown(handle)
-        match std.tasks.Task.join(move watcher) {
-            .Ok(_) => {},
-            .Err(_) => {},
-        }
-        http.ServerHandle.release(move handle)
-        http.ServerHandle.release(move watch_handle)
-        std.sync.Sink.release(move https_sink)
+    let served: u8 = provide {
+        http.Client.Reactor(acme_client()),
+        http.DnsLookup,
+    } {
+        bp.h2front.serve_once(routes.share(), https_listen, move tls_server, deny, seen)
     }
-    Shared.release_mutex(move watch_routes)
     Shared.release_mutex(move routes)
     std.sync.Sink.release(move sink)
     served
-}
-
-priv fn watch_https_generation(move routes: Shared<Mutex<bp.proxy.LiveState>>, move handle: http.ServerHandle, seen: u64) -> u8 needs { std.sys.Clock } {
-    let running: bool = true
-    while running {
-        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
-        let snap: (bool, u64, u64, u64, u64, u64, u64) = Shared.with_mutex(routes) { mut live =>
-            (live.stop, live.tls_generation, live.acme_stage, live.acme_boot_ms, live.acme_last_ms, live.acme_kick, live.acme_seen_kick)
-        }
-        if snap.0 || snap.1 != seen || acme_due(snap.2, snap.3, snap.4, snap.5, snap.6, now_ms) {
-            http.ServerHandle.shutdown(handle)
-            Shared.release_mutex(move routes)
-            http.ServerHandle.release(move handle)
-            return 0
-        }
-        std.sys.Clock.sleep(std.time.seconds(1))
-    }
-    Shared.release_mutex(move routes)
-    http.ServerHandle.release(move handle)
-    0
 }
 
 pub fn main() -> u8 {
@@ -854,9 +910,15 @@ pub fn main() -> u8 {
             let entries: Vec<bp.config.TlsEntry> = tls_entries(path)?
             let cert_path: Option<str> = std.sys.Env.var("TLS_CERT_PATH")
             let key_path: Option<str> = std.sys.Env.var("TLS_KEY_PATH")
-            let want_tls: bool = want_https(entries, cert_path, key_path, store_path)
+            let stored_acme: bool = acme_in_json(live.config_json)
+            let want_tls: bool = want_https(entries, cert_path, key_path, store_path) || stored_acme
+            let wait_https: bool = stored_acme || bp.config.has_acme_entries(entries)
             std.sys.Stdio.write_out("listening on $listen routes=$count\n")?
             let listener: std.os.Fd = bind_listen(listen)?
+            let h3_on: bool = enable_h3()
+            let h3_addr: str = listen_h3_addr()
+            let h3_port: u16 = parse_listen_addr(h3_addr).port()
+            bp.proxy.set_h3(mut live, h3_on && (want_tls || wait_https), h3_port, if h3_on { h3_addr.clone() } else { "" })
             let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
             let jobs: std.sync.Channel<bp.proxy.SpliceJob> = std.sync.Channel.new(0)
             let sink: std.sync.Sink<bp.proxy.SpliceJob> = jobs.sink()
@@ -865,9 +927,10 @@ pub fn main() -> u8 {
             let metrics_addr: str = metrics_listen()
             let want_management: bool = management_enabled()
             let management_addr: str = management_listen()
+            let wait_https_loop: bool = wait_https || want_management
             bp.log.info("starting data plane listen=$listen metrics=$metrics_addr management=$management_addr")
             let served: u8 = 0
-            provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(acme_client()) } {
+            provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(acme_client()), quic.Native } {
                 scope {
                     let splicer = fork { bp.proxy.run_splicer(jobs) }
                     let mgmt_state: bp.admin.State = bp.admin.State.from_env(
@@ -892,6 +955,7 @@ pub fn main() -> u8 {
                                     https,
                                     drain,
                                     want_tls,
+                                    wait_https_loop,
                                     entries,
                                     cert_path,
                                     key_path,
@@ -915,6 +979,7 @@ pub fn main() -> u8 {
                                     https,
                                     drain,
                                     want_tls,
+                                    wait_https_loop,
                                     entries,
                                     cert_path,
                                     key_path,
@@ -939,6 +1004,7 @@ pub fn main() -> u8 {
                             https,
                             drain,
                             want_tls,
+                            wait_https_loop,
                             entries,
                             cert_path,
                             key_path,
@@ -978,7 +1044,7 @@ pub fn main() -> u8 {
 }
 
 test "prints binary name" {
-    assert banner() == "pertisk-b-proxy\n"
+    assert banner() == "pertisk-bproxy\n"
 }
 
 test "parses listen addresses" {

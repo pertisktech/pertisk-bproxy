@@ -44,6 +44,27 @@ test "loads JSON routes" {
     assert doc.routes[0].path == "/"
 }
 
+test "loads tls ACME entries" {
+    let yaml: str = """
+routes:
+  - host: acme.example.com
+    path: /
+    upstream: http://127.0.0.1:18081
+tls:
+  - hosts: [acme.example.com]
+    source:
+      type: acme
+      email: lab@pertisk.tech
+      challenge: http01
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert doc.tls.len() == 1
+    assert is_acme_entry(doc.tls[0])
+    assert doc.tls[0].email == .Some("lab@pertisk.tech")
+    assert doc.tls[0].challenge == "http01"
+    assert has_acme_entries(doc.tls)
+}
+
 test "loads tls file entries" {
     let yaml: str = """
 routes:
@@ -66,6 +87,22 @@ tls:
     assert doc.tls[0].key == .Some("/tmp/key.pem")
 }
 
+test "site can disable http3 alt-svc" {
+    let yaml: str = """
+sites:
+  - host: test.example
+    backend: api
+    http3_alt_svc_enabled: false
+    routes: []
+backends:
+  - name: api
+    upstreams:
+      - addr: "127.0.0.1:8080"
+"""
+    let doc: Document = load_from_str(yaml)?
+    assert !doc.sites[0].http3_alt_svc_enabled
+}
+
 test "loads backend algorithm health and consul" {
     let yaml: str = """
 sites:
@@ -85,6 +122,7 @@ consul:
   address: http://127.0.0.1:8500
 """
     let doc: Document = load_from_str(yaml)?
+    assert doc.sites[0].http3_alt_svc_enabled
     assert doc.backends[0].algorithm == "round-robin"
     assert doc.backends[0].health_path == .Some("/healthz")
     assert doc.backends[0].health_interval_secs == 5

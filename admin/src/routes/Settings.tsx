@@ -336,7 +336,7 @@ export function Settings() {
                 <option value="medium">Medium</option>
                 <option value="unsafe">Unsafe</option>
               </select>
-              <span className="mt-1 block text-xs">Takes effect after pertisk-b-proxy restarts.</span>
+              <span className="mt-1 block text-xs">Takes effect after pertisk-bproxy restarts.</span>
             </label>
             <label className="text-sm text-text-secondary">
               JWT secret

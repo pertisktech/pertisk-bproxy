@@ -65,6 +65,20 @@ priv fn der_ia5(text: str) -> Vec<u8> {
     der_wrap(0x16, std.bytes.of_str(text))
 }
 
+priv fn der_printable(text: str) -> Vec<u8> {
+    der_wrap(0x13, std.bytes.of_str(text))
+}
+
+priv fn oid_common_name() -> Vec<u8> {
+    [0x55, 0x04, 0x03]
+}
+
+/// X.501 subject with a single commonName, used so Blood TLS can parse the issued leaf.
+priv fn subject_cn(host: str) -> Vec<u8> {
+    let atv: Vec<u8> = der_seq(concat(der_oid(oid_common_name()), der_printable(host)))
+    der_seq(der_set(atv))
+}
+
 priv fn der_ctx(tag: u8, body: Vec<u8>) -> Vec<u8> {
     der_wrap(0xa0 + tag, body)
 }
@@ -123,7 +137,9 @@ pub fn csr_p256(scalar: [u8; 32], hosts: Vec<str>) -> Vec<u8> fails { DerError }
     tls.p256_public_into(scalar, mut public)
     let info_body: Vec<u8> = []
     for b in der_int0() { info_body.push(b) }
-    for b in der_seq([]) { info_body.push(b) }
+    let cn: str = hosts[0].trim().clone()
+    if cn.is_empty() { fail DerError { message: "CSR needs a host name" } }
+    for b in subject_cn(cn) { info_body.push(b) }
     for b in spki_p256(public) { info_body.push(b) }
     let attr: Vec<u8> = der_seq(concat(der_oid(oid_ext_req()), der_set(san_ext(hosts))))
     for b in der_ctx(0, attr) { info_body.push(b) }

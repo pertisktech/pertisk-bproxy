@@ -1,0 +1,5 @@
+namespace bp.h2front
+
+test "h2 front package loads" {
+    assert ready()
+}

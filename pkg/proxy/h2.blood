@@ -1,0 +1,488 @@
+namespace bp.proxy
+
+/// Buffered front reply, including HTTP/2 trailers for native gRPC.
+pub struct FrontReply {
+    pub status: u16 = 200,
+    pub content_type: str = "",
+    pub headers: Vec<bp.config.HeaderPair> = [],
+    pub body: Vec<u8> = [],
+    pub trailers: Vec<bp.config.HeaderPair> = [],
+}
+
+/// Reverse-proxy dispatch for HTTPS HTTP/1.1 and HTTP/2 fronts.
+pub fn dispatch_front(
+    routes: Shared<Mutex<LiveState>>,
+    default_deny: bool,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    trailers: Vec<bp.config.HeaderPair>,
+    client: str,
+    https: bool,
+    h2: bool,
+) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
+    begin_obs_front(routes, request_id, method, host, path, client, body.len(), https, h2)
+    let class: GrpcClass = classify_grpc(bag, method_name(method), path, host, omni_enabled())
+    if class.grpc { mark_obs_grpc(routes, request_id) }
+    let answered: FrontReply = dispatch_front_inner(routes, default_deny, request_id, method, host, path, query, bag, body, trailers, client, https, h2, class)
+    let with_alt: FrontReply = with_alt_svc_front(routes, request_id, move answered)
+    set_obs_status(routes, request_id, with_alt.status)
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            live.pending_obs.insert(request_id, with_bytes_out(obs, with_alt.body.len()))
+        }
+    }
+    finish_obs(routes, request_id)
+    with_alt
+}
+
+/// Convert a buffered HTTP response into a front reply.
+pub fn reply_from_response(move res: http.Response) -> FrontReply {
+    let headers: Vec<bp.config.HeaderPair> = []
+    for line in res.headers.split("\r\n") {
+        if line.trim().is_empty() { continue }
+        match (try line.find(":")) {
+            .Err(std.NotFound { .. }) => {},
+            .Ok(at) => {
+                let name: str = line[0..at].trim().clone()
+                let value: str = if at + 1 < line.len() { line[at + 1..line.len()].trim().clone() } else { "" }
+                if !name.is_empty() {
+                    headers.push(bp.config.HeaderPair { name, value })
+                }
+            },
+        }
+    }
+    FrontReply {
+        status: res.status,
+        content_type: res.content_type.clone(),
+        headers,
+        body: response_body_bytes(res),
+        trailers: [],
+    }
+}
+
+priv fn dispatch_front_inner(
+    routes: Shared<Mutex<LiveState>>,
+    default_deny: bool,
+    request_id: u64,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    trailers: Vec<bp.config.HeaderPair>,
+    client: str,
+    https: bool,
+    h2: bool,
+    class: GrpcClass,
+) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if looks_unmatched_front(path) {
+        let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+        if table.match_hit(host, path) is .Some(matched) {
+            if t12_response(routes, matched, clone_bag_front(bag), client, path, query) is .Some(blocked) {
+                return reply_from_response(with_pairs(move blocked, matched.security_headers))
+            }
+        }
+        return reply_from_response(http.Response.text(404, "not found"))
+    }
+    if is_health_probe(method, path) {
+        return reply_from_response(health_response(path, method))
+    }
+    if http01_response(routes, method, path) is .Some(chall) {
+        return reply_from_response(move chall)
+    }
+    if path == "/metrics" {
+        let snap: (bp.metrics.Counters, Map<str, u64>, Map<str, u64>) = Shared.with_mutex(routes) { mut live =>
+            (clone_counters(live.metrics), clone_u64_map(live.site_h3_requests_total), clone_u64_map(live.site_h2_requests_total))
+        }
+        return reply_from_response(metrics_response_sites(snap.0, snap.1, snap.2))
+    }
+    let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+    if default_deny && !table.has_host(host) {
+        return reply_from_response(http.Response.text(404, "not found"))
+    }
+    let .Some(matched) = table.match_hit(host, path) else {
+        return reply_from_response(http.Response.text(404, "not found"))
+    }
+    let resolved: Option<bp.router.Hit> = Shared.with_mutex(routes) { mut live => resolve_hit(mut live, move matched) }
+    let .Some(hit) = resolved else {
+        mark_upstream(routes, request_id, "-")
+        return reply_from_response(http.Response.text(503, "no healthy upstream"))
+    }
+    mark_upstream(routes, request_id, hit.backend.address)
+    if t12_response(routes, hit, clone_bag_front(bag), client, path, query) is .Some(blocked) {
+        return reply_from_response(with_pairs(move blocked, hit.security_headers))
+    }
+    if edge_block_reason(routes, hit, client, host) is .Some(reason) {
+        return reply_from_response(with_pairs(too_many(reason), hit.security_headers))
+    }
+    if !edge_auth_ok(hit, clone_bag_front(bag), host, path, query) {
+        bump_auth_fail(routes)
+        return reply_from_response(with_pairs(unauthorized(hit), hit.security_headers))
+    }
+    if bp.upstream.file_root(hit.backend.address) is .Some(root) {
+        return reply_from_response(with_pairs(serve_file(root, path, method), hit.security_headers))
+    }
+    if class.grpc {
+        if validate_grpc(method_name(method), h2, class) is .Some(reason) {
+            return reply_from_response(with_pairs(grpc_error_response(class, reason), hit.security_headers))
+        }
+    }
+    if is_websocket_bag_front(bag) {
+        return reply_from_response(with_pairs(http.Response.text(501, "websocket on this https front is not available"), hit.security_headers))
+    }
+    let globals: bp.config.EdgeGlobals = table.globals
+    if method == http.Method.Get && hit.auth.is_none() && bp.edge.cache_enabled(globals, hit.cache) {
+        let key: str = bp.edge.cache_key(host, path_and_query(path, query))
+        let cached: Option<bp.edge.CachedResponse> = Shared.with_mutex(routes) { mut live =>
+            bp.edge.cache_get(mut live.cache, key.clone(), std.sys.Clock.now())
+        }
+        if cached is .Some(entry) {
+            Shared.with_mutex(routes) { mut live => live.metrics.cache_hits_total += 1 }
+            return reply_from_response(with_pairs(cached_response(entry), hit.security_headers))
+        }
+        Shared.with_mutex(routes) { mut live => live.metrics.cache_misses_total += 1 }
+        begin_edge(routes, request_id, client, host, hit, .Some(key))
+    } else {
+        begin_edge(routes, request_id, client, host, hit, .None)
+    }
+    let fetched: FrontReply = if uses_h2_upstream(class) || is_h2c_only_upstream(hit.backend.host, hit.backend.port) {
+        fetch_h2_origin(method, host, path, query, bag, body, trailers, hit, https, class)
+    } else {
+        let built: http.ClientRequest = build_upstream_front(method, host, path, query, bag, body, hit, https, class) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+                return reply_from_response(http.Response.text(400, "invalid header"))
+            },
+        }
+        reply_from_response(fetch_origin_front(built))
+    }
+    apply_buffered_edge_front(routes, request_id, hit, move fetched)
+}
+
+priv fn begin_obs_front(routes: Shared<Mutex<LiveState>>, request_id: u64, method: http.Method, host: str, path: str, client: str, bytes_in: u64, https: bool, h2: bool) needs { std.sys.Clock } {
+    let probe: bool = is_health_probe(method, path) || path == "/metrics"
+    let obs: bp.metrics.Observation = bp.metrics.Observation {
+        host: host.clone(),
+        path: path.clone(),
+        method: method_name(method),
+        client: client.clone(),
+        upstream: "-",
+        start_ns: std.sys.Clock.now(),
+        https,
+        probe,
+        bytes_in,
+        h3: false,
+        h2,
+    }
+    Shared.with_mutex(routes) { mut live =>
+        live.pending_obs.insert(request_id, move obs)
+        if !probe {
+            live.metrics.active_connections += 1
+        }
+    }
+}
+
+priv fn looks_unmatched_front(path: str) -> bool {
+    path.contains("/../") || path.contains("/..") || path.ends_with("/..") || path == ".."
+}
+
+priv fn is_websocket_bag_front(bag: HeaderBag) -> bool {
+    let .Some(upgrade) = bag.get("Upgrade") else { return false }
+    std.text.eq_ignore_ascii_case(upgrade.trim(), "websocket")
+}
+
+priv fn clone_bag_front(bag: HeaderBag) -> HeaderBag {
+    let pairs: Vec<bp.config.HeaderPair> = []
+    for pair in bag.pairs {
+        pairs.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    HeaderBag { method: bag.method.clone(), pairs }
+}
+
+priv fn build_upstream_front(
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    hit: bp.router.Hit,
+    https: bool,
+    class: GrpcClass,
+) -> http.ClientRequest needs { std.sys.Env } fails { http.InvalidHeader } {
+    let fwd_path: str = upstream_path(hit, path)
+    let url: str = origin_url(hit.backend, fwd_path, query)
+    let creq: http.ClientRequest = http.ClientRequest.new(method, url)
+    for pair in bag.pairs {
+        if skip_header_value(pair.name, pair.value, connection_tokens_bag_front(bag)) { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "cookie") { continue }
+        creq.headers.append(pair.name, pair.value)?
+    }
+    apply_merged_cookie(bag, mut creq)?
+    apply_request_headers(hit, mut creq)?
+    inject_forwarded_front(mut creq, host, hit.forward_client_ip, bag, https)?
+    if body.len() > 0 {
+        creq = creq.with_bytes_body(clone_bytes(body))
+    }
+    let timeout_ms: u64 = if is_long_lived(class, method_name(method), path, bag) { grpc_timeout_ms() } else { 30_000 }
+    creq.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: timeout_ms, total_ms: 0, idle_ms: 0 })
+}
+
+priv fn inject_forwarded_front(mut creq: http.ClientRequest, host: str, forward_client_ip: bool, bag: HeaderBag, https: bool) fails { http.InvalidHeader } {
+    if !host.is_empty() {
+        creq.headers.set("X-Forwarded-Host", host)?
+    }
+    creq.headers.set("X-Forwarded-Proto", if https { "https" } else { "http" })?
+    if !forward_client_ip { return }
+    if bag.get("X-Forwarded-For") is .Some(existing) {
+        if !existing.trim().is_empty() {
+            creq.headers.set("X-Forwarded-For", existing)?
+        }
+    }
+}
+
+priv fn connection_tokens_bag_front(bag: HeaderBag) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(raw) = bag.get("Connection") else { return out }
+    for part in raw.split(",") {
+        let tok: str = part.trim()
+        if !tok.is_empty() { out.push(tok) }
+    }
+    out
+}
+
+priv fn fetch_origin_front(req: http.ClientRequest) -> http.Response needs { http.Client } {
+    let up: http.ClientResponse = http.Client.execute(req) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return http.Response.text(502, "bad gateway"),
+    }
+    let res: http.Response = http.Response.bytes(up.status, clone_bytes(up.body))
+    if up.headers.get("content-type") is .Some(ct) {
+        res = res.with_content_type(ct)
+    }
+    for entry in up.headers.entries() {
+        let name: str = entry.name.clone()
+        if is_hop_by_hop(name) { continue }
+        if std.text.eq_ignore_ascii_case(name, "content-type") { continue }
+        let value: str = std.text.from_utf8_slice(entry.value.view_of()) ?? continue
+        res = res.with_header(name, value)
+    }
+    res
+}
+
+priv fn fetch_h2_origin(
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    trailers: Vec<bp.config.HeaderPair>,
+    hit: bp.router.Hit,
+    https: bool,
+    class: GrpcClass,
+) -> FrontReply needs { http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let native: bool = uses_h2_upstream(class)
+    let fwd: str = native_upstream_path(upstream_path(hit, path), native)
+    let url_text: str = origin_url(hit.backend, fwd, query)
+    let url: http.Url = http.parse_url(url_text) catch {
+        http.BadUrl { .. } => return reply_from_response(http.Response.text(502, "bad gateway")),
+    }
+    let timeout_ms: u64 = grpc_timeout_ms()
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let roots: tls.TrustStore = if hit.backend.use_tls {
+        tls.TrustStore.system() catch {
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return reply_from_response(http.Response.text(502, "bad gateway")),
+        }
+    } else {
+        tls.TrustStore.new()
+    }
+    let sock: http.H2Socket = http.H2Socket.connect(url, http.H2Policy { allow_http: true, allow_private_ips: true }, roots, http.H2Config {}, deadline) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+            return reply_from_response(http.Response.text(502, "bad gateway"))
+        },
+    }
+    let sent: FrontReply = h2_roundtrip(move sock, method, url, host, bag, body, trailers, hit, https, native, deadline)
+    sent
+}
+
+priv fn h2_roundtrip(
+    move sock: http.H2Socket,
+    method: http.Method,
+    url: http.Url,
+    host: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    trailers: Vec<bp.config.HeaderPair>,
+    hit: bp.router.Hit,
+    https: bool,
+    native: bool,
+    deadline: u64,
+) -> FrontReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let built: http.H2Message = http.H2Message.request(method, url) catch {
+        http.BadUrl { .. } => {
+            http.H2Socket.close(move sock)
+            return reply_from_response(http.Response.text(502, "bad gateway"))
+        },
+    }
+    let has_te: bool = false
+    for pair in bag.pairs {
+        if skip_header_value(pair.name, pair.value, connection_tokens_bag_front(bag)) { continue }
+        if pair.name.starts_with(":") { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "host") { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "cookie") { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "te") { has_te = true }
+        built.headers.push(http.H2Field.new(std.text.ascii_lower_str(pair.name), pair.value))
+    }
+    if merged_cookie(bag) is .Some(cookie) {
+        built.headers.push(http.H2Field.new("cookie", cookie))
+    }
+    if native && !has_te {
+        built.headers.push(http.H2Field.new("te", "trailers"))
+    }
+    if !host.is_empty() {
+        built.headers.push(http.H2Field.new("x-forwarded-host", host))
+    }
+    built.headers.push(http.H2Field.new("x-forwarded-proto", if https { "https" } else { "http" }))
+    if hit.forward_client_ip {
+        if bag.get("X-Forwarded-For") is .Some(existing) {
+            if !existing.trim().is_empty() {
+                built.headers.push(http.H2Field.new("x-forwarded-for", existing))
+            }
+        }
+    }
+    for h in hit.request_headers {
+        built.headers.push(http.H2Field.new(std.text.ascii_lower_str(h.name), h.value))
+    }
+    built.body = clone_bytes(body)
+    for t in trailers {
+        built.trailers.push(http.H2Field.new(std.text.ascii_lower_str(t.name), t.value))
+    }
+    let id: u32 = sock.request(move built) catch {
+        http.H2Error { .. } => {
+            http.H2Socket.close(move sock)
+            return reply_from_response(http.Response.text(502, "bad gateway"))
+        },
+    }
+    sock.flush(deadline) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+            http.H2Socket.close(move sock)
+            return reply_from_response(http.Response.text(502, "bad gateway"))
+        },
+    }
+    let reply: FrontReply = read_h2_reply(mut sock, id, deadline)
+    http.H2Socket.close(move sock)
+    reply
+}
+
+priv fn read_h2_reply(mut sock: http.H2Socket, id: u32, deadline: u64) -> FrontReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    loop {
+        let next: Option<http.H2Event> = sock.next(deadline) catch {
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} | http.H2Error { .. } => {
+                return reply_from_response(http.Response.text(502, "bad gateway"))
+            },
+        }
+        let .Some(ev) = next else {
+            return reply_from_response(http.Response.text(502, "bad gateway"))
+        }
+        match move ev {
+            .Informational { .. } => {},
+            .Reset { stream, .. } => {
+                if stream == id { return reply_from_response(http.Response.text(502, "bad gateway")) }
+            },
+            .GoAway { .. } => return reply_from_response(http.Response.text(502, "bad gateway")),
+            .Message { stream, message } => {
+                if stream == id { return front_from_h2(move message) }
+            },
+        }
+    }
+}
+
+priv fn front_from_h2(move message: http.H2Message) -> FrontReply {
+    let status: u16 = 502
+    let content_type: str = ""
+    let headers: Vec<bp.config.HeaderPair> = []
+    for field in message.headers {
+        let name: str = field_text_name(field)
+        let value: str = field_text_value(field)
+        if name == ":status" {
+            status = std.num.parse_u16(value) ?? 502
+            continue
+        }
+        if name.starts_with(":") { continue }
+        if std.text.eq_ignore_ascii_case(name, "content-type") {
+            content_type = value
+            continue
+        }
+        if is_hop_by_hop(name) { continue }
+        headers.push(bp.config.HeaderPair { name, value })
+    }
+    let trailers: Vec<bp.config.HeaderPair> = []
+    for field in message.trailers {
+        let name: str = field_text_name(field)
+        let value: str = field_text_value(field)
+        if name.starts_with(":") { continue }
+        trailers.push(bp.config.HeaderPair { name, value })
+    }
+    FrontReply { status, content_type, headers, body: clone_bytes(message.body), trailers }
+}
+
+priv fn field_text_name(field: http.H2Field) -> str {
+    std.text.from_utf8_slice(field.name.view_of()) ?? ""
+}
+
+priv fn field_text_value(field: http.H2Field) -> str {
+    std.text.from_utf8_slice(field.value.view_of()) ?? ""
+}
+
+priv fn apply_buffered_edge_front(routes: Shared<Mutex<LiveState>>, request_id: u64, hit: bp.router.Hit, move reply: FrontReply) -> FrontReply needs { std.sys.Clock } {
+    let answered: FrontReply = with_pairs_front(with_pairs_front(move reply, hit.security_headers), hit.response_headers)
+    Shared.with_mutex(routes) { mut live =>
+        let .Some(view) = live.pending_edge.get_view(request_id) else { return }
+        let pending: PendingEdge = clone_pending(view)
+        if pending.cache_collect && answered.status >= 200 && answered.status < 300 && answered.trailers.is_empty() {
+            if pending.cache_key is .Some(cache_key) {
+                let ttl: u64 = live.table.globals.cache_ttl_secs
+                let max_bytes: u64 = live.table.globals.cache_size_mb * 1_048_576
+                bp.edge.cache_put(mut live.cache, cache_key, bp.edge.CachedResponse {
+                    status: answered.status,
+                    headers: [bp.config.HeaderPair { name: "content-type", value: answered.content_type.clone() }],
+                    body: clone_bytes(answered.body),
+                }, ttl, max_bytes, std.sys.Clock.now())
+            }
+        }
+        if answered.status >= 400 && answered.status < 500 && pending.x4xx_limit > 0 {
+            bp.edge.note_4xx(mut live.rates, pending.client, pending.host, bp.edge.unix_second())
+        }
+    }
+    answered
+}
+
+priv fn with_pairs_front(move reply: FrontReply, pairs: Vec<bp.config.HeaderPair>) -> FrontReply {
+    for p in pairs {
+        reply.headers.push(bp.config.HeaderPair { name: p.name.clone(), value: p.value.clone() })
+    }
+    reply
+}
+
+priv fn with_alt_svc_front(routes: Shared<Mutex<LiveState>>, request_id: u64, move reply: FrontReply) -> FrontReply {
+    let snap: (bool, u16, bool) = Shared.with_mutex(routes) { mut live =>
+        let https: bool = false
+        let host: str = ""
+        let path: str = "/"
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            https = obs.https
+            host = obs.host.clone()
+            path = obs.path.clone()
+        }
+        let site_ok: bool = site_alt_svc(live.table, host, path)
+        (live.enable_h3, live.h3_port, https && site_ok)
+    }
+    if !snap.0 || !snap.2 { return reply }
+    reply.headers.push(bp.config.HeaderPair { name: "Alt-Svc", value: alt_svc_header_value(snap.1) })
+    reply
+}

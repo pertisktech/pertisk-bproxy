@@ -377,7 +377,7 @@ priv fn handle_public(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, m
         return bp.proxy.health_response(path, method)
     }
     if path == "/api/version" {
-        return json_ok(200, VersionBody { version: VERSION, binary: "pertisk-b-proxy" })
+        return json_ok(200, VersionBody { version: VERSION, binary: "pertisk-bproxy" })
     }
     if path == "/api/auth/config" {
         return json_ok(200, AuthConfigBody { mode: "local", supports_local: true, auth_required: true, can_change_password: true })
@@ -628,7 +628,8 @@ priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
         backend_count: snap.backend_count,
         tls_count: snap.tls_count,
         tls_host_count: snap.tls_count,
-        listeners: ListenerBody { http: state.http_listen.clone(), https: state.https_listen.clone(), h3_udp: "" },
+        enable_h3: Shared.with_mutex(routes) { mut live => live.enable_h3 },
+        listeners: ListenerBody { http: state.http_listen.clone(), https: state.https_listen.clone(), h3_udp: Shared.with_mutex(routes) { mut live => live.h3_udp.clone() } },
         http3: Http3Body {},
         geoip: GeoIpStatusBody {
             country_db_loaded: geo.country_db_loaded,
@@ -645,14 +646,20 @@ priv fn opt_path(path: str) -> Option<str> {
 
 priv fn handle_metrics(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock } {
     let counters: bp.metrics.Counters = Shared.with_mutex(routes) { mut live => live.metrics }
+    let site_h3: Map<str, u64> = Shared.with_mutex(routes) { mut live => clone_u64_map(live.site_h3_requests_total) }
+    let site_h2: Map<str, u64> = Shared.with_mutex(routes) { mut live => clone_u64_map(live.site_h2_requests_total) }
     let logs: u64 = Shared.with_mutex(routes) { mut live => live.logs.entries.len() }
     json_ok(200, MetricsBody {
         log_entries: logs,
         uptime_secs: uptime_secs(state.started_ns),
         http_requests_total: counters.http_requests_total,
         https_requests_total: counters.https_requests_total,
+        grpc_requests_total: counters.grpc_requests_total,
         h2_requests_total: counters.h2_requests_total,
         h3_requests_total: counters.h3_requests_total,
+        h3_vs_h2_ratio: bp.metrics.h3_ratio(counters),
+        site_h2_requests_total: site_h2,
+        site_h3_requests_total: site_h3,
         active_connections: counters.active_connections,
         bytes_sent_total: counters.bytes_sent_total,
         bytes_received_total: counters.bytes_received_total,
@@ -1003,6 +1010,7 @@ priv fn resolve_admin_dist(state: State) -> str needs { std.sys.Fs } {
     let configured: str = state.admin_dist.trim()
     if !configured.is_empty() && dist_ready(configured) { return configured }
     if dist_ready("admin/dist") { return "admin/dist" }
+    if dist_ready("/usr/share/pertisk-bproxy/admin/dist") { return "/usr/share/pertisk-bproxy/admin/dist" }
     if dist_ready("/usr/share/pertisk-b-proxy/admin/dist") { return "/usr/share/pertisk-b-proxy/admin/dist" }
     if dist_ready("/usr/share/pertisk-proxy/admin/dist") { return "/usr/share/pertisk-proxy/admin/dist" }
     if configured.is_empty() { "admin/dist" } else { configured }
@@ -1313,6 +1321,16 @@ priv fn apply_live(routes: Shared<Mutex<bp.proxy.LiveState>>, json: str) -> Resu
             bp.router.BuildError { message } => .Err(message),
         }
     }
+}
+
+priv fn clone_u64_map(src: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for key in src.keys_view() {
+        if src.lookup(key) is .Some(v) {
+            out.insert(key.clone(), v)
+        }
+    }
+    out
 }
 
 priv fn clone_opt(value: Option<str>) -> Option<str> {

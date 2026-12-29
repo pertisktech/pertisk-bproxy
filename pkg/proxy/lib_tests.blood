@@ -113,3 +113,17 @@ test "missing routes file loads an empty table" {
         assert table.route_count() == 0
     }
 }
+
+test "alt-svc advertises h3 on the listen port" {
+    let value: str = alt_svc_header_value(443)
+    assert value.contains("h3=\":443\"")
+    assert value.contains("h3-29=\":443\"")
+}
+
+test "HTTP-01 tokens publish and clear" {
+    let live: LiveState = LiveState { table: bp.router.RouteTable {}, path: "routes.yaml" }
+    set_http01(mut live, "tok", "tok.thumb")
+    assert http01_value(live, "tok") == .Some("tok.thumb")
+    clear_http01(mut live, "tok")
+    assert http01_value(live, "tok") == .None
+}

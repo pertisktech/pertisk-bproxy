@@ -36,6 +36,15 @@ test "loads a matching PEM pair" {
     }
 }
 
+test "loads a P-256 PKCS8 PEM pair" {
+    provide { std.sys.Host } {
+        let cert: str = testdata("p256.example.com.crt")
+        let key: str = testdata("p256.example.com.key")
+        let identity: tls.ServerIdentity = load_identity(cert, key, ["app.example.com"])?
+        identity.wipe()
+    }
+}
+
 test "rejects a mismatched cert and key" {
     provide { std.sys.Host } {
         let cert: str = testdata("app.example.com.crt")

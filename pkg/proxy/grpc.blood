@@ -1,0 +1,180 @@
+namespace bp.proxy
+
+/// Classification of gRPC, gRPC-Web, and Connect traffic.
+pub struct GrpcClass {
+    pub grpc: bool = false,
+    pub grpc_web: bool = false,
+    pub connect: bool = false,
+}
+
+/// True when Omni UI/machine host rules are enabled. Disable with `PERTISK_OMNI_GRPC=0`.
+pub fn omni_enabled() -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("PERTISK_OMNI_GRPC") else { return true }
+    let v: str = std.text.ascii_lower_str(raw.trim())
+    if v == "0" || v == "false" || v == "off" || v == "no" { return false }
+    true
+}
+
+/// Native gRPC (`application/grpc*`) and not gRPC-Web.
+pub fn is_native_grpc(bag: HeaderBag) -> bool {
+    let .Some(ct) = bag.get("content-type") else { return false }
+    let lower: str = std.text.ascii_lower_str(ct.trim())
+    lower.starts_with("application/grpc") && !lower.starts_with("application/grpc-web")
+}
+
+/// Omni RPC path `/api/<package.Service>/<Method>`.
+pub fn is_grpc_rpc_path(path: str) -> bool {
+    let bare: str = path_only(path)
+    if !bare.starts_with("/api/") || bare.len() <= 5 { return false }
+    bare.contains(".") && bare.contains("/")
+}
+
+/// Host without a trailing `:port`.
+pub fn request_host(host: str) -> str {
+    let trimmed: str = host.trim().clone()
+    if trimmed.starts_with("[") {
+        match (try trimmed.find("]")) {
+            .Ok(at) => return trimmed[1..at].clone(),
+            .Err(std.NotFound { .. }) => {},
+        }
+    }
+    match (try trimmed.find(":")) {
+        .Ok(at) => if at > 0 { trimmed[0..at].clone() } else { trimmed },
+        .Err(std.NotFound { .. }) => trimmed,
+    }
+}
+
+/// Omni machine API host.
+pub fn is_machine_api_host(host: str) -> bool {
+    std.text.eq_ignore_ascii_case(request_host(host), "api.omni.pertisk.com")
+}
+
+/// Upstreams that speak HTTP/2 prior knowledge only.
+pub fn is_h2c_only_upstream(host: str, port: u16) -> bool {
+    port == 8090 || is_machine_api_host(host)
+}
+
+/// gRPC-Web from content-type, `x-grpc-web`, or `grpc-metadata-*` on an RPC path.
+pub fn is_grpc_web(bag: HeaderBag, method: str, path: str) -> bool {
+    let post: bool = std.text.eq_ignore_ascii_case(method, "POST")
+    if bag.get("content-type") is .Some(ct) {
+        let lower: str = std.text.ascii_lower_str(ct.trim())
+        if lower.starts_with("application/grpc-web") {
+            return post && is_grpc_rpc_path(path)
+        }
+    }
+    if bag.get("x-grpc-web") is .Some(flag) {
+        if flag.trim() == "1" {
+            return post && is_grpc_rpc_path(path)
+        }
+    }
+    if !post || !is_grpc_rpc_path(path) { return false }
+    for pair in bag.pairs {
+        let name: str = std.text.ascii_lower_str(pair.name)
+        if name.starts_with("grpc-metadata-") { return true }
+    }
+    false
+}
+
+/// Connect JSON (`Connect-Protocol-Version` or `application/connect`).
+pub fn is_connect(bag: HeaderBag) -> bool {
+    if bag.get("connect-protocol-version") is .Some(_) { return true }
+    let .Some(ct) = bag.get("content-type") else { return false }
+    std.text.ascii_lower_str(ct.trim()).starts_with("application/connect")
+}
+
+/// Classify gRPC traffic. Omni UI `/api/` native content-type is forced to gRPC-Web.
+pub fn classify_grpc(bag: HeaderBag, method: str, path: str, host: str, omni: bool) -> GrpcClass {
+    let grpc_web: bool = is_grpc_web(bag, method, path)
+    let on_api_rpc: bool = std.text.eq_ignore_ascii_case(method, "POST") && is_grpc_rpc_path(path)
+    if omni && on_api_rpc && is_native_grpc(bag) && !is_machine_api_host(host) {
+        grpc_web = true
+    }
+    GrpcClass {
+        grpc: is_native_grpc(bag) || grpc_web,
+        grpc_web,
+        connect: is_connect(bag),
+    }
+}
+
+/// Native gRPC uses h2c/H2 origin; gRPC-Web stays HTTP/1.1.
+pub fn uses_h2_upstream(class: GrpcClass) -> bool {
+    class.grpc && !class.grpc_web
+}
+
+/// Strip `/api` for native gRPC origin paths.
+pub fn native_upstream_path(path: str, native: bool) -> str {
+    if !native { return path.clone() }
+    if path == "/api" { return "/" }
+    if path.starts_with("/api/") {
+        let rest: str = path[4..path.len()].clone()
+        if rest.is_empty() || rest == "/" { return "/" }
+        if rest.starts_with("/") { return rest }
+        return "/$rest"
+    }
+    if path.is_empty() { "/" } else { path.clone() }
+}
+
+/// Join repeated Cookie headers with `; ` for HTTP/1.1 origins.
+pub fn merged_cookie(bag: HeaderBag) -> Option<str> {
+    let parts: Vec<str> = []
+    for pair in bag.pairs {
+        if !std.text.eq_ignore_ascii_case(pair.name, "cookie") { continue }
+        let value: str = pair.value.trim().clone()
+        if !value.is_empty() { parts.push(value) }
+    }
+    if parts.is_empty() { return .None }
+    .Some(std.text.join(parts, "; "))
+}
+
+/// gRPC and Connect Watch-style streams should not use the short origin timeout.
+pub fn is_long_lived(class: GrpcClass, method: str, path: str, bag: HeaderBag) -> bool {
+    if class.grpc || class.connect { return true }
+    if std.text.eq_ignore_ascii_case(method, "GET") {
+        if bag.get("accept") is .Some(accept) {
+            for part in accept.split(",") {
+                if std.text.ascii_lower_str(part.trim()).starts_with("text/event-stream") { return true }
+            }
+        }
+        let bare: str = path_only(path)
+        if bare == "/api/live" || bare == "/events" || bare == "/api/events" || bare.ends_with("/events") {
+            return true
+        }
+    }
+    false
+}
+
+/// Origin timeout for gRPC, seconds. `0` means one hour in this proxy.
+pub fn grpc_timeout_ms() -> u64 needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("PERTISK_GRPC_UPSTREAM_REQUEST_TIMEOUT_SECS") ?? "3600"
+    let secs: u64 = std.num.parse_u64(raw.trim().clone()) ?? 3600
+    if secs == 0 { 3_600_000 } else { secs * 1_000 }
+}
+
+/// Downstream checks. Native gRPC requires HTTP/2 and POST.
+pub fn validate_grpc(method: str, downstream_h2: bool, class: GrpcClass) -> Option<str> {
+    if !class.grpc { return .None }
+    if !std.text.eq_ignore_ascii_case(method, "POST") {
+        return .Some("gRPC requires POST")
+    }
+    if !class.grpc_web && !downstream_h2 {
+        return .Some("gRPC requires HTTP/2")
+    }
+    .None
+}
+
+/// Trailers-only gRPC error: HTTP 200 plus `grpc-status`.
+pub fn grpc_error_response(class: GrpcClass, message: str) -> http.Response {
+    let ct: str = if class.grpc_web { "application/grpc-web+proto" } else { "application/grpc" }
+    http.Response.bytes(200, [])
+        .with_content_type(ct)
+        .with_header("grpc-status", "3")
+        .with_header("grpc-message", message)
+}
+
+priv fn path_only(path: str) -> str {
+    match (try path.find("?")) {
+        .Ok(at) => if at == 0 { "/" } else { path[0..at].clone() },
+        .Err(std.NotFound { .. }) => if path.is_empty() { "/" } else { path.clone() },
+    }
+}

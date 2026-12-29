@@ -63,7 +63,7 @@ function EditableEnvironmentForm({ initial }: { initial: RuntimeEnvSettings }) {
         next[f.key] = f.override_value ?? '';
       }
       setDraft(next);
-      toast.success('Environment overrides saved. Restart pertisk-b-proxy to apply.');
+      toast.success('Environment overrides saved. Restart pertisk-bproxy to apply.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to save';
       setError(msg);

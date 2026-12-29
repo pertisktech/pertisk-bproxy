@@ -1,0 +1,279 @@
+namespace bp.proxy
+
+/// Parse an HTTP method token used by HTTP/3 `:method`.
+pub fn parse_method(name: str) -> Option<http.Method> {
+    let upper: str = std.text.ascii_upper_str(name.trim())
+    if upper == "GET" { return .Some(http.Method.Get) }
+    if upper == "HEAD" { return .Some(http.Method.Head) }
+    if upper == "POST" { return .Some(http.Method.Post) }
+    if upper == "PUT" { return .Some(http.Method.Put) }
+    if upper == "DELETE" { return .Some(http.Method.Delete) }
+    if upper == "PATCH" { return .Some(http.Method.Patch) }
+    if upper == "OPTIONS" { return .Some(http.Method.Options) }
+    if upper == "CONNECT" { return .Some(http.Method.Connect) }
+    if upper == "TRACE" { return .Some(http.Method.Trace) }
+    .None
+}
+
+/// Split an HTTP/3 `:path` into path and query.
+pub fn split_target(target: str) -> (str, str) {
+    let raw: str = if target.is_empty() { "/" } else { target.clone() }
+    match (try raw.find("?")) {
+        .Err(std.NotFound { .. }) => (raw, ""),
+        .Ok(at) => {
+            let path: str = if at == 0 { "/" } else { raw[0..at].clone() }
+            let query: str = if at + 1 < raw.len() { raw[at + 1..raw.len()].clone() } else { "" }
+            (path, query)
+        },
+    }
+}
+
+/// Buffered reverse-proxy dispatch for HTTP/3. Origin stays HTTP/1.1.
+pub fn dispatch_h3(
+    routes: Shared<Mutex<LiveState>>,
+    default_deny: bool,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    client: str,
+) -> http.Response needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
+    begin_obs_h3(routes, request_id, method, host, path, client, body.len())
+    let answered: http.Response = dispatch_h3_inner(routes, default_deny, request_id, method, host, path, query, bag, body, client)
+    let with_alt: http.Response = with_alt_svc(routes, request_id, move answered)
+    set_obs_status(routes, request_id, with_alt.status)
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            live.pending_obs.insert(request_id, with_bytes_out(obs, body_len(with_alt)))
+        }
+    }
+    finish_obs(routes, request_id)
+    with_alt
+}
+
+priv fn dispatch_h3_inner(
+    routes: Shared<Mutex<LiveState>>,
+    default_deny: bool,
+    request_id: u64,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    client: str,
+) -> http.Response needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    if looks_unmatched(path) {
+        let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+        if table.match_hit(host, path) is .Some(matched) {
+            if t12_response(routes, matched, clone_bag(bag), client, path, query) is .Some(blocked) {
+                return with_pairs(move blocked, matched.security_headers)
+            }
+        }
+        return http.Response.text(404, "not found")
+    }
+    if is_health_probe(method, path) {
+        return health_response(path, method)
+    }
+    if http01_response(routes, method, path) is .Some(chall) {
+        return chall
+    }
+    if path == "/metrics" {
+        let snap: (bp.metrics.Counters, Map<str, u64>, Map<str, u64>) = Shared.with_mutex(routes) { mut live =>
+            (clone_counters(live.metrics), clone_u64_map(live.site_h3_requests_total), clone_u64_map(live.site_h2_requests_total))
+        }
+        return metrics_response_sites(snap.0, snap.1, snap.2)
+    }
+    let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+    if default_deny && !table.has_host(host) {
+        return http.Response.text(404, "not found")
+    }
+    let .Some(matched) = table.match_hit(host, path) else {
+        return http.Response.text(404, "not found")
+    }
+    let resolved: Option<bp.router.Hit> = Shared.with_mutex(routes) { mut live => resolve_hit(mut live, move matched) }
+    let .Some(hit) = resolved else {
+        mark_upstream(routes, request_id, "-")
+        return http.Response.text(503, "no healthy upstream")
+    }
+    mark_upstream(routes, request_id, hit.backend.address)
+    if t12_response(routes, hit, clone_bag(bag), client, path, query) is .Some(blocked) {
+        return with_pairs(move blocked, hit.security_headers)
+    }
+    if edge_block_reason(routes, hit, client, host) is .Some(reason) {
+        return with_pairs(too_many(reason), hit.security_headers)
+    }
+    if !edge_auth_ok(hit, clone_bag(bag), host, path, query) {
+        bump_auth_fail(routes)
+        return with_pairs(unauthorized(hit), hit.security_headers)
+    }
+    if bp.upstream.file_root(hit.backend.address) is .Some(root) {
+        return with_pairs(serve_file(root, path, method), hit.security_headers)
+    }
+    if is_websocket_bag(bag) {
+        return with_pairs(http.Response.text(501, "websocket over http/3 is not available"), hit.security_headers)
+    }
+    let globals: bp.config.EdgeGlobals = table.globals
+    if method == http.Method.Get && hit.auth.is_none() && bp.edge.cache_enabled(globals, hit.cache) {
+        let key: str = bp.edge.cache_key(host, path_and_query(path, query))
+        let cached: Option<bp.edge.CachedResponse> = Shared.with_mutex(routes) { mut live =>
+            bp.edge.cache_get(mut live.cache, key.clone(), std.sys.Clock.now())
+        }
+        if cached is .Some(entry) {
+            Shared.with_mutex(routes) { mut live => live.metrics.cache_hits_total += 1 }
+            return with_pairs(cached_response(entry), hit.security_headers)
+        }
+        Shared.with_mutex(routes) { mut live => live.metrics.cache_misses_total += 1 }
+        begin_edge(routes, request_id, client, host, hit, .Some(key))
+    } else {
+        begin_edge(routes, request_id, client, host, hit, .None)
+    }
+    let built: http.ClientRequest = build_upstream_h3(method, host, path, query, bag, body, hit) catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            return http.Response.text(400, "invalid header")
+        },
+    }
+    let fetched: http.Response = fetch_origin(built)
+    let edged: http.Response = apply_buffered_edge(routes, request_id, hit, move fetched)
+    edged
+}
+
+priv fn begin_obs_h3(routes: Shared<Mutex<LiveState>>, request_id: u64, method: http.Method, host: str, path: str, client: str, bytes_in: u64) needs { std.sys.Clock } {
+    let probe: bool = is_health_probe(method, path) || path == "/metrics"
+    let obs: bp.metrics.Observation = bp.metrics.Observation {
+        host: host.clone(),
+        path: path.clone(),
+        method: method_name(method),
+        client: client.clone(),
+        upstream: "-",
+        start_ns: std.sys.Clock.now(),
+        https: true,
+        probe,
+        bytes_in,
+        h3: true,
+    }
+    Shared.with_mutex(routes) { mut live =>
+        live.pending_obs.insert(request_id, move obs)
+        if !probe {
+            live.metrics.active_connections += 1
+        }
+    }
+}
+
+priv fn looks_unmatched(path: str) -> bool {
+    path.contains("/../") || path.contains("/..") || path.ends_with("/..") || path == ".."
+}
+
+priv fn is_websocket_bag(bag: HeaderBag) -> bool {
+    let .Some(upgrade) = bag.get("Upgrade") else { return false }
+    std.text.eq_ignore_ascii_case(upgrade.trim(), "websocket")
+}
+
+priv fn clone_bag(bag: HeaderBag) -> HeaderBag {
+    let pairs: Vec<bp.config.HeaderPair> = []
+    for pair in bag.pairs {
+        pairs.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    HeaderBag { method: bag.method.clone(), pairs }
+}
+
+priv fn build_upstream_h3(
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    hit: bp.router.Hit,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let fwd_path: str = upstream_path(hit, path)
+    let url: str = origin_url(hit.backend, fwd_path, query)
+    let creq: http.ClientRequest = http.ClientRequest.new(method, url)
+    for pair in bag.pairs {
+        if skip_header_value(pair.name, pair.value, connection_tokens_bag(bag)) { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "cookie") { continue }
+        creq.headers.append(pair.name, pair.value)?
+    }
+    apply_merged_cookie(bag, mut creq)?
+    apply_request_headers(hit, mut creq)?
+    inject_forwarded_h3(mut creq, host, hit.forward_client_ip, bag)?
+    if body.len() > 0 {
+        creq = creq.with_bytes_body(clone_bytes(body))
+    }
+    creq.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 0, idle_ms: 0 })
+}
+
+priv fn inject_forwarded_h3(mut creq: http.ClientRequest, host: str, forward_client_ip: bool, bag: HeaderBag) fails { http.InvalidHeader } {
+    if !host.is_empty() {
+        creq.headers.set("X-Forwarded-Host", host)?
+    }
+    creq.headers.set("X-Forwarded-Proto", "https")?
+    if !forward_client_ip { return }
+    if bag.get("X-Forwarded-For") is .Some(existing) {
+        if !existing.trim().is_empty() {
+            creq.headers.set("X-Forwarded-For", existing)?
+        }
+    }
+}
+
+priv fn connection_tokens_bag(bag: HeaderBag) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(raw) = bag.get("Connection") else { return out }
+    for part in raw.split(",") {
+        let tok: str = part.trim()
+        if !tok.is_empty() { out.push(tok) }
+    }
+    out
+}
+
+priv fn fetch_origin(req: http.ClientRequest) -> http.Response needs { http.Client } {
+    let up: http.ClientResponse = http.Client.execute(req) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return http.Response.text(502, "bad gateway"),
+    }
+    let res: http.Response = http.Response.bytes(up.status, clone_bytes(up.body))
+    if up.headers.get("content-type") is .Some(ct) {
+        res = res.with_content_type(ct)
+    }
+    for entry in up.headers.entries() {
+        let name: str = entry.name.clone()
+        if is_hop_by_hop(name) { continue }
+        if std.text.eq_ignore_ascii_case(name, "content-type") { continue }
+        let value: str = std.text.from_utf8_slice(entry.value.view_of()) ?? continue
+        res = res.with_header(name, value)
+    }
+    res
+}
+
+priv fn apply_buffered_edge(routes: Shared<Mutex<LiveState>>, request_id: u64, hit: bp.router.Hit, move res: http.Response) -> http.Response needs { std.sys.Clock } {
+    let answered: http.Response = with_pairs(with_pairs(move res, hit.security_headers), hit.response_headers)
+    Shared.with_mutex(routes) { mut live =>
+        let .Some(view) = live.pending_edge.get_view(request_id) else { return }
+        let pending: PendingEdge = clone_pending(view)
+        if pending.cache_collect && answered.status >= 200 && answered.status < 300 && bp.edge.cacheable_control(answered.header("Cache-Control")) {
+            if pending.cache_key is .Some(cache_key) {
+                let ttl: u64 = live.table.globals.cache_ttl_secs
+                let max_bytes: u64 = live.table.globals.cache_size_mb * 1_048_576
+                bp.edge.cache_put(mut live.cache, cache_key, bp.edge.CachedResponse {
+                    status: answered.status,
+                    headers: [bp.config.HeaderPair { name: "content-type", value: answered.content_type.clone() }],
+                    body: response_body_bytes(answered),
+                }, ttl, max_bytes, std.sys.Clock.now())
+            }
+        }
+        if answered.status >= 400 && answered.status < 500 && pending.x4xx_limit > 0 {
+            bp.edge.note_4xx(mut live.rates, pending.client, pending.host, bp.edge.unix_second())
+        }
+    }
+    answered
+}
+
+priv fn response_body_bytes(res: http.Response) -> Vec<u8> {
+    match res.body {
+        .Empty | .SizedEmpty(_) => [],
+        .Text(text) => std.bytes.of_str(text),
+        .Bytes(bytes) => clone_bytes(bytes),
+    }
+}

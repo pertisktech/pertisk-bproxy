@@ -21,6 +21,16 @@ test "prometheus text includes request counters" {
     assert text.contains("pertisk_bot_blocked_total 0")
     assert text.contains("pertisk_captcha_passed_total 0")
     assert text.contains("pertisk_captcha_failed_total 0")
+    assert text.contains("pertisk_h3_requests_total 0")
+    assert text.contains("pertisk_grpc_requests_total 0")
+}
+
+test "h3 ratio uses h2 plus h3 totals" {
+    assert h3_ratio(Counters {}) == 0.0
+    let text: str = prometheus_with_sites(Counters { h3_requests_total: 2, h2_requests_total: 2, grpc_requests_total: 4 }, Map.new(), Map.new())
+    assert text.contains("pertisk_h3_requests_total 2")
+    assert text.contains("pertisk_h3_vs_h2_ratio 0.5")
+    assert text.contains("pertisk_grpc_requests_total 4")
 }
 
 test "ring keeps newest entries and json uses admin fields" {

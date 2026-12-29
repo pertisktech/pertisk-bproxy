@@ -1,6 +1,271 @@
 namespace bp.h3front
 
+/// One buffered HTTP/3 request assembled from stream events.
+pub struct PendingReq {
+    pub headers: Vec<http.h3.Header> = [],
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
 /// HTTP/3 listener.
 pub fn ready() -> bool {
     true
+}
+
+/// Serve HTTP/3 on `listen` until `stop` or `tls_generation` changes.
+pub fn serve_once(
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    listen: str,
+    cert_pem: str,
+    key_pem: str,
+    default_deny: bool,
+    seen_generation: u64,
+) -> u8 needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
+    let addr: std.sys.SocketAddr = parse_udp_addr(listen)
+    let cfg: quic.ServerConfig = quic.ServerConfig {
+        cert_pem: pem_bytes(cert_pem),
+        key_pem: pem_bytes(key_pem),
+        alpn: ["h3"],
+    }
+    let bound: http.h3.Server = http.h3.Server.bind(addr, cfg, http.h3.Config {}) catch {
+        http.h3.Error.InvalidConfig { detail } | http.h3.Error.InvalidArgument { detail } | http.h3.Error.InvalidState { detail } | http.h3.Error.Transport { detail } => {
+            std.sys.Stdio.eprintln("h3 bind failed on $listen: $detail")
+            Shared.release_mutex(move routes)
+            return 0
+        },
+        http.h3.Error.BufferTooSmall { .. } | http.h3.Error.FrameError { .. } | http.h3.Error.SettingsError { .. } | http.h3.Error.ProtocolError { .. } | http.h3.Error.MessageError { .. } | http.h3.Error.QpackDecompression { .. } | http.h3.Error.QpackEncoderStream { .. } | http.h3.Error.QpackDecoderStream { .. } | http.h3.Error.FieldSectionTooLarge { .. } | http.h3.Error.BlockedStreamsExceeded { .. } | http.h3.Error.StreamReset { .. } | http.h3.Error.GoAway { .. } | http.h3.Error.Closed { .. } | http.h3.Error.Timeout => {
+            std.sys.Stdio.eprintln("h3 bind failed on $listen")
+            Shared.release_mutex(move routes)
+            return 0
+        },
+    }
+    std.sys.Stdio.write_out("listening h3 udp on $listen alpn=h3\n") catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("h3 listen log failed on $path: $kind"),
+    }
+    let pending: Map<u64, PendingReq> = Map.new()
+    let clients: Map<u64, str> = Map.new()
+    let running: bool = true
+    while running {
+        let snap: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.stop, live.tls_generation) }
+        if snap.0 || snap.1 != seen_generation {
+            running = false
+            continue
+        }
+        match (try bound.drive_once(20)) {
+            .Err(http.h3.Error.Timeout) => {},
+            .Err(err) => {
+                std.sys.Stdio.eprintln("h3 drive: $err")
+            },
+            .Ok(()) => {},
+        }
+        while bound.next_event() is .Some(ev) {
+            handle_event(mut bound, routes, mut pending, mut clients, default_deny, move ev)
+        }
+        bound.flush_all() catch {
+            err => std.sys.Stdio.eprintln("h3 flush: $err"),
+        }
+    }
+    bound.close()
+    Shared.release_mutex(move routes)
+    0
+}
+
+priv fn handle_event(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut pending: Map<u64, PendingReq>,
+    mut clients: Map<u64, str>,
+    default_deny: bool,
+    move ev: http.h3.ServerEvent,
+) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    match move ev {
+        .PeerConnected { conn_id, peer_addr } => {
+            clients.insert(conn_id, peer_addr.text())
+        },
+        .Headers { conn_id, stream_id, headers, fin } => {
+            let key: u64 = stream_key(conn_id, stream_id)
+            if fin {
+                reply_request(mut server, routes, clients, default_deny, conn_id, stream_id, headers, std.bytes.Bytes.new())
+            } else {
+                pending.insert(key, PendingReq { headers: move headers, body: std.bytes.Bytes.new() })
+            }
+        },
+        .Data { conn_id, stream_id, data, fin } => {
+            let key: u64 = stream_key(conn_id, stream_id)
+            let req: PendingReq = match pending.remove(key) {
+                .Some(existing) => existing,
+                .None => PendingReq {},
+            }
+            req.body.push_bytes(data.view_of())
+            server.recycle_buf(conn_id, move data)
+            if req.body.len() > 33_554_432 {
+                pending.shift_remove(key)
+                send_simple(mut server, conn_id, stream_id, 413, "payload too large")
+            } else if fin {
+                reply_request(mut server, routes, clients, default_deny, conn_id, stream_id, req.headers, move req.body)
+            } else {
+                pending.insert(key, move req)
+            }
+        },
+        .Finished { conn_id, stream_id } => {
+            let key: u64 = stream_key(conn_id, stream_id)
+            if pending.remove(key) is .Some(req) {
+                reply_request(mut server, routes, clients, default_deny, conn_id, stream_id, req.headers, move req.body)
+            }
+        },
+        .PeerClosed { conn_id, .. } => {
+            clients.shift_remove(conn_id)
+            drop_conn_pending(mut pending, conn_id)
+        },
+        .Trailers { .. } | .StreamReset { .. } | .GoAway { .. } | .Datagram { .. } | .SettingsReceived { .. } => {},
+    }
+}
+
+priv fn reply_request(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    clients: Map<u64, str>,
+    default_deny: bool,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    headers: Vec<http.h3.Header>,
+    move body: std.bytes.Bytes,
+) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    let method_name: str = http.h3.find_header(headers, ":method") ?? "GET"
+    let .Some(method) = bp.proxy.parse_method(method_name) else {
+        send_simple(mut server, conn_id, stream_id, 501, "unsupported method")
+        return
+    }
+    let target: str = http.h3.find_header(headers, ":path") ?? "/"
+    let (path, query) = bp.proxy.split_target(target)
+    let host: str = http.h3.find_header(headers, ":authority") ?? http.h3.find_header(headers, "host") ?? ""
+    let bag: bp.proxy.HeaderBag = bag_from_h3(method_name, headers)
+    let peer: str = clients.lookup(conn_id) ?? "-"
+    let client: str = client_from(bag, peer)
+    let payload: Vec<u8> = bytes_to_vec(move body)
+    let res: http.Response = bp.proxy.dispatch_h3(routes, default_deny, method, host, path, query, bag, payload, client)
+    send_http_response(mut server, conn_id, stream_id, method, move res)
+}
+
+priv fn send_http_response(mut server: http.h3.Server, conn_id: u64, stream_id: quic.StreamId, method: http.Method, move res: http.Response) needs { quic.Native, std.sys.Stdio } {
+    let headers: Vec<http.h3.Header> = response_headers(res)
+    let body: std.bytes.Bytes = if method == http.Method.Head { std.bytes.Bytes.new() } else { body_bytes(res) }
+    server.send_response(conn_id, stream_id, http.h3.Response { status: res.status, headers, body: move body }) catch {
+        err => std.sys.Stdio.eprintln("h3 send: $err"),
+    }
+}
+
+priv fn send_simple(mut server: http.h3.Server, conn_id: u64, stream_id: quic.StreamId, status: u16, body: str) needs { quic.Native, std.sys.Stdio } {
+    server.send_response_bytes(conn_id, stream_id, status, [http.h3.Header.new("content-type", "text/plain")], std.bytes.of_str(body).view_of()) catch {
+        err => std.sys.Stdio.eprintln("h3 send: $err"),
+    }
+}
+
+priv fn response_headers(res: http.Response) -> Vec<http.h3.Header> {
+    let out: Vec<http.h3.Header> = []
+    if !res.content_type.is_empty() {
+        out.push(http.h3.Header.new("content-type", res.content_type))
+    }
+    for line in res.headers.split("\r\n") {
+        if line.trim().is_empty() { continue }
+        match (try line.find(":")) {
+            .Err(std.NotFound { .. }) => {},
+            .Ok(at) => {
+                let name: str = std.text.ascii_lower_str(line[0..at].trim())
+                if name != "content-type" {
+                    let value: str = if at + 1 < line.len() { line[at + 1..line.len()].trim().clone() } else { "" }
+                    if !name.is_empty() {
+                        out.push(http.h3.Header.new(name, value))
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn body_bytes(res: http.Response) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match res.body {
+        .Empty | .SizedEmpty(_) => {},
+        .Text(text) => out.push_str(text),
+        .Bytes(bytes) => out.push_bytes(bytes.view_of()),
+    }
+    out
+}
+
+priv fn bag_from_h3(method: str, headers: Vec<http.h3.Header>) -> bp.proxy.HeaderBag {
+    let pairs: Vec<bp.config.HeaderPair> = []
+    for header in headers {
+        if header.name.starts_with(":") { continue }
+        pairs.push(bp.config.HeaderPair { name: header.name.clone(), value: header.value.clone() })
+    }
+    bp.proxy.HeaderBag { method: method.clone(), pairs }
+}
+
+priv fn client_from(bag: bp.proxy.HeaderBag, peer: str) -> str {
+    if bag.get("X-Forwarded-For") is .Some(raw) {
+        let first: str = raw.split(",").get_cloned(0) ?? raw
+        let trimmed: str = first.trim().clone()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if peer.is_empty() { "-" } else { peer_host(peer) }
+}
+
+priv fn peer_host(peer: str) -> str {
+    if peer.starts_with("[") {
+        match (try peer.find("]")) {
+            .Ok(at) => return peer[1..at].clone(),
+            .Err(std.NotFound { .. }) => {},
+        }
+    }
+    match (try peer.find(":")) {
+        .Ok(at) => {
+            if at > 0 { return peer[0..at].clone() }
+        },
+        .Err(std.NotFound { .. }) => {},
+    }
+    peer.clone()
+}
+
+priv fn stream_key(conn_id: u64, stream_id: quic.StreamId) -> u64 {
+    (conn_id << 32) | stream_id.raw()
+}
+
+priv fn drop_conn_pending(mut pending: Map<u64, PendingReq>, conn_id: u64) {
+    let drop: Vec<u64> = []
+    for key in pending.keys_view() {
+        if (key >> 32) == conn_id { drop.push(key) }
+    }
+    for key in drop {
+        pending.shift_remove(key)
+    }
+}
+
+priv fn parse_udp_addr(raw: str) -> std.sys.SocketAddr {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 443) }
+    if s.starts_with(":") {
+        let port: u16 = std.num.parse_u16(s[1..s.len()].clone()) ?? 443
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+    }
+    if s == "[::]" || s == "::" {
+        return std.sys.SocketAddr.unspecified_v6(443)
+    }
+    if s.starts_with("[::]:") {
+        let port: u16 = std.num.parse_u16(s[5..s.len()].clone()) ?? 443
+        return std.sys.SocketAddr.unspecified_v6(port)
+    }
+    std.sys.SocketAddr.parse(s) catch {
+        std.Malformed { .. } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 443),
+    }
+}
+
+priv fn pem_bytes(pem: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(pem)
+    out
+}
+
+priv fn bytes_to_vec(move buf: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move buf)
 }

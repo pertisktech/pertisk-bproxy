@@ -176,7 +176,7 @@ pub fn load_server_with(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>
     let cfg: tls.ServerConfig = tls.ServerConfig {
         identities: move identities,
         fallback,
-        alpn: ["http/1.1"],
+        alpn: ["h2", "http/1.1"],
     }
     tls.TlsServer.from_config(move cfg) catch {
         err => fail LoadError { message: config_error_text(err) },

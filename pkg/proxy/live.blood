@@ -19,6 +19,7 @@ pub struct PendingEdge {
     pub cache_type: str = "application/octet-stream",
     pub cache_control: Option<str> = .None,
     pub cache_body: Vec<u8> = [],
+    pub alt_svc: bool = false,
 }
 
 /// Mutable process state shared by the Exchange engine and the routes watcher.
@@ -52,6 +53,12 @@ pub struct LiveState {
     pub acme_last_ms: u64 = 0,
     pub acme_seen_kick: u64 = 0,
     pub stop: bool = false,
+    pub enable_h3: bool = false,
+    pub h3_port: u16 = 443,
+    pub h3_udp: str = "",
+    pub next_request_id: u64 = 1,
+    pub site_h3_requests_total: Map<str, u64> = Map.new(),
+    pub site_h2_requests_total: Map<str, u64> = Map.new(),
 }
 
 /// Publish an HTTP-01 token for `/.well-known/acme-challenge/{token}`.
@@ -83,6 +90,21 @@ pub fn kick_acme(mut live: LiveState) {
 pub fn request_stop(mut live: LiveState) {
     live.stop = true
     live.tls_generation += 1
+}
+
+/// Publish HTTP/3 listen state for Alt-Svc, metrics, and the admin API.
+pub fn set_h3(mut live: LiveState, enable: bool, port: u16, listen: str) {
+    live.enable_h3 = enable
+    live.h3_port = port
+    live.h3_udp = listen.clone()
+}
+
+/// Allocate a request id for protocol fronts that are not Blood HTTP Exchange.
+pub fn next_id(mut live: LiveState) -> u64 {
+    let id: u64 = live.next_request_id
+    live.next_request_id += 1
+    if live.next_request_id == 0 { live.next_request_id = 1 }
+    id
 }
 
 /// Portable splice job: raw fds plus unread prefix bytes from each side.

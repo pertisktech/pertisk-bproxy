@@ -3,3 +3,19 @@ namespace bp.h3front
 test "h3front package loads" {
     assert ready()
 }
+
+test "splits h3 path and query" {
+    let pair: (str, str) = bp.proxy.split_target("/api/x?y=1")
+    assert pair.0 == "/api/x"
+    assert pair.1 == "y=1"
+    let root: (str, str) = bp.proxy.split_target("/")
+    assert root.0 == "/"
+    assert root.1 == ""
+}
+
+test "parses h3 methods" {
+    assert bp.proxy.parse_method("GET") is .Some(http.Method.Get)
+    assert bp.proxy.parse_method("post") is .Some(http.Method.Post)
+    assert bp.proxy.parse_method("NOPE") is .None
+}
+

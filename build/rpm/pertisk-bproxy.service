@@ -6,11 +6,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=pertisk-b-proxy
-Group=pertisk-b-proxy
-WorkingDirectory=/var/lib/pertisk-b-proxy
-EnvironmentFile=-/etc/pertisk-b-proxy/pertisk-b-proxy.conf
-ExecStart=/usr/bin/pertisk-b-proxy
+User=pertisk-bproxy
+Group=pertisk-bproxy
+WorkingDirectory=/var/lib/pertisk-bproxy
+EnvironmentFile=-/etc/pertisk-bproxy/pertisk-bproxy.conf
+ExecStart=/usr/bin/pertisk-bproxy
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
@@ -20,7 +20,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/pertisk-b-proxy /var/log/pertisk-b-proxy
+ReadWritePaths=/var/lib/pertisk-bproxy /var/log/pertisk-bproxy
 PrivateTmp=true
 NoNewPrivileges=true
 

@@ -116,7 +116,7 @@ priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Doc
         Order {
             hosts: order.clone(),
             email,
-            challenge: challenge.clone(),
+            challenge,
             directory: directory_url(),
         },
         account,
@@ -148,7 +148,7 @@ priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Doc
     Shared.release_mutex(move routes)
 }
 
-priv fn drop_uploaded(mut store: bp.store.Store, rows: Vec<bp.store.CertificateRow>, hosts: Vec<str>, routes: Shared<Mutex<bp.proxy.LiveState>>) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn drop_uploaded(mut store: bp.store.Store, rows: Vec<bp.store.CertificateRow>, hosts: Vec<str>, routes: Shared<Mutex<bp.proxy.LiveState>>) needs { std.sys.Fs } {
     for row in rows {
         if !eq_ignore(row.source_type, "uploaded") { continue }
         if !covers_all(row.hosts, hosts) { continue }

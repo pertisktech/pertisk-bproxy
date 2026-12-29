@@ -65,7 +65,7 @@ pub fn captcha_secret() -> Vec<u8> needs { std.sys.Env, std.sys.Random } {
         if !trimmed.is_empty() { return std.bytes.of_str(trimmed) }
     }
     let uuid: std.Uuid = std.Uuid.v4() catch {
-        std.os.Errno { .. } => return std.bytes.of_str("pertisk-b-proxy-captcha"),
+        std.os.Errno { .. } => return std.bytes.of_str("pertisk-bproxy-captcha"),
     }
     std.bytes.of_str(uuid.text())
 }

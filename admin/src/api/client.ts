@@ -11,7 +11,7 @@ async function parseJsonBody<T>(r: Response): Promise<T> {
   if (trimmed.startsWith('<!') || trimmed.startsWith('<html') || trimmed.startsWith('<HTML')) {
     throw new Error(
       `API returned HTML instead of JSON for ${r.url || 'request'} (${r.status}). ` +
-        'Rebuild and restart pertisk-b-proxy so the backend matches this admin UI.',
+        'Rebuild and restart pertisk-bproxy so the backend matches this admin UI.',
     );
   }
   try {

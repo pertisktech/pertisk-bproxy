@@ -1,0 +1,365 @@
+namespace bp.h2front
+
+/// HTTPS HTTP/1.1 + HTTP/2 front.
+pub fn ready() -> bool {
+    true
+}
+
+/// Serve TLS on `listen` until `stop` or `tls_generation` changes.
+pub fn serve_once(
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    listen: str,
+    move tls_server: tls.TlsServer,
+    default_deny: bool,
+    seen_generation: u64,
+) -> u8 needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let https_fd: std.os.Fd = bind_listen(listen) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("https bind failed on $path: $kind")
+            tls.TlsServer.close(move tls_server)
+            Shared.release_mutex(move routes)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            return 0
+        },
+    }
+    std.sys.Net.set_nonblocking(https_fd, true) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("https nonblocking failed on $path: $kind")
+            std.sys.Net.close_quiet(move https_fd)
+            tls.TlsServer.close(move tls_server)
+            Shared.release_mutex(move routes)
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("listening tls on $listen alpn=h2,http/1.1 tls=1.3\n") catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tls listen log failed on $path: $kind"),
+    }
+    let tls_live: Shared<Mutex<tls.TlsServer>> = Shared.new_mutex(move tls_server)
+    let running: bool = true
+    while running {
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+        let snap: (bool, u64, u64, u64, u64, u64, u64) = Shared.with_mutex(routes) { mut live =>
+            (live.stop, live.tls_generation, live.acme_stage, live.acme_boot_ms, live.acme_last_ms, live.acme_kick, live.acme_seen_kick)
+        }
+        if snap.0 || snap.1 != seen_generation || acme_due(snap.2, snap.3, snap.4, snap.5, snap.6, now_ms) {
+            running = false
+            continue
+        }
+        match (try std.sys.Net.accept(https_fd)) {
+            .Err(std.sys.IoError { .. }) => {
+                std.sys.Clock.sleep(std.time.millis(20))
+            },
+            .Ok(fd) => {
+                handle_conn(move fd, tls_live.share(), routes.share(), default_deny)
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move https_fd)
+    Shared.with_mutex(tls_live) { mut server => tls.TlsServer.close(move server) }
+    Shared.release_mutex(move tls_live)
+    Shared.release_mutex(move routes)
+    0
+}
+
+priv fn acme_due(stage: u64, boot: u64, last: u64, kick: u64, seen: u64, now_ms: u64) -> bool {
+    if stage == 0 {
+        return now_ms >= boot && now_ms - boot >= 3_000
+    }
+    if stage == 1 {
+        return now_ms >= last && now_ms - last >= 120_000
+    }
+    kick != seen || (now_ms >= last && now_ms - last >= 43_200_000)
+}
+
+priv fn handle_conn(
+    move fd: std.os.Fd,
+    move tls_live: Shared<Mutex<tls.TlsServer>>,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    default_deny: bool,
+) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
+    let accepted: Result<http.Negotiated, http.FetchError> = Shared.with_mutex(tls_live) { mut server =>
+        try http.accept_tls(move fd, server, http.H2Config.streaming(), deadline)
+    }
+    Shared.release_mutex(move tls_live)
+    match accepted {
+        .Err(http.FetchError.BadUrl { .. }) | .Err(http.FetchError.Insecure { .. }) | .Err(http.FetchError.BadRedirect { .. }) | .Err(http.FetchError.NoAddress { .. }) | .Err(http.FetchError.BadAddress { .. }) | .Err(http.FetchError.UnsupportedAddress { .. }) | .Err(http.FetchError.PrivateAddress { .. }) | .Err(http.FetchError.Timeout {}) | .Err(http.FetchError.Cancelled {}) | .Err(http.FetchError.Network { .. }) | .Err(http.FetchError.Tls { .. }) | .Err(http.FetchError.Reply { .. }) | .Err(http.FetchError.TooLarge { .. }) | .Err(http.FetchError.Short {}) => {
+            Shared.release_mutex(move routes)
+        },
+        .Ok(http.Negotiated.Http1 { peer }) => {
+            serve_h1(move peer, move routes, default_deny)
+        },
+        .Ok(http.Negotiated.Http2 { peer }) => {
+            serve_h2(move peer, move routes, default_deny)
+        },
+    }
+}
+
+priv fn serve_h1(move peer: http.H1Server, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+    let handler: HttpsH1 = HttpsH1 { routes: routes.share(), deny: default_deny }
+    http.H1Server.serve(move peer, mut handler, http.Config { max_body: 33_554_432, max_headers: 128, idle_ms: 3_600_000, write_ms: 300_000 }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {},
+    }
+    Shared.release_mutex(move handler.routes)
+    Shared.release_mutex(move routes)
+}
+
+priv fn serve_h2(move peer: http.H2Socket, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+    let pending: Map<u32, PendingH2> = Map.new()
+    let running: bool = true
+    while running {
+        match peer.poll_stream(http.read_deadline(std.sys.Clock.now(), 200)) {
+            .Err(http.FetchError.Timeout {}) => {},
+            .Err(_) | .Err(http.H2Error { .. }) => { running = false },
+            .Ok(http.H2Poll.Timeout) => {},
+            .Ok(http.H2Poll.Progress) => {},
+            .Ok(http.H2Poll.Eof) => { running = false },
+            .Ok(http.H2Poll.Event(ev)) => {
+                handle_h2_event(mut peer, routes, mut pending, default_deny, move ev)
+            },
+        }
+    }
+    http.H2Socket.close(move peer)
+    Shared.release_mutex(move routes)
+}
+
+priv struct PendingH2 {
+    pub headers: Vec<http.H2Field> = [],
+    pub body: Vec<u8> = [],
+    pub trailers: Vec<bp.config.HeaderPair> = [],
+}
+
+priv fn handle_h2_event(
+    mut peer: http.H2Socket,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut pending: Map<u32, PendingH2>,
+    default_deny: bool,
+    move ev: http.H2StreamEvent,
+) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+    match move ev {
+        .Headers { stream, headers, end_stream } => {
+            if end_stream {
+                reply_h2(mut peer, routes, default_deny, stream, headers, [], [])
+            } else {
+                pending.insert(stream, PendingH2 { headers: move headers, body: [], trailers: [] })
+            }
+        },
+        .Data { stream, bytes, end_stream } => {
+            let req: PendingH2 = pending.shift_remove(stream) ?? PendingH2 {}
+            for b in bytes { req.body.push(b) }
+            peer.release_stream_capacity(stream, bytes.len()) catch {
+                http.H2Error { .. } => {},
+            }
+            if req.body.len() > 33_554_432 {
+                send_h2_simple(mut peer, stream, 413, "payload too large")
+            } else if end_stream {
+                reply_h2(mut peer, routes, default_deny, stream, req.headers, move req.body, req.trailers)
+            } else {
+                pending.insert(stream, move req)
+            }
+        },
+        .Trailers { stream, trailers } => {
+            let req: PendingH2 = pending.shift_remove(stream) ?? PendingH2 {}
+            let pairs: Vec<bp.config.HeaderPair> = clone_pairs(req.trailers)
+            for field in trailers {
+                pairs.push(bp.config.HeaderPair { name: field_name(field), value: field_value(field) })
+            }
+            reply_h2(mut peer, routes, default_deny, stream, req.headers, move req.body, pairs)
+        },
+        .Informational { .. } | .Reset { .. } | .GoAway { .. } => {},
+    }
+}
+
+priv fn reply_h2(
+    mut peer: http.H2Socket,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    default_deny: bool,
+    stream: u32,
+    headers: Vec<http.H2Field>,
+    body: Vec<u8>,
+    trailers: Vec<bp.config.HeaderPair>,
+) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+    let method_name: str = find_h2(headers, ":method") ?? "GET"
+    let .Some(method) = bp.proxy.parse_method(method_name) else {
+        send_h2_simple(mut peer, stream, 501, "unsupported method")
+        return
+    }
+    let target: str = find_h2(headers, ":path") ?? "/"
+    let (path, query) = bp.proxy.split_target(target)
+    let host: str = find_h2(headers, ":authority") ?? find_h2(headers, "host") ?? ""
+    let bag: bp.proxy.HeaderBag = bag_from_h2(method_name, headers)
+    let client: str = client_from_bag(bag)
+    let reply: bp.proxy.FrontReply = bp.proxy.dispatch_front(routes, default_deny, method, host, path, query, bag, body, trailers, client, true, true)
+    send_h2_reply(mut peer, stream, method, move reply)
+}
+
+priv fn send_h2_reply(mut peer: http.H2Socket, stream: u32, method: http.Method, move reply: bp.proxy.FrontReply) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let headers: Vec<http.H2Field> = [http.H2Field.new(":status", "${reply.status}")]
+    if !reply.content_type.is_empty() {
+        headers.push(http.H2Field.new("content-type", reply.content_type))
+    }
+    for pair in reply.headers {
+        if std.text.eq_ignore_ascii_case(pair.name, "content-type") { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "content-length") { continue }
+        headers.push(http.H2Field.new(std.text.ascii_lower_str(pair.name), pair.value))
+    }
+    let has_body: bool = method != http.Method.Head && reply.body.len() > 0
+    let has_trailers: bool = reply.trailers.len() > 0
+    peer.send_headers(stream, move headers, !has_body && !has_trailers) catch {
+        http.H2Error { .. } => return,
+    }
+    if has_body {
+        peer.send_data(stream, reply.body.view_of(), !has_trailers) catch {
+            http.H2Error { .. } => return,
+        }
+    }
+    if has_trailers {
+        let trailers: Vec<http.H2Field> = []
+        for pair in reply.trailers {
+            trailers.push(http.H2Field.new(std.text.ascii_lower_str(pair.name), pair.value))
+        }
+        peer.send_trailers(stream, move trailers) catch {
+            http.H2Error { .. } => return,
+        }
+    }
+    peer.flush(http.read_deadline(std.sys.Clock.now(), 30_000)) catch {
+        err => std.sys.Stdio.eprintln("h2 flush: $err"),
+    }
+}
+
+priv fn send_h2_simple(mut peer: http.H2Socket, stream: u32, status: u16, body: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    send_h2_reply(mut peer, stream, http.Method.Get, bp.proxy.FrontReply {
+        status,
+        content_type: "text/plain",
+        headers: [],
+        body: std.bytes.of_str(body),
+        trailers: [],
+    })
+}
+
+struct HttpsH1 {
+    pub routes: Shared<Mutex<bp.proxy.LiveState>>,
+    pub deny: bool,
+}
+
+impl http.Handler for HttpsH1 {
+    fn check_head(mut h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(rx)
+        let parsed: http.Request = http.Request.from_wire(req, move buf)
+        let path: str = std.text.from_utf8_slice(parsed.path()) ?? "/"
+        let query: str = std.text.from_utf8_slice(parsed.query()) ?? ""
+        let host: str = parsed.header("Host") ?? ""
+        let bag: bp.proxy.HeaderBag = bp.proxy.bag_from_request(parsed)
+        let body: Vec<u8> = copy_span(rx, req.body)
+        let client: str = client_from_bag(bag)
+        let reply: bp.proxy.FrontReply = bp.proxy.dispatch_front(h.routes, h.deny, parsed.method(), host, path, query, bag, body, [], client, true, false)
+        write_h1(mut tx, date, close, parsed.method(), move reply)
+    }
+}
+
+priv fn write_h1(mut tx: std.bytes.Bytes, date: [u8], close: bool, method: http.Method, move reply: bp.proxy.FrontReply) {
+    let writer: http.ResponseWriter = http.begin_response(mut tx, reply.status, date)
+    if !reply.content_type.is_empty() {
+        let _ = http.push_header(mut tx, writer, "Content-Type", reply.content_type)
+    }
+    for pair in reply.headers {
+        if std.text.eq_ignore_ascii_case(pair.name, "content-type") { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "content-length") { continue }
+        let _ = http.push_header(mut tx, writer, pair.name, pair.value)
+    }
+    for pair in reply.trailers {
+        let _ = http.push_header(mut tx, writer, pair.name, pair.value)
+    }
+    if close {
+        let _ = http.push_header(mut tx, writer, "Connection", "close")
+    }
+    let body: [u8] = if method == http.Method.Head { [] } else { reply.body.view_of() }
+    let sized: http.ResponseBody = http.begin_body_sized(mut tx, move writer, body.len)
+    tx.push_bytes(body)
+    http.end_response(mut tx, move sized)
+}
+
+priv fn bind_listen(raw: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = parse_listen_addr(raw)
+    let v6_only: Option<bool> = if addr.is_v6() { .Some(false) } else { .None }
+    std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128, v6_only })?
+}
+
+priv fn parse_listen_addr(raw: str) -> std.sys.SocketAddr {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 443) }
+    if s.starts_with(":") {
+        let port: u16 = std.num.parse_u16(s[1..s.len()].clone()) ?? 443
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+    }
+    if s == "[::]" || s == "::" {
+        return std.sys.SocketAddr.unspecified_v6(443)
+    }
+    if s.starts_with("[::]:") {
+        let port: u16 = std.num.parse_u16(s[5..s.len()].clone()) ?? 443
+        return std.sys.SocketAddr.unspecified_v6(port)
+    }
+    std.sys.SocketAddr.parse(s) catch {
+        std.Malformed { .. } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 443),
+    }
+}
+
+priv fn bag_from_h2(method: str, headers: Vec<http.H2Field>) -> bp.proxy.HeaderBag {
+    let pairs: Vec<bp.config.HeaderPair> = []
+    for field in headers {
+        let name: str = field_name(field)
+        if name.starts_with(":") { continue }
+        pairs.push(bp.config.HeaderPair { name, value: field_value(field) })
+    }
+    bp.proxy.HeaderBag { method: method.clone(), pairs }
+}
+
+priv fn find_h2(headers: Vec<http.H2Field>, name: str) -> Option<str> {
+    for field in headers {
+        if field.named(name) { return .Some(field_value(field)) }
+    }
+    .None
+}
+
+priv fn field_name(field: http.H2Field) -> str {
+    std.text.from_utf8_slice(field.name.view_of()) ?? ""
+}
+
+priv fn field_value(field: http.H2Field) -> str {
+    std.text.from_utf8_slice(field.value.view_of()) ?? ""
+}
+
+priv fn client_from_bag(bag: bp.proxy.HeaderBag) -> str {
+    if bag.get("X-Forwarded-For") is .Some(raw) {
+        let first: str = raw.split(",").get_cloned(0) ?? raw
+        let trimmed: str = first.trim().clone()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    "-"
+}
+
+priv fn copy_span(rx: [u8], span: std.bytes.Span) -> Vec<u8> {
+    let start: u64 = span.off.to_u64()
+    let end: u64 = start + span.len.to_u64()
+    let out: Vec<u8> = []
+    if end > rx.len { return out }
+    let i: u64 = start
+    while i < end {
+        out.push(rx[i])
+        i += 1
+    }
+    out
+}
+
+priv fn clone_pairs(src: Vec<bp.config.HeaderPair>) -> Vec<bp.config.HeaderPair> {
+    let out: Vec<bp.config.HeaderPair> = []
+    for pair in src {
+        out.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    out
+}

@@ -42,6 +42,7 @@ pub struct Route {
     pub security_headers: Vec<bp.config.HeaderPair> = [],
     pub geoip: bp.config.GeoIpPolicy = bp.config.GeoIpPolicy {},
     pub security: bp.config.SecurityPolicy = bp.config.SecurityPolicy {},
+    pub http3_alt_svc_enabled: bool = true,
 }
 
 /// Result of a host + path match.
@@ -65,6 +66,7 @@ pub struct Hit {
     pub security_headers: Vec<bp.config.HeaderPair> = [],
     pub geoip: bp.config.GeoIpPolicy = bp.config.GeoIpPolicy {},
     pub security: bp.config.SecurityPolicy = bp.config.SecurityPolicy {},
+    pub http3_alt_svc_enabled: bool = true,
 }
 
 /// Host (lowercase) -> routes, longest prefix first.
@@ -212,6 +214,7 @@ priv fn from_sites(doc: bp.config.Document) -> RouteTable fails { BuildError } {
             route.security_headers = bp.config.clone_headers(site_headers)
             route.geoip = bp.config.clone_geoip(site_geoip)
             route.security = bp.config.clone_security(site_security)
+            route.http3_alt_svc_enabled = site.http3_alt_svc_enabled
             push_route(mut by_host, host, move route)
         } else {
             for r in site.routes {
@@ -225,6 +228,7 @@ priv fn from_sites(doc: bp.config.Document) -> RouteTable fails { BuildError } {
                 apply_path_policy(mut route, r, site_headers)
                 route.geoip = bp.config.clone_geoip(site_geoip)
                 route.security = bp.config.clone_security(site_security)
+                route.http3_alt_svc_enabled = site.http3_alt_svc_enabled
                 push_route(mut by_host, host, move route)
             }
         }
@@ -396,6 +400,7 @@ pub fn hit_from_route(route: Route) -> Hit {
         security_headers: bp.config.clone_headers(route.security_headers),
         geoip: bp.config.clone_geoip(route.geoip),
         security: bp.config.clone_security(route.security),
+        http3_alt_svc_enabled: route.http3_alt_svc_enabled,
     }
 }
 
@@ -421,6 +426,7 @@ pub fn Hit.with_backend(hit: Hit, backend: Backend) -> Hit {
         security_headers: bp.config.clone_headers(hit.security_headers),
         geoip: bp.config.clone_geoip(hit.geoip),
         security: bp.config.clone_security(hit.security),
+        http3_alt_svc_enabled: hit.http3_alt_svc_enabled,
     }
 }
 

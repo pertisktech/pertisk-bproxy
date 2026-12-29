@@ -33,11 +33,11 @@ Planning docs:
 
 ## Phase 4 — ACME
 
-- [ ] [T13 ACME](T13-acme.md)
+- [x] [T13 ACME](T13-acme.md)
 
 ## Phase 5 — Protocols
 
-- [ ] [T14 HTTP/3](T14-http3.md)
+- [x] [T14 HTTP/3](T14-http3.md)
 - [ ] [T15 gRPC passthrough](T15-grpc-passthrough.md)
 
 ## Phase 6 — Kubernetes

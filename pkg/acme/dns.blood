@@ -49,7 +49,7 @@ priv fn http_json(method: str, url: str, headers: Vec<bp.config.HeaderPair>, bod
         http.ClientError.Request { .. } | http.ClientError.Response { .. } => return (0, "http request failed"),
     }
     let text: str = res.text() catch {
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => "",
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => "response body unreadable",
     }
     (res.status, text)
 }
@@ -309,7 +309,7 @@ priv fn namecheap_rewrite(xml: str, record: str, value: str) -> str {
     out
 }
 
-priv fn ovh_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client, std.sys.Clock } {
+priv fn ovh_txt(credentials: Map<str, str>, fqdn: str, value: str) -> str needs { http.Client } {
     let app_key: str = cred(credentials, ["application_key"])
     let app_secret: str = cred(credentials, ["application_secret"])
     let consumer: str = cred(credentials, ["consumer_key"])
