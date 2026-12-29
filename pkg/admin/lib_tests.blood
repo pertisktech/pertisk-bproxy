@@ -321,3 +321,92 @@ test "GET /api/tunnel/status requires auth and reports unreachable status" {
         }
     }
 }
+
+test "SMTP and S3 settings round-trip with JSON region key" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-smtp")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            bp.store.Store.close(move store)
+        }
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        provide { Front(routes.share(), State.lab(path)), http.Call.Loopback } {
+            let login: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin\"}"))?
+            assert login.status == 200
+            let session: LoginOk = login.json()?
+            let smtp_get: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/notifications/smtp").with_bearer(session.token)?)?
+            assert smtp_get.status == 200
+            assert smtp_get.text()?.contains("\"has_password\":false")
+            let smtp_put: http.ClientResponse = http.Call.execute(http.ClientRequest.put("http://local/api/notifications/smtp").with_bearer(session.token)?.with_json_body("{\"enabled\":true,\"host\":\"smtp.example.com\",\"port\":587,\"username\":\"mailer\",\"password\":\"pw\",\"from_email\":\"alerts@example.com\",\"from_name\":\"Lab\",\"use_tls\":true,\"alert_to\":\"ops@example.com\",\"dashboard_url\":\"admin.example.com\",\"notify_login_failure\":true,\"notify_login\":true,\"notify_password_change\":false}"))?
+            assert smtp_put.status == 200
+            let smtp_text: str = smtp_put.text()?
+            assert smtp_text.contains("\"has_password\":true")
+            assert smtp_text.contains("https://admin.example.com")
+            let smtp_keep: http.ClientResponse = http.Call.execute(http.ClientRequest.put("http://local/api/notifications/smtp").with_bearer(session.token)?.with_json_body("{\"enabled\":true,\"host\":\"smtp.example.com\",\"port\":465,\"username\":\"mailer\",\"from_email\":\"alerts@example.com\",\"from_name\":\"Lab\",\"use_tls\":true,\"alert_to\":\"ops@example.com\",\"dashboard_url\":\"https://admin.example.com\",\"notify_login_failure\":true,\"notify_login\":true,\"notify_password_change\":true}"))?
+            assert smtp_keep.status == 200
+            assert smtp_keep.text()?.contains("\"has_password\":true")
+            let preview: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/notifications/smtp/preview?template=login").with_bearer(session.token)?)?
+            assert preview.status == 200
+            assert preview.text()?.contains("Successful management login")
+            let bad_preview: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/notifications/smtp/preview?template=nope").with_bearer(session.token)?)?
+            assert bad_preview.status == 400
+            let s3_put: http.ClientResponse = http.Call.execute(http.ClientRequest.put("http://local/api/backup/s3").with_bearer(session.token)?.with_json_body("{\"enabled\":true,\"endpoint\":\"https://minio.example.com\",\"region\":\"ap-southeast-1\",\"bucket\":\"backups\",\"prefix\":\"proxy\",\"access_key_id\":\"AKIA\",\"secret_access_key\":\"s3-secret\",\"force_path_style\":true}"))?
+            assert s3_put.status == 200
+            let s3_text: str = s3_put.text()?
+            assert s3_text.contains("\"region\":\"ap-southeast-1\"")
+            assert s3_text.contains("\"has_secret_access_key\":true")
+            assert !s3_text.contains("s3-secret")
+            let s3_keep: http.ClientResponse = http.Call.execute(http.ClientRequest.put("http://local/api/backup/s3").with_bearer(session.token)?.with_json_body("{\"enabled\":true,\"endpoint\":\"https://minio.example.com\",\"region\":\"eu-west-1\",\"bucket\":\"backups\",\"prefix\":\"proxy\",\"access_key_id\":\"AKIA\",\"force_path_style\":true}"))?
+            assert s3_keep.status == 200
+            assert s3_keep.text()?.contains("\"has_secret_access_key\":true")
+            let s3_test: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/backup/s3/test").with_bearer(session.token)?)?
+            assert s3_test.status == 400
+            let denied_ws: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/ws"))?
+            assert denied_ws.status == 401
+            let ws: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/ws").with_bearer(session.token)?)?
+            assert ws.status == 400
+        }
+    }
+}
+
+test "backup export and restore round-trip config" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-backup")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            defer bp.store.Store.close(move store)
+            store.save_current_config("{\"sites\":[{\"host\":\"bak.example.com\",\"backend\":\"origin\"}],\"backends\":[{\"name\":\"origin\",\"upstreams\":[\"127.0.0.1:9\"]}]}")?
+        }
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false, config_json: "{\"sites\":[{\"host\":\"bak.example.com\",\"backend\":\"origin\"}],\"backends\":[{\"name\":\"origin\",\"upstreams\":[\"127.0.0.1:9\"]}]}" }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        provide { Front(routes.share(), State.lab(path)), http.Call.Loopback } {
+            let login: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin\"}"))?
+            assert login.status == 200
+            let session: LoginOk = login.json()?
+            let exported: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/backup/export").with_bearer(session.token)?)?
+            assert exported.status == 200
+            let backup: str = exported.text()?
+            assert backup.contains("bak.example.com")
+            assert backup.contains("\"certificates\":")
+            let put_json: str = "{\"sites\":[{\"host\":\"other.example.com\",\"backend\":\"origin\"}],\"backends\":[{\"name\":\"origin\",\"upstreams\":[\"127.0.0.1:9\"]}]}"
+            let put: http.ClientResponse = http.Call.execute(http.ClientRequest.put("http://local/api/config").with_bearer(session.token)?.with_json_body(put_json))?
+            assert put.status == 200
+            let restore_body: str = "{\"data\":${std.json.encode(backup)},\"merge\":false}"
+            let restored: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/backup/restore").with_bearer(session.token)?.with_json_body(restore_body))?
+            assert restored.status == 200
+            assert restored.text()?.contains("Backup restored")
+            let cfg: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/config").with_bearer(session.token)?)?
+            assert cfg.status == 200
+            let cfg_text: str = cfg.text()?
+            assert cfg_text.contains("bak.example.com")
+            assert !cfg_text.contains("other.example.com")
+        }
+    }
+}

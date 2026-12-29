@@ -14,8 +14,8 @@ Planning docs:
 ## Phase 1 — Data plane
 
 - [x] [T02 Config and router](T02-config-and-router.md)
-- [ ] [T03 HTTP/1 reverse proxy](T03-http1-reverse-proxy.md)
-- [ ] [T04 WebSocket and streaming](T04-websocket-streaming.md)
+- [x] [T03 HTTP/1 reverse proxy](T03-http1-reverse-proxy.md)
+- [x] [T04 WebSocket and streaming](T04-websocket-streaming.md)
 - [x] [T05 TLS, SNI, HTTP/2](T05-tls-sni-http2.md)
 - [x] [T06 Upstreams, LB, discovery](T06-upstreams-lb-discovery.md)
 - [x] [T07 Metrics, health, logs](T07-metrics-health-logs.md)
@@ -50,8 +50,8 @@ Planning docs:
 
 ## Phase 8 — Ship
 
-- [ ] [T18 Packaging, Helm, Docker](T18-packaging-helm-docker.md)
-- [ ] [T19 Optional Scylla, SMTP, S3](T19-optional-scylla-smtp-s3.md)
+- [x] [T18 Packaging, Helm, Docker](T18-packaging-helm-docker.md)
+- [x] [T19 Optional Scylla, SMTP, S3](T19-optional-scylla-smtp-s3.md)
 
 ## Phase 9 — Cutover
 

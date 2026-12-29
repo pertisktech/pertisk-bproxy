@@ -117,21 +117,57 @@ pub fn copy_request_headers(req: http.Request, mut creq: http.ClientRequest) fai
     }
 }
 
+/// True when `peer` is a numeric client address rather than a missing hop.
+pub fn known_peer(peer: str) -> bool {
+    let hop: str = peer.trim().clone()
+    !hop.is_empty() && hop != "-"
+}
+
+/// Client key: first `X-Forwarded-For` hop, else the socket peer, else `-`.
+pub fn client_ip_from(bag: HeaderBag, peer: str) -> str {
+    if bag.get("X-Forwarded-For") is .Some(raw) {
+        let first: str = raw.split(",").get_cloned(0) ?? raw
+        let trimmed: str = first.trim().clone()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if known_peer(peer) { peer.trim().clone() } else { "-" }
+}
+
+/// `X-Forwarded-For` value: inbound chain plus socket hop when the peer is known.
+pub fn forwarded_for_value(existing: Option<str>, peer: str) -> Option<str> {
+    let hop: str = if known_peer(peer) { peer.trim().clone() } else { "" }
+    let .Some(raw) = existing else {
+        if hop.is_empty() { return .None }
+        return .Some(hop)
+    }
+    let chain: str = raw.trim().clone()
+    if chain.is_empty() {
+        if hop.is_empty() { return .None }
+        return .Some(hop)
+    }
+    if hop.is_empty() { return .Some(chain) }
+    .Some("$chain, $hop")
+}
+
 /// Inject forwarded headers used by origin apps.
 pub fn inject_forwarded(req: http.Request, mut creq: http.ClientRequest, host: str, proto: str, forward_client_ip: bool) fails { http.InvalidHeader } {
-    // Blood's HTTP client writes `Host` from the origin URL and rejects a caller `Host`.
-    // Keep the public hostname on `X-Forwarded-Host` until that client allows an override.
+    inject_forwarded_peer(req.header("X-Forwarded-For"), mut creq, host, proto, forward_client_ip, stamped_peer(req))?
+}
+
+/// Same as [[inject_forwarded]], using a captured socket peer when it is known.
+pub fn inject_forwarded_peer(existing_xff: Option<str>, mut creq: http.ClientRequest, host: str, proto: str, forward_client_ip: bool, peer: str) fails { http.InvalidHeader } {
+    // Custom origin hops write the public `Host`. This helper still talks to Blood's client,
+    // which rejects a caller `Host`, so the public name stays on `X-Forwarded-Host`.
     if !host.is_empty() {
         creq.headers.set("X-Forwarded-Host", host)?
     }
     creq.headers.set("X-Forwarded-Proto", proto)?
     if !forward_client_ip { return }
-    // Socket peer is not on RequestMeta yet, so keep a trusted inbound chain and drop
-    // spoofable X-Real-IP until the peer address is available.
-    if req.header("X-Forwarded-For") is .Some(existing) {
-        if !existing.trim().is_empty() {
-            creq.headers.set("X-Forwarded-For", existing)?
-        }
+    if known_peer(peer) {
+        creq.headers.set("X-Real-IP", peer.trim())?
+    }
+    if forwarded_for_value(existing_xff, peer) is .Some(xff) {
+        creq.headers.set("X-Forwarded-For", xff)?
     }
 }
 
@@ -161,7 +197,7 @@ pub fn ready() -> bool {
     true
 }
 
-/// Reverse-proxy Exchange: health, default deny, AUTO_HTTPS, WebSocket, then `Outcome.Pipe`.
+/// Reverse-proxy Exchange: health, default deny, AUTO_HTTPS, WebSocket, then origin fetch.
 pub layer Engine(
     move routes: Shared<Mutex<LiveState>>,
     jobs: std.sync.Sink<SpliceJob>,
@@ -169,7 +205,7 @@ pub layer Engine(
     auto_https: bool,
     https_port: u16,
     downstream_https: bool,
-): http.Exchange needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+): http.Exchange needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_all_methods(mut b, "/*rest", 1)?
         b.add_with_plan(http.Method.Get, "/healthz", 2, http.BodyPlan.Discard)?
@@ -264,18 +300,31 @@ pub layer Engine(
         } else {
             begin_edge(routes, meta.request_id, client, host, hit, .None)
         }
-        let proto: str = if downstream_https { "https" } else { "http" }
-        let built: http.ClientRequest = build_upstream(req, hit, proto) catch {
-            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
-                return reply_obs(routes, meta.request_id, http.Response.text(400, "invalid header"))
+        let body: Vec<u8> = copy_bytes(req.body_bytes())
+        let peer: str = stamped_peer(req)
+        let long_lived: bool = is_long_lived(class, method_name(req.method()), path, bag)
+        let timeout_ms: u64 = if long_lived { grpc_cfg.1 } else { 30_000 }
+        if hit.backend.use_tls || !long_lived {
+            let fetched: http.Response = fetch_origin_h1(req.method(), host, path, query, bag, body, hit, downstream_https, peer, timeout_ms)
+            return reply_obs(routes, meta.request_id, apply_buffered_edge(routes, meta.request_id, hit, move fetched))
+        }
+        let started: (OriginOpen, PendingPull) = start_cleartext_pull(req.method(), host, path, query, bag, body, hit, downstream_https, peer, timeout_ms)
+        match started.0 {
+            .Fail { status, body: msg } => {
+                close_pull(mut started.1)
+                return reply_obs(routes, meta.request_id, http.Response.text(status, msg))
+            },
+            .Ready { reply } => {
+                if started.1.done || req.method() == http.Method.Head || reply.status == 204 || reply.status == 304 {
+                    close_pull(mut started.1)
+                    let buffered: http.Response = response_from_origin_head(req.method(), move reply)
+                    return reply_obs(routes, meta.request_id, apply_buffered_edge(routes, meta.request_id, hit, move buffered))
+                }
+                let head: http.ResponseHead = origin_response_head(move reply)
+                Shared.with_mutex(routes) { mut live => live.pending_pull.insert(meta.request_id, move started.1) }
+                return http.Outcome.Pull { head, flight: http.FlightId.new(meta.request_id) }
             },
         }
-        let timed: http.ClientRequest = if is_long_lived(class, method_name(req.method()), path, bag) {
-            built.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: grpc_cfg.1, total_ms: 0, idle_ms: 0 })
-        } else {
-            built
-        }
-        http.Outcome.Pipe { upstream: move timed, flight: http.FlightId.new(meta.request_id) }
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -287,6 +336,21 @@ pub layer Engine(
         }
     }
 
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let taken: Option<PendingPull> = Shared.with_mutex(routes) { mut live => live.pending_pull.shift_remove(meta.request_id) }
+        let .Some(pending) = taken else { return http.PullStep.Done }
+        let pulled: (PendingPull, http.PullStep) = pull_origin_chunk(move pending, mut out)
+        add_obs_bytes(routes, meta.request_id, out.len())
+        let done: bool = pulled.1 == http.PullStep.Done || pulled.1 == http.PullStep.Abort
+        collect_cache_chunk(routes, meta.request_id, out.view_of(), done)
+        if pulled.1 == http.PullStep.More || pulled.1 == http.PullStep.Wait {
+            Shared.with_mutex(routes) { mut live => live.pending_pull.insert(meta.request_id, move pulled.0) }
+        } else {
+            close_pull(mut pulled.0)
+        }
+        pulled.1
+    }
+
     fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
         add_obs_bytes(routes, meta.request_id, chunk.len())
         collect_cache_chunk(routes, meta.request_id, chunk, done)
@@ -295,6 +359,8 @@ pub layer Engine(
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let leftover: Option<PendingPull> = Shared.with_mutex(routes) { mut live => live.pending_pull.shift_remove(meta.request_id) }
+        if leftover is .Some(pending) { close_pull(mut pending) }
         finish_obs(routes, meta.request_id)
     }
 
@@ -447,6 +513,7 @@ priv fn skip_header_value(name: str, value: str, nominated: Vec<str>) -> bool {
     if std.text.eq_ignore_ascii_case(name, "x-forwarded-host") { return true }
     if std.text.eq_ignore_ascii_case(name, "x-forwarded-for") { return true }
     if std.text.eq_ignore_ascii_case(name, "x-real-ip") { return true }
+    if std.text.eq_ignore_ascii_case(name, "x-pertisk-peer") { return true }
     for tok in nominated {
         if std.text.eq_ignore_ascii_case(name, tok) { return true }
     }
@@ -489,6 +556,38 @@ priv fn copy_bytes(src: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     for b in src { out.push(b) }
     out
+}
+
+priv fn origin_response_head(move reply: OriginReply) -> http.ResponseHead {
+    let head: http.ResponseHead = http.ResponseHead.new(reply.status)
+    if !reply.content_type.is_empty() {
+        head = head.with_content_type(reply.content_type) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.new(reply.status),
+        }
+    }
+    for pair in reply.headers {
+        if std.text.eq_ignore_ascii_case(pair.name, "content-type") { continue }
+        head = head.with_header(pair.name, pair.value) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.new(reply.status),
+        }
+    }
+    head
+}
+
+priv fn response_from_origin_head(method: http.Method, move reply: OriginReply) -> http.Response {
+    let res: http.Response = if method == http.Method.Head {
+        http.Response.empty(reply.status)
+    } else {
+        http.Response.bytes(reply.status, clone_bytes(reply.body))
+    }
+    if !reply.content_type.is_empty() {
+        res = res.with_content_type(reply.content_type)
+    }
+    for pair in reply.headers {
+        if std.text.eq_ignore_ascii_case(pair.name, "content-type") { continue }
+        res = res.with_header(pair.name, pair.value)
+    }
+    res
 }
 
 priv fn reply_obs(routes: Shared<Mutex<LiveState>>, request_id: u64, move res: http.Response) -> http.Outcome {
@@ -841,6 +940,25 @@ priv fn with_status(obs: bp.metrics.Observation, status: u16) -> bp.metrics.Obse
     }
 }
 
+priv fn with_bytes_in(obs: bp.metrics.Observation, bytes_in: u64) -> bp.metrics.Observation {
+    bp.metrics.Observation {
+        host: obs.host.clone(),
+        path: obs.path.clone(),
+        method: obs.method.clone(),
+        client: obs.client.clone(),
+        upstream: obs.upstream.clone(),
+        start_ns: obs.start_ns,
+        https: obs.https,
+        probe: obs.probe,
+        bytes_in,
+        bytes_out: obs.bytes_out,
+        status: obs.status,
+        h3: obs.h3,
+        h2: obs.h2,
+        grpc: obs.grpc,
+    }
+}
+
 priv fn with_bytes_out(obs: bp.metrics.Observation, bytes_out: u64) -> bp.metrics.Observation {
     bp.metrics.Observation {
         host: obs.host.clone(),
@@ -928,14 +1046,7 @@ priv fn method_name(method: http.Method) -> str {
 }
 
 priv fn client_ip(req: http.Request) -> str {
-    client_ip_bag(bag_from_request(req))
-}
-
-priv fn client_ip_bag(bag: HeaderBag) -> str {
-    let .Some(raw) = bag.get("X-Forwarded-For") else { return "-" }
-    let first: str = raw.split(",").get_cloned(0) ?? raw
-    let trimmed: str = first.trim().clone()
-    if trimmed.is_empty() { "-" } else { trimmed }
+    client_ip_from(bag_from_request(req), stamped_peer(req))
 }
 
 priv fn t12_response(routes: Shared<Mutex<LiveState>>, hit: bp.router.Hit, bag: HeaderBag, client: str, path: str, query: str) -> Option<http.Response> needs { std.sys.Clock, std.sys.Random } {

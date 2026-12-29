@@ -27,5 +27,5 @@ Match per-route auth, rate limits, and the in-memory GET cache.
 
 ## Notes
 
-Lab smoke on spare ports: unauthenticated basic → 401, second request with `rate_limit_rps: 1` → 429, second identical GET → `X-Cache: HIT`. Socket peer IP is still missing from Blood `RequestMeta`, so rate-limit identity uses `X-Forwarded-For` or `-`. Forward auth currently speaks HTTP to the verify URL. JWT HMAC is unaudited Blood crypto.
+Lab smoke on spare ports: unauthenticated basic → 401, second request with `rate_limit_rps: 1` → 429, second identical GET → `X-Cache: HIT`. Rate-limit identity uses the first `X-Forwarded-For` hop, else the socket peer. Forward auth currently speaks HTTP to the verify URL. JWT HMAC is unaudited Blood crypto.
 

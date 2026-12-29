@@ -1,0 +1,313 @@
+namespace bp.admin
+
+priv const WIRE_BODY_LIMIT: u64 = 8_388_608
+
+priv struct WireError {
+    pub message: str,
+}
+
+priv struct WireUrl {
+    pub https: bool,
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+priv struct WireReply {
+    pub status: u16,
+    pub body: str,
+}
+
+priv fn parse_wire_url(url: str) -> WireUrl fails { WireError } {
+    let raw: str = url.trim().clone()
+    let https: bool = raw.starts_with("https://")
+    let http: bool = raw.starts_with("http://")
+    if !https && !http {
+        fail WireError { message: "URL must be http:// or https:// (got $raw)" }
+    }
+    let skip: u64 = if https { 8 } else { 7 }
+    let rest: str = raw[skip..raw.len()].clone()
+    if rest.is_empty() { fail WireError { message: "URL is missing a host" } }
+    let path_at: u64 = rest.len()
+    if (try rest.find("/")).ok() is .Some(at) { path_at = at }
+    let hostport: str = rest[0..path_at].clone()
+    let path: str = if path_at < rest.len() { rest[path_at..rest.len()].clone() } else { "/" }
+    split_wire_host(hostport, path, https)?
+}
+
+priv fn split_wire_host(hostport: str, path: str, https: bool) -> WireUrl fails { WireError } {
+    let default_port: u16 = if https { 443 } else { 80 }
+    if hostport.starts_with("[") {
+        let .Some(close) = (try hostport.find("]")).ok() else {
+            fail WireError { message: "URL has a bad IPv6 host" }
+        }
+        let host: str = hostport[1..close].clone()
+        if host.is_empty() { fail WireError { message: "URL is missing a host" } }
+        let mut_port: u16 = default_port
+        if close + 1 < hostport.len() {
+            if hostport.byte(close + 1) != 58 {
+                fail WireError { message: "URL has a bad IPv6 host" }
+            }
+            mut_port = std.num.parse_u16(hostport[close + 2..hostport.len()].clone()) ?? fail WireError { message: "URL has a bad port" }
+        }
+        return WireUrl { https, host, port: mut_port, path: path.clone() }
+    }
+    if (try hostport.find(":")).ok() is .Some(at) {
+        let host: str = hostport[0..at].clone()
+        if host.is_empty() { fail WireError { message: "URL is missing a host" } }
+        let port: u16 = std.num.parse_u16(hostport[at + 1..hostport.len()].clone()) ?? fail WireError { message: "URL has a bad port" }
+        return WireUrl { https, host, port, path: path.clone() }
+    }
+    if hostport.is_empty() { fail WireError { message: "URL is missing a host" } }
+    WireUrl { https, host: hostport.clone(), port: default_port, path: path.clone() }
+}
+
+priv fn wire_request(method: str, url: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { WireError } {
+    let parsed: WireUrl = parse_wire_url(url)?
+    let sock: http.Socket = dial_wire(parsed, timeout_ms)?
+    let reply: WireReply = exchange_wire(mut sock, parsed, method, headers, body, timeout_ms) catch {
+        err => {
+            http.Socket.close(move sock)
+            fail err
+        },
+    }
+    http.Socket.close(move sock)
+    reply
+}
+
+priv fn dial_wire(url: WireUrl, timeout_ms: u64) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { WireError } {
+    let addr: std.sys.SocketAddr = resolve_wire(url.host, url.port)?
+    let timeout: std.os.Timespec = std.os.Timespec {
+        sec: (timeout_ms / 1_000).to_i64(),
+        nsec: ((timeout_ms % 1_000) * 1_000_000).to_i64(),
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { kind, path: _ } => fail WireError { message: "connect ${url.host}:${url.port} failed: $kind" },
+    }
+    if !url.https {
+        return http.Socket.from_fd(move fd) catch {
+            std.sys.IoError { kind, path: _ } => fail WireError { message: "socket setup failed: $kind" },
+        }
+    }
+    tls_socket(move fd, url.host, timeout_ms)?
+}
+
+priv fn tls_socket(move fd: std.os.Fd, host: str, timeout_ms: u64) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { WireError } {
+    let roots: tls.TrustStore = tls.TrustStore.system() catch {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail WireError { message: "system TLS roots unavailable" }
+        },
+    }
+    let server_name: tls.ServerName = tls.ServerName.parse(host) catch {
+        tls.BadServerName { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail WireError { message: "bad TLS server name $host" }
+        },
+    }
+    let seed_vec: Vec<u8> = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail WireError { message: "random seed failed" }
+        },
+    }
+    if seed_vec.len() != 32 {
+        std.sys.Net.close_quiet(move fd)
+        fail WireError { message: "random seed failed" }
+    }
+    let seed: [u8; 32] = tls.array32(seed_vec.view_of())
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+    let cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"], sig_schemes: [] }
+    let hs: tls.io.Handshake = tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, timeout_ms)
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
+    http.Socket.handshake(move hs, deadline) catch {
+        std.sys.IoError { kind, path: _ } => fail WireError { message: "TLS handshake: $kind" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+            fail WireError { message: "TLS handshake failed" }
+        },
+    }
+}
+
+priv fn resolve_wire(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { WireError } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) {
+        return addr
+    }
+    let ips: Vec<str> = std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => {
+            fail WireError { message: "resolve $host failed" }
+        },
+    }
+    if ips.is_empty() { fail WireError { message: "resolve $host returned no addresses" } }
+    let .Some(ip) = ips.get_cloned(0) else { fail WireError { message: "resolve $host returned no addresses" } }
+    std.sys.SocketAddr.parse_ip(ip, port) catch {
+        std.Malformed { .. } => fail WireError { message: "bad address $ip" },
+    }
+}
+
+priv fn exchange_wire(mut sock: http.Socket, url: WireUrl, method: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let host_hdr: str = wire_host_header(url)
+    let mut_head: str = "$method ${url.path} HTTP/1.1\r\nHost: $host_hdr\r\nConnection: close\r\n"
+    for pair in headers {
+        mut_head.push("${pair.0}: ${pair.1}\r\n")
+    }
+    if !body.is_empty() || method == "PUT" || method == "POST" {
+        mut_head.push("Content-Length: ${body.len()}\r\n")
+    }
+    mut_head.push("\r\n")
+    mut_head.push(body)
+    http.Socket.write_all(mut sock, std.bytes.of_str(mut_head), deadline) catch {
+        std.sys.IoError { kind, path: _ } => fail WireError { message: "write failed: $kind" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail WireError { message: "TLS write failed" },
+    }
+    let status_line: str = wire_read_line(mut sock, deadline)?
+    let status: u16 = wire_parse_status(status_line)?
+    let reply_headers: Map<str, str> = wire_read_headers(mut sock, deadline)?
+    let raw: Vec<u8> = wire_read_body(mut sock, reply_headers, deadline)?
+    let text: str = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => fail WireError { message: "response body is not UTF-8" },
+    }
+    WireReply { status, body: text }
+}
+
+priv fn wire_host_header(url: WireUrl) -> str {
+    let default_port: u16 = if url.https { 443 } else { 80 }
+    if url.host.contains(":") {
+        if url.port == default_port { return "[${url.host}]" }
+        return "[${url.host}]:${url.port}"
+    }
+    if url.port == default_port { return url.host.clone() }
+    "${url.host}:${url.port}"
+}
+
+priv fn wire_read_line(mut sock: http.Socket, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+    let line: Option<str> = http.Socket.read_line_str(mut sock, 16_384, deadline) catch {
+        std.sys.IoError { kind, path: _ } => fail WireError { message: "read failed: $kind" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail WireError { message: "TLS read failed" },
+        std.io.TooLong { .. } => fail WireError { message: "header line too long" },
+        std.Malformed { .. } => fail WireError { message: "header is not UTF-8" },
+    }
+    line ?? fail WireError { message: "connection closed before headers" }
+}
+
+priv fn wire_parse_status(line: str) -> u16 fails { WireError } {
+    let parts: Vec<str> = line.trim().split(" ")
+    if parts.len() < 2 { fail WireError { message: "bad status line" } }
+    let .Some(code) = parts.get_view(1) else { fail WireError { message: "bad status line" } }
+    std.num.parse_u16(code) ?? fail WireError { message: "bad status code" }
+}
+
+priv fn wire_read_headers(mut sock: http.Socket, deadline: u64) -> Map<str, str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+    let headers: Map<str, str> = Map.new()
+    loop {
+        let line: str = wire_read_line(mut sock, deadline)?
+        let trimmed: str = line.trim().clone()
+        if trimmed.is_empty() { break }
+        if (try trimmed.find(":")).ok() is .Some(at) {
+            let name: str = std.text.ascii_lower_str(trimmed[0..at].trim())
+            let value: str = trimmed[at + 1..trimmed.len()].trim().clone()
+            headers.insert(name, value)
+        }
+    }
+    headers
+}
+
+priv fn wire_read_body(mut sock: http.Socket, headers: Map<str, str>, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+    if headers.get_cloned("transfer-encoding") is .Some(enc) {
+        if std.text.ascii_lower_str(enc).contains("chunked") {
+            return wire_read_chunked(mut sock, deadline)?
+        }
+    }
+    if headers.get_cloned("content-length") is .Some(len_raw) {
+        let n: u64 = std.num.parse_u64(len_raw.trim().clone()) ?? 0
+        return wire_read_exact(mut sock, n, deadline)?
+    }
+    wire_read_until_close(mut sock, deadline)?
+}
+
+priv fn wire_read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+    if n > WIRE_BODY_LIMIT { fail WireError { message: "response body too large" } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out.len() < n {
+        let want: u64 = n - out.len()
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = http.Socket.read(mut sock, mut chunk, want, deadline) catch {
+            std.sys.IoError { kind, path: _ } => fail WireError { message: "body read failed: $kind" },
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail WireError { message: "TLS body read failed" },
+        }
+        if got == 0 { fail WireError { message: "response body truncated" } }
+        out.push_bytes(chunk.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wire_read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = http.Socket.read(mut sock, mut chunk, 8_192, deadline) catch {
+            std.sys.IoError { .. } => {
+                if out.len() > 0 { break }
+                fail WireError { message: "body read failed" }
+            },
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+                if out.len() > 0 { break }
+                fail WireError { message: "TLS body read failed" }
+            },
+        }
+        if got == 0 { break }
+        if out.len() + got > WIRE_BODY_LIMIT { fail WireError { message: "response body too large" } }
+        out.push_bytes(chunk.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wire_read_chunked(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let line: str = wire_read_line(mut sock, deadline)?
+        let hex: str = wire_chunk_size(line)
+        let size: u64 = wire_parse_hex(hex)?
+        if size == 0 {
+            loop {
+                let trailer: str = wire_read_line(mut sock, deadline)?
+                if trailer.trim().is_empty() { break }
+            }
+            break
+        }
+        if out.len() + size > WIRE_BODY_LIMIT { fail WireError { message: "response body too large" } }
+        let chunk: Vec<u8> = wire_read_exact(mut sock, size, deadline)?
+        out.push_bytes(chunk.view_of())
+        let crlf: str = wire_read_line(mut sock, deadline)?
+        if !crlf.trim().is_empty() && crlf.trim() != "" {
+            // chunked payload is followed by CRLF consumed as a line
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wire_chunk_size(line: str) -> str {
+    let trimmed: str = line.trim().clone()
+    if (try trimmed.find(";")).ok() is .Some(at) {
+        return trimmed[0..at].trim().clone()
+    }
+    trimmed
+}
+
+priv fn wire_parse_hex(raw: str) -> u64 fails { WireError } {
+    if raw.is_empty() { fail WireError { message: "bad chunk size" } }
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        let d: u64 = wire_hex_digit(raw.byte(i))?
+        n = n * 16 + d
+    }
+    n
+}
+
+priv fn wire_hex_digit(b: u8) -> u64 fails { WireError } {
+    if b >= 48 && b <= 57 { return (b - 48).to_u64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_u64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_u64() }
+    fail WireError { message: "bad chunk size" }
+}

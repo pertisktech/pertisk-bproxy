@@ -1,0 +1,243 @@
+namespace bp.proxy
+
+/// Trusted hop header from the earlier cleartext splice path. Owned HTTP/1.1 now takes the socket peer directly.
+pub const PEER_HEADER: str = "X-Pertisk-Peer"
+
+priv const HEAD_LIMIT: u64 = 65_536
+
+/// Result of scanning one HTTP/1.1 request body.
+@derive(Copy)
+pub enum BodyScan {
+    Need,
+    Done { end: u64 },
+    Bad,
+}
+
+/// Next complete chunk in a streamed HTTP/1.1 body.
+@derive(Copy)
+pub enum ChunkPiece {
+    Need,
+    Data { start: u64, n: u64, next: u64 },
+    Done { end: u64 },
+    Bad,
+}
+
+/// Framing for one rewritten request head.
+@derive(Copy)
+pub struct RequestFrame {
+    pub content_length: u64 = 0,
+    pub has_length: bool = false,
+    pub chunked: bool = false,
+    pub upgrade: bool = false,
+    pub conflict: bool = false,
+}
+
+/// Numeric client IP stamped on the request, or `-`.
+pub fn stamped_peer(req: http.Request) -> str {
+    let .Some(raw) = req.header(PEER_HEADER) else { return "-" }
+    let hop: str = raw.trim().clone()
+    if known_peer(hop) { hop } else { "-" }
+}
+
+/// Strip a client-supplied peer header and stamp the accepted socket address.
+pub fn stamp_peer_head(rx: [u8], peer: str) -> Vec<u8> {
+    let .Some(head_end) = find_head_end(rx) else { return copy_slice(rx, 0, rx.len()) }
+    let text: str = std.text.from_utf8_slice(rx[0..head_end]) ?? return copy_slice(rx, 0, rx.len())
+    let lines: Vec<str> = text.split("\r\n")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let line0: str = lines.get_cloned(0) ?? ""
+    out.push_str("$line0\r\n")
+    let i: u64 = 1
+    while i < lines.len() {
+        let line: str = lines.get_cloned(i) ?? ""
+        i += 1
+        if line.is_empty() { continue }
+        if header_name_is(line, PEER_HEADER) { continue }
+        out.push_str("$line\r\n")
+    }
+    if known_peer(peer) {
+        out.push_str("$PEER_HEADER: ${peer.trim()}\r\n")
+    }
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse Content-Length, chunked encoding, and WebSocket upgrade from a request head.
+pub fn parse_request_frame(rx: [u8]) -> Option<RequestFrame> {
+    let .Some(head_end) = find_head_end(rx) else { return .None }
+    let text: str = std.text.from_utf8_slice(rx[0..head_end]) ?? return .None
+    let lines: Vec<str> = text.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let frame: RequestFrame = RequestFrame {}
+    let lengths: u64 = 0
+    let i: u64 = 1
+    let connection_upgrade: bool = false
+    let upgrade_ws: bool = false
+    while i < lines.len() {
+        let line: str = lines.get_cloned(i) ?? ""
+        i += 1
+        if line.is_empty() { continue }
+        match (try line.find(":")) {
+            .Err(std.NotFound { .. }) => {},
+            .Ok(colon) => {
+                let name: str = line[0..colon].trim().clone()
+                let value: str = if colon + 1 < line.len() { line[colon + 1..line.len()].trim().clone() } else { "" }
+                if std.text.eq_ignore_ascii_case(name, "content-length") {
+                    lengths += 1
+                    let parsed: u64 = std.num.parse_u64(value) ?? return .None
+                    if frame.has_length && parsed != frame.content_length { frame.conflict = true }
+                    frame.content_length = parsed
+                    frame.has_length = true
+                }
+                if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+                    let lower: str = std.text.ascii_lower_str(value)
+                    if lower.contains("chunked") { frame.chunked = true }
+                    if lower != "chunked" { frame.conflict = true }
+                }
+                if std.text.eq_ignore_ascii_case(name, "connection") && std.text.ascii_lower_str(value).contains("upgrade") {
+                    connection_upgrade = true
+                }
+                if std.text.eq_ignore_ascii_case(name, "upgrade") && std.text.eq_ignore_ascii_case(value, "websocket") {
+                    upgrade_ws = true
+                }
+            },
+        }
+    }
+    if lengths > 1 { frame.conflict = true }
+    if frame.has_length && frame.chunked { frame.conflict = true }
+    frame.upgrade = connection_upgrade && upgrade_ws
+    .Some(frame)
+}
+
+/// Next complete chunk starting at `pos`, or incomplete/malformed.
+pub fn scan_chunked_piece(rx: [u8], pos: u64) -> ChunkPiece {
+    if pos > rx.len() { return .Need }
+    let .Some(line_end) = find_crlf_from(rx, pos) else {
+        if rx.len() - pos > HEAD_LIMIT { return .Bad }
+        return .Need
+    }
+    let size: Option<u64> = parse_chunk_size(rx, pos, line_end)
+    let .Some(n) = size else { return .Bad }
+    let data_at: u64 = line_end + 2
+    if n == 0 {
+        if data_at + 1 < rx.len() && rx[data_at] == 13 && rx[data_at + 1] == 10 {
+            return .Done { end: data_at + 2 }
+        }
+        let .Some(trailer_end) = find_head_end_from(rx, data_at) else {
+            if data_at >= rx.len() { return .Need }
+            if rx.len() - pos > HEAD_LIMIT { return .Bad }
+            return .Need
+        }
+        return .Done { end: trailer_end + 4 }
+    }
+    if data_at + n + 2 > rx.len() { return .Need }
+    if rx[data_at + n] != 13 || rx[data_at + n + 1] != 10 { return .Bad }
+    .Data { start: data_at, n, next: data_at + n + 2 }
+}
+
+/// Inclusive end of a chunked body that starts at `start`, or incomplete/malformed.
+pub fn scan_chunked_body(rx: [u8], start: u64) -> BodyScan {
+    if start > rx.len() { return .Need }
+    let pos: u64 = start
+    loop {
+        let .Some(line_end) = find_crlf_from(rx, pos) else {
+            if rx.len() - start > HEAD_LIMIT { return .Bad }
+            return .Need
+        }
+        let size: Option<u64> = parse_chunk_size(rx, pos, line_end)
+        let .Some(n) = size else { return .Bad }
+        pos = line_end + 2
+        if n == 0 {
+            if pos + 1 < rx.len() && rx[pos] == 13 && rx[pos + 1] == 10 {
+                return .Done { end: pos + 2 }
+            }
+            let .Some(trailer_end) = find_head_end_from(rx, pos) else {
+                if pos >= rx.len() { return .Need }
+                if rx.len() - start > HEAD_LIMIT { return .Bad }
+                return .Need
+            }
+            return .Done { end: trailer_end + 4 }
+        }
+        if pos + n + 2 > rx.len() { return .Need }
+        if rx[pos + n] != 13 || rx[pos + n + 1] != 10 { return .Bad }
+        pos = pos + n + 2
+        continue
+    }
+}
+
+/// Offset of the first `\r\n\r\n`, if the head is complete.
+pub fn find_head_end(rx: [u8]) -> Option<u64> {
+    find_head_end_from(rx, 0)
+}
+
+priv fn find_head_end_from(rx: [u8], start: u64) -> Option<u64> {
+    if rx.len() < 4 { return .None }
+    let i: u64 = start
+    while i + 3 < rx.len() {
+        if rx[i] == 13 && rx[i + 1] == 10 && rx[i + 2] == 13 && rx[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_crlf_from(rx: [u8], start: u64) -> Option<u64> {
+    let i: u64 = start
+    while i + 1 < rx.len() {
+        if rx[i] == 13 && rx[i + 1] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_chunk_size(rx: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let stop: u64 = find_byte_range(rx, start, end, ';')
+    let n: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = start
+    while i < stop {
+        let b: u8 = rx[i]
+        let .Some(v) = hex_val(b) else { return .None }
+        n = n * 16 + v
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    .Some(n)
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u64()) }
+    if b >= 97 && b <= 102 { return .Some((b - 97).to_u64() + 10) }
+    if b >= 65 && b <= 70 { return .Some((b - 65).to_u64() + 10) }
+    .None
+}
+
+priv fn find_byte_range(rx: [u8], start: u64, end: u64, needle: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if rx[i] == needle { return i }
+        i += 1
+    }
+    end
+}
+
+priv fn header_name_is(line: str, want: str) -> bool {
+    match (try line.find(":")) {
+        .Err(std.NotFound { .. }) => false,
+        .Ok(colon) => std.text.eq_ignore_ascii_case(line[0..colon].trim(), want),
+    }
+}
+
+priv fn copy_slice(rx: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = start
+    let stop: u64 = if end < rx.len() { end } else { rx.len() }
+    while i < stop {
+        out.push(rx[i])
+        i += 1
+    }
+    out
+}

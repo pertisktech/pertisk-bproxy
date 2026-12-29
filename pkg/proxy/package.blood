@@ -11,5 +11,6 @@ Package {
         Dep { name: "bp.security", caps: [.Clock, .Env, .Fs, .Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]
 }

@@ -1,0 +1,463 @@
+namespace bp.admin
+
+priv const WS_MAX_PAYLOAD: u64 = 65_536
+priv const WS_TICK_NS: u64 = 500_000_000
+
+/// One detached management WebSocket handed from the HTTP reactor to a worker.
+pub struct AdminWsJob {
+    pub client_raw: i32 = -1,
+    pub leftover: Vec<u8> = [],
+}
+
+priv struct WsLive {
+    pub channels: Vec<str> = [],
+    pub last_payload: Map<str, str> = Map.new(),
+    pub last_sent_ms: Map<str, u64> = Map.new(),
+}
+
+/// Accept WebSocket jobs until the management listener stops.
+pub fn run_admin_ws(
+    jobs: std.sync.Channel<AdminWsJob>,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    state: State,
+    move live: Shared<Mutex<LiveHub>>,
+    move halt: Shared<Mutex<bool>>,
+) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
+    scope {
+        let kids: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
+        let running: bool = true
+        while running {
+            if (Shared.with_mutex(halt) { mut stopped => stopped }) {
+                running = false
+                continue
+            }
+            match jobs.recv_timeout(200_000_000) {
+                .Ok(job) => {
+                    let raw: i32 = job.client_raw
+                    let leftover: Shared<Mutex<Vec<u8>>> = Shared.new_mutex(move job.leftover)
+                    kids.push_linear(fork {
+                        serve_admin_ws(raw, leftover.share(), routes.share(), state.cloned(), live.share(), halt.share())
+                    })
+                    Shared.release_mutex(move leftover)
+                },
+                .Err(std.sync.RecvTimeoutError.Timeout) => {},
+                .Err(std.sync.RecvTimeoutError.Closed) => { running = false },
+            }
+            kids = reap_ws_kids(move kids)
+        }
+        while kids.len() > 0 {
+            let kid: std.tasks.Task<u8, std.tasks.NoError> = kids.pop_linear() catch {
+                std.NotFound { .. } => break,
+            }
+            match std.tasks.Task.join(move kid) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        Vec.drain_with(move kids) { move kid =>
+            match std.tasks.Task.join(move kid) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move live)
+    Shared.release_mutex(move halt)
+    0
+}
+
+priv fn reap_ws_kids(mut kids: Vec<std.tasks.Task<u8, std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    let keep: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
+    while kids.len() > 0 {
+        let kid: std.tasks.Task<u8, std.tasks.NoError> = kids.pop_linear() catch {
+            std.NotFound { .. } => break,
+        }
+        if std.tasks.Task.is_finished(kid) {
+            match std.tasks.Task.join(move kid) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        } else {
+            keep.push_linear(move kid)
+        }
+    }
+    while keep.len() > 0 {
+        let kid: std.tasks.Task<u8, std.tasks.NoError> = keep.pop_linear() catch {
+            std.NotFound { .. } => break,
+        }
+        kids.push_linear(move kid)
+    }
+    Vec.drain_with(move keep) { move kid =>
+        match std.tasks.Task.join(move kid) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+}
+
+priv fn serve_admin_ws(
+    client_raw: i32,
+    move leftover_share: Shared<Mutex<Vec<u8>>>,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    state: State,
+    move live: Shared<Mutex<LiveHub>>,
+    move halt: Shared<Mutex<bool>>,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
+    Shared.with_mutex(live) { mut hub => hub.ws += 1 }
+    let leftover: Vec<u8> = Shared.with_mutex(leftover_share) { mut buf => clone_u8s(buf) }
+    Shared.release_mutex(move leftover_share)
+    if client_raw < 0 {
+        drop_admin_ws(live)
+        Shared.release_mutex(move routes)
+        Shared.release_mutex(move halt)
+        return 0
+    }
+    let fd: std.os.Fd = std.os.from_raw(client_raw)
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("admin websocket nonblocking failed on $path: $kind"),
+    }
+    let duplex: http.Duplex = http.Duplex.from_fd(http.ConnId { slot: 1, gen: 1 }, move fd, std.bytes.Bytes.from_vec(move leftover))
+    pump_admin_ws(move duplex, routes, state, live, halt)
+    0
+}
+
+priv fn clone_u8s(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+priv fn pump_admin_ws(
+    move duplex0: http.Duplex,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    state: State,
+    move live: Shared<Mutex<LiveHub>>,
+    move halt: Shared<Mutex<bool>>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            duplex0.close()
+            drop_admin_ws(move live)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move halt)
+            return
+        },
+    }
+    let tok: std.sys.Token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register(mut poller, duplex0.fd(), tok, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("admin websocket poll failed on $path: $kind"),
+    }
+    let duplex: http.Duplex = move duplex0
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let session: WsLive = WsLive {}
+    let frag_op: u8 = 0
+    let frag: Vec<u8> = []
+    let running: bool = true
+    while running {
+        if (Shared.with_mutex(halt) { mut stopped => stopped }) {
+            running = false
+            continue
+        }
+        let read_ok: (http.Duplex, std.bytes.Bytes, bool) = read_ws_bytes(move duplex, move rx)
+        duplex = move read_ok.0
+        rx = move read_ok.1
+        if !read_ok.2 {
+            running = false
+            continue
+        }
+        let handled: (http.Duplex, std.bytes.Bytes, WsLive, u8, Vec<u8>, bool) = handle_ws_frames(move duplex, move rx, move session, frag_op, move frag, routes, state)
+        duplex = move handled.0
+        rx = move handled.1
+        session = move handled.2
+        frag_op = handled.3
+        frag = move handled.4
+        if !handled.5 {
+            running = false
+            continue
+        }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+        let pushed: (http.Duplex, WsLive, bool) = push_ws_due(move duplex, move session, routes, state, now_ms)
+        duplex = move pushed.0
+        session = move pushed.1
+        if !pushed.2 {
+            running = false
+            continue
+        }
+        if duplex.buffered_len() == 0 {
+            let events: Vec<std.sys.PollEvent> = []
+            let _: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(WS_TICK_NS)) catch {
+                std.sys.IoError { .. } => 0,
+            }
+        }
+    }
+    let closed: (http.Duplex, bool) = write_ws_frame(move duplex, http.WS_OPCODE_CLOSE, [])
+    closed.0.close()
+    std.sys.Poll.close(mut poller) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("admin websocket poll close failed on $path: $kind"),
+    }
+    drop_admin_ws(move live)
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move halt)
+}
+
+priv fn drop_admin_ws(move live: Shared<Mutex<LiveHub>>) {
+    Shared.with_mutex(live) { mut hub =>
+        if hub.ws > 0 { hub.ws -= 1 }
+    }
+    Shared.release_mutex(move live)
+}
+
+priv fn read_ws_bytes(move duplex0: http.Duplex, move rx0: std.bytes.Bytes) -> (http.Duplex, std.bytes.Bytes, bool) needs { std.sys.Net } {
+    let duplex: http.Duplex = move duplex0
+    let rx: std.bytes.Bytes = move rx0
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (d1, flow) = duplex.read(mut chunk, 16_384)
+        duplex = move d1
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                if n == 0 { return (move duplex, move rx, true) }
+                rx.push_bytes(chunk.view_of())
+                if duplex.needs_recv() { return (move duplex, move rx, true) }
+            },
+            http.DuplexFlow.Blocked => { return (move duplex, move rx, true) },
+            http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. } => { return (move duplex, move rx, false) },
+        }
+        if rx.len() > WS_MAX_PAYLOAD + 16 { return (move duplex, move rx, false) }
+    }
+}
+
+priv fn handle_ws_frames(
+    move duplex0: http.Duplex,
+    move rx0: std.bytes.Bytes,
+    move session0: WsLive,
+    frag_op0: u8,
+    move frag0: Vec<u8>,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    state: State,
+) -> (http.Duplex, std.bytes.Bytes, WsLive, u8, Vec<u8>, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let duplex: http.Duplex = move duplex0
+    let rx: std.bytes.Bytes = move rx0
+    let session: WsLive = move session0
+    let frag_op: u8 = frag_op0
+    let frag: Vec<u8> = move frag0
+    loop {
+        match http.ws_decode_frame(rx.view_of(), WS_MAX_PAYLOAD) {
+            .Incomplete => { return (move duplex, move rx, move session, frag_op, move frag, true) },
+            .TooLarge { .. } | .Malformed => { return (move duplex, move rx, move session, frag_op, move frag, false) },
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if !frame.masked { return (move duplex, move rx, move session, frag_op, move frag, false) }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    return (move duplex, move rx, move session, frag_op, move frag, false)
+                }
+                if frame.opcode == http.WS_OPCODE_PING {
+                    let pong: (http.Duplex, bool) = write_ws_frame(move duplex, http.WS_OPCODE_PONG, frame.payload.view_of())
+                    duplex = move pong.0
+                    if !pong.1 { return (move duplex, move rx, move session, frag_op, move frag, false) }
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_PONG { continue }
+                if frame.opcode == http.WS_OPCODE_BINARY { continue }
+                if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_CONTINUATION {
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        if frag_op != 0 { return (move duplex, move rx, move session, frag_op, move frag, false) }
+                        frag_op = http.WS_OPCODE_TEXT
+                        frag = []
+                    } else if frag_op == 0 {
+                        return (move duplex, move rx, move session, frag_op, move frag, false)
+                    }
+                    let i: u64 = 0
+                    while i < frame.payload.len() {
+                        frag.push(frame.payload[i])
+                        i += 1
+                    }
+                    if frag.len() > WS_MAX_PAYLOAD { return (move duplex, move rx, move session, frag_op, move frag, false) }
+                    if !frame.fin { continue }
+                    let text: str = std.text.from_utf8_slice(frag.view_of()) ?? ""
+                    frag_op = 0
+                    frag = []
+                    if text.is_empty() {
+                        let err: (http.Duplex, bool) = write_ws_text(move duplex, "{\"error\":\"invalid message\"}")
+                        duplex = move err.0
+                        if !err.1 { return (move duplex, move rx, move session, frag_op, move frag, false) }
+                        continue
+                    }
+                    let applied: (http.Duplex, WsLive, bool) = apply_ws_text(move duplex, move session, routes, state, text)
+                    duplex = move applied.0
+                    session = move applied.1
+                    if !applied.2 { return (move duplex, move rx, move session, frag_op, move frag, false) }
+                    continue
+                }
+                return (move duplex, move rx, move session, frag_op, move frag, false)
+            },
+        }
+    }
+}
+
+priv fn apply_ws_text(
+    move duplex0: http.Duplex,
+    move session0: WsLive,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    state: State,
+    text: str,
+) -> (http.Duplex, WsLive, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let duplex: http.Duplex = move duplex0
+    let session: WsLive = move session0
+    let root: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            let err: (http.Duplex, bool) = write_ws_text(move duplex, "{\"error\":\"invalid message\"}")
+            return (move err.0, move session, err.1)
+        },
+    }
+    let .Some(opv) = root.get_view("op") else {
+        let err: (http.Duplex, bool) = write_ws_text(move duplex, "{\"error\":\"invalid message\"}")
+        return (move err.0, move session, err.1)
+    }
+    let .Some(op) = opv.as_str_view() else {
+        let err: (http.Duplex, bool) = write_ws_text(move duplex, "{\"error\":\"invalid message\"}")
+        return (move err.0, move session, err.1)
+    }
+    if op == "subscribe" {
+        let names: Vec<str> = ws_channel_names(root)
+        for name in names {
+            if !session.channels.contains(name) { session.channels.push(name.clone()) }
+            let _: Option<str> = session.last_payload.remove(name.clone())
+            let _: Option<u64> = session.last_sent_ms.remove(name)
+        }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+        return push_ws_named(move duplex, move session, routes, state, now_ms, true)
+    }
+    if op == "unsubscribe" {
+        let names: Vec<str> = ws_channel_names(root)
+        let kept: Vec<str> = []
+        for have in session.channels {
+            if !names.contains(have) { kept.push(have.clone()) }
+        }
+        session.channels = kept
+        return (move duplex, move session, true)
+    }
+    if op == "logs_filter" {
+        let _: Option<str> = session.last_payload.remove("logs")
+        let _: Option<u64> = session.last_sent_ms.remove("logs")
+        if session.channels.contains("logs") {
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+            return push_ws_named(move duplex, move session, routes, state, now_ms, true)
+        }
+        return (move duplex, move session, true)
+    }
+    let err: (http.Duplex, bool) = write_ws_text(move duplex, "{\"error\":\"invalid message\"}")
+    (move err.0, move session, err.1)
+}
+
+priv fn ws_channel_names(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = root.get_view("channels") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(name) {
+                let trimmed: str = name.trim()
+                if live_channel_ok(trimmed) && !out.contains(trimmed) { out.push(trimmed) }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_ws_due(
+    move duplex0: http.Duplex,
+    move session0: WsLive,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    state: State,
+    now_ms: u64,
+) -> (http.Duplex, WsLive, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    push_ws_named(move duplex0, move session0, routes, state, now_ms, false)
+}
+
+priv fn push_ws_named(
+    move duplex0: http.Duplex,
+    move session0: WsLive,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    state: State,
+    now_ms: u64,
+    force: bool,
+) -> (http.Duplex, WsLive, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let duplex: http.Duplex = move duplex0
+    let session: WsLive = move session0
+    let names: Vec<str> = clone_strs(session.channels)
+    for channel in names {
+        let due: bool = force || ws_channel_due(session, channel, now_ms)
+        if !due { continue }
+        let payload: str = live_event_data(channel, live_channel_json(routes, state, channel))
+        let changed: bool = force || ws_payload_changed(session, channel, payload)
+        if changed {
+            let wrote: (http.Duplex, bool) = write_ws_text(move duplex, payload.clone())
+            duplex = move wrote.0
+            if !wrote.1 { return (move duplex, move session, false) }
+        }
+        session.last_payload.insert(channel.clone(), move payload)
+        session.last_sent_ms.insert(channel.clone(), now_ms)
+    }
+    (move duplex, move session, true)
+}
+
+priv fn ws_channel_due(session: WsLive, channel: str, now_ms: u64) -> bool {
+    let .Some(sent) = session.last_sent_ms.lookup(channel) else { return true }
+    now_ms >= sent && now_ms - sent >= live_channel_interval_ms(channel)
+}
+
+priv fn ws_payload_changed(session: WsLive, channel: str, payload: str) -> bool {
+    let .Some(prev) = session.last_payload.lookup(channel) else { return true }
+    prev != payload
+}
+
+priv fn write_ws_text(move duplex: http.Duplex, text: str) -> (http.Duplex, bool) needs { std.sys.Net } {
+    write_ws_frame(move duplex, http.WS_OPCODE_TEXT, std.bytes.of_str(text).view_of())
+}
+
+priv fn write_ws_frame(move duplex0: http.Duplex, opcode: u8, payload: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, .None)
+    write_ws_bytes(move duplex0, frame.view_of())
+}
+
+priv fn write_ws_bytes(move duplex0: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+    let duplex: http.Duplex = move duplex0
+    let off: u64 = 0
+    while off < data.len() {
+        let (d1, flow) = duplex.write(data[off..data.len()])
+        duplex = move d1
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                if n == 0 { return (move duplex, false) }
+                off += n
+            },
+            http.DuplexFlow.Blocked => {},
+            http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. } => { return (move duplex, false) },
+        }
+    }
+    let (d2, _) = duplex.flush()
+    (move d2, true)
+}
+
+/// Convert a management upgrade into a worker job.
+pub fn take_admin_ws(jobs: std.sync.Sink<AdminWsJob>, move detached: http.DetachedConn) -> Option<http.DetachedConn> needs { std.sys.Net } {
+    let (cfd, cbuf) = http.DetachedConn.into_fd(move detached)
+    let job: AdminWsJob = AdminWsJob { client_raw: std.os.into_raw(move cfd), leftover: bytes_to_vec_admin(move cbuf) }
+    match jobs.send(move job) {
+        .Ok(()) => .None,
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            if item.client_raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(item.client_raw)) }
+            .None
+        },
+    }
+}
+
+priv fn bytes_to_vec_admin(move buf: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move buf)
+}

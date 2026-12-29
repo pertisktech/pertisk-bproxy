@@ -17,7 +17,7 @@ A site path can set `auth` to `basic`, `api_key`, `jwt`, or `forward`.
 
 `rate_limit_rps` and `x4xx_limit_rps` are keyed by client IP + host. The limiter is the Blood `ratelimit` token bucket (`rps` tokens per second, burst `rps`). A blocked request returns `429` and `Retry-After: 1`.
 
-Socket peer IP is not on Blood `RequestMeta` yet. The client key uses the first `X-Forwarded-For` hop, or `-`.
+The client key uses the first `X-Forwarded-For` hop, else the socket peer, else `-`.
 
 ## Cache
 

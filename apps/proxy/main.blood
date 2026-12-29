@@ -257,7 +257,7 @@ priv fn serve_h3_loop(
     cpu_count: u64,
     worker_id: u64,
     listeners: u64,
-) -> u8 needs { quic.Native, bp.h3front.Reuse, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
+) -> u8 needs { quic.Native, bp.h3front.Reuse, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let running: bool = true
     while running {
         if (Shared.with_mutex(routes) { mut live => live.stop }) {
@@ -469,29 +469,44 @@ priv fn serve_http_exchange(
     auto_https: bool,
     https: u16,
     drain: u64,
-) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, http.PipeLane } {
-    std.sys.Net.set_nonblocking(listener, true) catch {
+) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.PipeLane, bp.h2front.PeerLookup } {
+    let internal: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128, v6_only: .None }) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("http internal listen failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move reload)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    std.sys.Net.set_nonblocking(internal, true) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("http nonblocking failed on $path: $kind")
             std.sys.Net.close_quiet(move listener)
+            std.sys.Net.close_quiet(move internal)
             Shared.release_mutex(move routes)
             Shared.release_mutex(move reload)
             std.sync.Sink.release(move sink)
             return 1
         },
     }
-    let port: u16 = std.sys.Net.local_port(listener) catch {
+    let port: u16 = std.sys.Net.local_port(internal) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("http local port failed on $path: $kind")
             std.sys.Net.close_quiet(move listener)
+            std.sys.Net.close_quiet(move internal)
             Shared.release_mutex(move routes)
             Shared.release_mutex(move reload)
             std.sync.Sink.release(move sink)
             return 1
         },
     }
+    let halt: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    let peer_raw: i32 = std.os.into_raw(move listener)
+    let peer_halt: Shared<Mutex<bool>> = halt.share()
     let (bound, handle) = http.BoundServer.from_listener(
-        move listener,
+        move internal,
         http.BoundAddr.Tcp { addr: 0, port },
         server_config(port, drain),
     )
@@ -500,6 +515,9 @@ priv fn serve_http_exchange(
             std.sys.Stdio.eprintln("http signals failed on $path: $kind")
             http.BoundServer.close(move bound)
             http.ServerHandle.release(move handle)
+            std.sys.Net.close_quiet(std.os.from_raw(peer_raw))
+            Shared.release_mutex(move peer_halt)
+            Shared.release_mutex(move halt)
             Shared.release_mutex(move routes)
             Shared.release_mutex(move reload)
             std.sync.Sink.release(move sink)
@@ -507,28 +525,42 @@ priv fn serve_http_exchange(
         },
     }
     let served: u8 = 0
-    try {
-        provide {
-            bp.proxy.Engine(move routes, sink, deny, auto_https, https, false),
-            bp.proxy.Reloader(move reload),
-            http.SseHub.None,
-            http.WorkerLane.None,
-            http.DnsLookup,
-        } {
-            http.BoundServer.run_on_signals(move bound, watcher)?
+    let peer_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    scope {
+        let peer_task = fork {
+            bp.h2front.serve_cleartext(std.os.from_raw(peer_raw), peer_routes.share(), deny, auto_https, https, peer_halt.share())
         }
-    } catch {
-        std.sys.IoError { path: io_path, kind } => {
-            std.sys.Stdio.eprintln("http io error on $io_path: $kind")
-            served = 1
-        },
-        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-            log_route_conflict()
-            served = 1
-        },
+        try {
+            provide {
+                bp.proxy.Engine(move routes, sink, deny, auto_https, https, false),
+                bp.proxy.Reloader(move reload),
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.DnsLookup,
+            } {
+                http.BoundServer.run_on_signals(move bound, watcher)?
+            }
+        } catch {
+            std.sys.IoError { path: io_path, kind } => {
+                std.sys.Stdio.eprintln("http io error on $io_path: $kind")
+                served = 1
+            },
+            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                log_route_conflict()
+                served = 1
+            },
+        }
+        Shared.with_mutex(halt) { mut stopped => stopped = true }
+        match std.tasks.Task.join(move peer_task) {
+            .Ok(code) => { if code != 0 { served = code } },
+            .Err(_) => { served = 1 },
+        }
+        Shared.release_mutex(move peer_halt)
     }
+    Shared.release_mutex(move peer_routes)
     close_signals(move watcher)
     http.ServerHandle.release(move handle)
+    Shared.release_mutex(move halt)
     std.sync.Sink.release(move sink)
     served
 }
@@ -599,7 +631,7 @@ priv fn serve_management(
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     state: bp.admin.State,
     drain: u64,
-) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns } {
+) -> u8 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("management nonblocking failed on $path: $kind")
@@ -631,30 +663,47 @@ priv fn serve_management(
         },
     }
     let live: Shared<Mutex<bp.admin.LiveHub>> = Shared.new_mutex(bp.admin.LiveHub {})
+    let ws_jobs: std.sync.Channel<bp.admin.AdminWsJob> = std.sync.Channel.new(0)
+    let ws_sink: std.sync.Sink<bp.admin.AdminWsJob> = ws_jobs.sink()
+    let ws_halt: Shared<Mutex<bool>> = Shared.new_mutex(false)
     let served: u8 = 0
-    try {
-        provide {
-            bp.admin.Front(routes.share(), state.cloned()),
-            bp.admin.LiveFront(routes.share(), state.cloned(), live.share()),
-            bp.admin.LiveTicker(routes.share(), state, live.share()),
-            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([112u8, 101u8, 114u8, 116u8, 105u8, 115u8, 107u8, 45u8, 98u8, 112u8, 114u8, 111u8, 120u8, 121u8, 45u8, 108u8]), http.SseHubConfig {}),
-            http.WorkerLane.None,
-            http.PipeLane.None,
-        } {
-            http.BoundServer.run_on_signals(move bound, watcher)?
+    scope {
+        let ws_worker = fork {
+            bp.admin.run_admin_ws(ws_jobs, routes.share(), state.cloned(), live.share(), ws_halt.share())
         }
-    } catch {
-        std.sys.IoError { path: io_path, kind } => {
-            std.sys.Stdio.eprintln("management io error on $io_path: $kind")
-            served = 1
-        },
-        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-            log_route_conflict()
-            served = 1
-        },
+        try {
+            provide {
+                bp.admin.Front(routes.share(), state.cloned()),
+                bp.admin.LiveFront(routes.share(), state.cloned(), live.share(), ws_sink.share()),
+                bp.admin.LiveTicker(routes.share(), state, live.share()),
+                http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([112u8, 101u8, 114u8, 116u8, 105u8, 115u8, 107u8, 45u8, 98u8, 112u8, 114u8, 111u8, 120u8, 121u8, 45u8, 108u8]), http.SseHubConfig {}),
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                http.BoundServer.run_on_signals(move bound, watcher)?
+            }
+        } catch {
+            std.sys.IoError { path: io_path, kind } => {
+                std.sys.Stdio.eprintln("management io error on $io_path: $kind")
+                served = 1
+            },
+            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                log_route_conflict()
+                served = 1
+            },
+        }
+        Shared.with_mutex(ws_halt) { mut stopped => stopped = true }
+        std.sync.Channel.close(ws_jobs)
+        match std.tasks.Task.join(move ws_worker) {
+            .Ok(_) => {},
+            .Err(_) => { served = 1 },
+        }
     }
     close_signals(move watcher)
     http.ServerHandle.release(move handle)
+    std.sync.Sink.release(move ws_sink)
+    std.sync.Channel.release(move ws_jobs)
+    Shared.release_mutex(move ws_halt)
     Shared.release_mutex(move routes)
     Shared.release_mutex(move live)
     served
@@ -677,7 +726,7 @@ priv fn run_data_plane(
     db_path: str,
     want_metrics: bool,
     metrics_addr: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, quic.Native, bp.h3front.Reuse } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, quic.Native, bp.h3front.Reuse, bp.h2front.PeerLookup } {
     let served: u8 = 0
     let https_loop: bool = want_tls || wait_https
     let want_h3: bool = enable_h3() && https_loop
@@ -913,7 +962,7 @@ priv fn serve_https_reload(
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, bp.h2front.PeerLookup } {
     let http_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
@@ -996,7 +1045,7 @@ priv fn serve_https_once(
     key_path: Option<str>,
     db_path: str,
     move tls_server: tls.TlsServer,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, http.HostLookup } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, http.HostLookup, bp.h2front.PeerLookup } {
     let _https: u16 = https
     let _drain: u64 = drain
     let https_listen: str = listen_https_addr()
@@ -1107,7 +1156,7 @@ pub fn main() -> u8 {
             let wait_https_loop: bool = wait_https || want_management
             bp.log.info("starting data plane listen=$listen metrics=$metrics_addr management=$management_addr")
             let served: u8 = 0
-            provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(acme_client()), quic.Native, bp.h3front.Reuse } {
+            provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(acme_client()), quic.Native, bp.h3front.Reuse, bp.h2front.PeerLookup } {
                 scope {
                     let splicer = fork { bp.proxy.run_splicer(jobs) }
                     let mgmt_state: bp.admin.State = bp.admin.State.from_env(

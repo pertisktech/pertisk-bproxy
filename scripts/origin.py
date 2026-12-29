@@ -105,6 +105,8 @@ class Handler(BaseHTTPRequestHandler):
             f"upgrade={self.headers.get('Upgrade')} "
             f"xfh={self.headers.get('X-Forwarded-Host')} "
             f"xfproto={self.headers.get('X-Forwarded-Proto')} "
+            f"xff={self.headers.get('X-Forwarded-For')} "
+            f"xri={self.headers.get('X-Real-IP')} "
             f"origin={oid}"
         ).encode()
         self._send(body)
@@ -129,9 +131,50 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionError, OSError):
             return
 
+    def _mark_stream(self):
+        path = os.environ.get("ORIGIN_STREAM_MARK")
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as mark:
+            mark.write("got")
+            mark.flush()
+
+    def _read_chunked(self) -> bytes:
+        data = bytearray()
+        marked = False
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                break
+            size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+            if size == 0:
+                while True:
+                    trailer = self.rfile.readline()
+                    if trailer in (b"\r\n", b"\n", b""):
+                        break
+                break
+            chunk = self.rfile.read(size)
+            self.rfile.read(2)
+            if not marked:
+                self._mark_stream()
+                marked = True
+            data.extend(chunk)
+        return bytes(data)
+
+    def _read_request_body(self) -> bytes:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            return self._read_chunked()
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        if n <= 0:
+            return b""
+        first = self.rfile.read(1)
+        self._mark_stream()
+        rest = self.rfile.read(n - 1) if n > 1 else b""
+        return first + rest
+
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        data = self.rfile.read(n)
+        data = self._read_request_body()
         self._send(f"posted={len(data)}".encode())
 
     def do_HEAD(self):

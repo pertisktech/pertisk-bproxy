@@ -20,7 +20,7 @@ Blood toolchain 0.0.26. Lab only: Blood TLS and crypto are unaudited.
 
 Rust `configure_upstream_peer` sets `peer.options.verify_cert = false` for every TLS origin. The comment in that code is: internal upstreams (Proxmox, etc.) often use self-signed certs.
 
-Blood `http.PipeLane.Live` dials `https://` with `tls.TrustStore.system()`. `ClientReactorConfig` has no skip-verify switch. Lab rule for this tree:
+Origin hops dial `https://` with `tls.TrustStore.system()`. There is no skip-verify switch. Lab rule for this tree:
 
 - `https://` origins are forwarded and the origin certificate must chain to the platform trust store.
 - Self-signed lab origins (Proxmox-style) fail TLS until the Blood client exposes skip-verify.
@@ -54,10 +54,4 @@ Optional `dc` query and `X-Consul-Token`. Service.Address wins over Node.Address
 
 ## Connection pool
 
-`PipeLane` uses Blood client idle keep-alive:
-
-- `max_idle_per_host`: 8
-- `max_idle_total`: 64
-- `idle_pool_timeout_ms`: 30000
-
-Those are the Blood 0.0.26 defaults, set explicitly on the proxy client config.
+Origin hops currently open one connection per request and send `Connection: close`. Idle keep-alive pooling is still the target once a Host-capable pooled client exists.

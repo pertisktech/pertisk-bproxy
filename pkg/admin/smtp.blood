@@ -1,0 +1,485 @@
+namespace bp.admin
+
+priv const SMTP_TIMEOUT_MS: u64 = 15_000
+
+priv struct SmtpError {
+    pub message: str,
+}
+
+priv struct EmailContent {
+    pub headline: str,
+    pub paragraphs: Vec<str>,
+    pub details: Vec<(str, str)>,
+    pub action_label: str = "",
+    pub action_url: str = "",
+}
+
+/// Send one message with the stored SMTP settings.
+priv fn smtp_send(settings: bp.store.SmtpRow, to: str, subject: str, content: EmailContent, require_enabled: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
+    if require_enabled && !settings.enabled { fail SmtpError { message: "SMTP is disabled" } }
+    if settings.host.trim().is_empty() { fail SmtpError { message: "SMTP host is not configured" } }
+    if settings.from_email.trim().is_empty() { fail SmtpError { message: "From email is not configured" } }
+    let dest: str = to.trim().clone()
+    if dest.is_empty() { fail SmtpError { message: "recipient address is empty" } }
+    if !settings.username.trim().is_empty() && settings.password.trim().is_empty() {
+        fail SmtpError { message: "SMTP username is set but password is missing" }
+    }
+    let from_name: str = if settings.from_name.trim().is_empty() { "Pertisk BProxy" } else { settings.from_name.trim().clone() }
+    let payload: str = smtp_message(settings, dest, subject, from_name, content)
+    smtp_deliver(settings, dest, payload)?
+}
+
+priv fn smtp_deliver(settings: bp.store.SmtpRow, to: str, payload: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
+    let host: str = settings.host.trim().clone()
+    let port: u16 = smtp_port(settings.port)?
+    let implicit_tls: bool = settings.use_tls && port == 465
+    if settings.use_tls && !implicit_tls {
+        smtp_deliver_starttls(settings, host, port, to, payload)?
+        return
+    }
+    let mut_sock: http.Socket = smtp_connect(host, port, implicit_tls)?
+    smtp_session(mut mut_sock, settings, to, payload) catch {
+        err => {
+            http.Socket.close(move mut_sock)
+            fail err
+        },
+    }
+    http.Socket.close(move mut_sock)
+}
+
+priv fn smtp_deliver_starttls(settings: bp.store.SmtpRow, host: str, port: u16, to: str, payload: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
+    let fd: std.os.Fd = smtp_connect_fd(host, port)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    smtp_raw_expect(fd, mut buf, 220) catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    smtp_raw_ehlo(fd, mut buf) catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    smtp_raw_cmd(fd, mut buf, "STARTTLS", 220) catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    let mut_sock: http.Socket = tls_socket(move fd, host, SMTP_TIMEOUT_MS) catch {
+        WireError { message } => fail SmtpError { message },
+    }
+    smtp_ehlo(mut mut_sock) catch {
+        err => {
+            http.Socket.close(move mut_sock)
+            fail err
+        },
+    }
+    smtp_session_authed(mut mut_sock, settings, to, payload) catch {
+        err => {
+            http.Socket.close(move mut_sock)
+            fail err
+        },
+    }
+    http.Socket.close(move mut_sock)
+}
+
+priv fn smtp_port(port: i64) -> u16 fails { SmtpError } {
+    if port < 1 || port > 65_535 { fail SmtpError { message: "port must be between 1 and 65535" } }
+    port.to_u16()
+}
+
+priv fn smtp_connect_fd(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { SmtpError } {
+    let addr: std.sys.SocketAddr = resolve_wire(host, port) catch {
+        WireError { message } => fail SmtpError { message },
+    }
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 15, nsec: 0 }
+    std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP connect $host:$port failed: $kind" },
+    }
+}
+
+priv fn smtp_connect(host: str, port: u16, implicit_tls: bool) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
+    let fd: std.os.Fd = smtp_connect_fd(host, port)?
+    if implicit_tls {
+        return tls_socket(move fd, host, SMTP_TIMEOUT_MS) catch {
+            WireError { message } => fail SmtpError { message },
+        }
+    }
+    http.Socket.from_fd(move fd) catch {
+        std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP socket setup failed: $kind" },
+    }
+}
+
+priv fn smtp_session(mut sock: http.Socket, settings: bp.store.SmtpRow, to: str, payload: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    smtp_expect(mut sock, 220)?
+    smtp_ehlo(mut sock)?
+    smtp_session_authed(mut sock, settings, to, payload)?
+}
+
+priv fn smtp_session_authed(mut sock: http.Socket, settings: bp.store.SmtpRow, to: str, payload: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    if !settings.username.trim().is_empty() {
+        smtp_auth_login(mut sock, settings.username.trim(), settings.password)?
+    }
+    smtp_cmd(mut sock, "MAIL FROM:<${settings.from_email.trim()}>", 250)?
+    smtp_cmd(mut sock, "RCPT TO:<$to>", 250)?
+    smtp_cmd(mut sock, "DATA", 354)?
+    smtp_write(mut sock, "$payload\r\n.\r\n")?
+    smtp_expect(mut sock, 250)?
+    smtp_write(mut sock, "QUIT\r\n")?
+}
+
+priv fn smtp_raw_ehlo(fd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    smtp_raw_write(fd, "EHLO pertisk-bproxy\r\n")?
+    let code: u16 = smtp_raw_reply(fd, mut buf)?
+    if code != 250 { fail SmtpError { message: "SMTP EHLO failed with $code" } }
+}
+
+priv fn smtp_raw_cmd(fd: std.os.Fd, mut buf: std.bytes.Bytes, line: str, expect: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    smtp_raw_write(fd, "$line\r\n")?
+    smtp_raw_expect(fd, mut buf, expect)?
+}
+
+priv fn smtp_raw_expect(fd: std.os.Fd, mut buf: std.bytes.Bytes, expect: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    let code: u16 = smtp_raw_reply(fd, mut buf)?
+    if code != expect { fail SmtpError { message: "SMTP expected $expect, got $code" } }
+}
+
+priv fn smtp_raw_reply(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    let deadline: u64 = std.sys.Clock.now() + SMTP_TIMEOUT_MS * 1_000_000
+    let mut_code: u16 = 0
+    loop {
+        let line: str = smtp_raw_line(fd, mut buf, deadline)?
+        if line.len() < 3 { fail SmtpError { message: "bad SMTP reply" } }
+        mut_code = std.num.parse_u16(line[0..3].clone()) ?? fail SmtpError { message: "bad SMTP reply code" }
+        if line.len() >= 4 && line.byte(3) == 45 { continue }
+        break
+    }
+    mut_code
+}
+
+priv fn smtp_raw_line(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    loop {
+        if smtp_buf_line(buf) is .Some(line) {
+            smtp_drop_line(mut buf)
+            return line
+        }
+        if std.sys.Clock.now() >= deadline { fail SmtpError { message: "SMTP read timed out" } }
+        smtp_raw_fill(fd, mut buf, deadline)?
+    }
+    fail SmtpError { message: "SMTP read timed out" }
+}
+
+priv fn smtp_buf_line(buf: std.bytes.Bytes) -> Option<str> {
+    let view: [u8] = buf.view_of()
+    for i in 0..view.len() {
+        if view[i] == 10 {
+            let end: u64 = if i > 0 && view[i - 1] == 13 { i - 1 } else { i }
+            let slice: Vec<u8> = []
+            for j in 0..end { slice.push(view[j]) }
+            return .Some(std.text.from_utf8(slice) ?? "")
+        }
+    }
+    .None
+}
+
+priv fn smtp_drop_line(mut buf: std.bytes.Bytes) {
+    let view: [u8] = buf.view_of()
+    let cut: u64 = view.len()
+    for i in 0..view.len() {
+        if view[i] == 10 {
+            cut = i + 1
+            break
+        }
+    }
+    let rest: Vec<u8> = []
+    for i in cut..view.len() { rest.push(view[i]) }
+    buf.clear()
+    buf.push_bytes(rest.view_of())
+}
+
+priv fn smtp_raw_fill(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP socket setup failed: $kind" },
+    }
+    let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 1024) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .WouldBlock {
+                smtp_wait_readable(fd, deadline)?
+                return
+            }
+            fail SmtpError { message: "SMTP read failed: $kind" }
+        },
+    }
+    if n == 0 { fail SmtpError { message: "SMTP server closed the connection" } }
+}
+
+priv fn smtp_wait_readable(fd: std.os.Fd, deadline: u64) needs { std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    smtp_wait_ready(fd, deadline, false)?
+}
+
+priv fn smtp_wait_writable(fd: std.os.Fd, deadline: u64) needs { std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    smtp_wait_ready(fd, deadline, true)?
+}
+
+priv fn smtp_wait_ready(fd: std.os.Fd, deadline: u64, writable: bool) needs { std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    let poll: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP poll failed: $kind" },
+    }
+    let interest: std.sys.Interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch {
+        std.sys.IoError { kind, path: _ } => {
+            smtp_close_poll(mut poll)?
+            fail SmtpError { message: "SMTP poll failed: $kind" }
+        },
+    }
+    let left: u64 = if deadline > std.sys.Clock.now() { deadline - std.sys.Clock.now() } else { 0 }
+    let events: Vec<std.sys.PollEvent> = []
+    let _n: u64 = std.sys.Poll.wait(mut poll, mut events, .Some(left)) catch {
+        std.sys.IoError { kind, path: _ } => {
+            smtp_close_poll(mut poll)?
+            fail SmtpError { message: "SMTP poll failed: $kind" }
+        },
+    }
+    smtp_close_poll(mut poll)?
+}
+
+priv fn smtp_close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } fails { SmtpError } {
+    std.sys.Poll.close(mut poll) catch {
+        std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP poll failed: $kind" },
+    }
+}
+
+priv fn smtp_raw_write(fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let deadline: u64 = std.sys.Clock.now() + SMTP_TIMEOUT_MS * 1_000_000
+    loop {
+        if std.sys.Clock.now() >= deadline { fail SmtpError { message: "SMTP write timed out" } }
+        match (try std.sys.Net.send(fd, bytes.view_of())) {
+            .Ok(_) => return,
+            .Err(std.sys.IoError { kind, path: _ }) => {
+                if kind is .WouldBlock {
+                    smtp_wait_writable(fd, deadline)?
+                    continue
+                }
+                fail SmtpError { message: "SMTP write failed: $kind" }
+            },
+        }
+    }
+}
+
+priv fn smtp_ehlo(mut sock: http.Socket) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    smtp_write(mut sock, "EHLO pertisk-bproxy\r\n")?
+    let code: u16 = smtp_read_reply(mut sock)?
+    if code != 250 { fail SmtpError { message: "SMTP EHLO failed with $code" } }
+}
+
+priv fn smtp_auth_login(mut sock: http.Socket, username: str, password: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    smtp_cmd(mut sock, "AUTH LOGIN", 334)?
+    smtp_cmd(mut sock, std.enc.base64_str(std.bytes.of_str(username), std.enc.Base64.Standard), 334)?
+    smtp_cmd(mut sock, std.enc.base64_str(std.bytes.of_str(password), std.enc.Base64.Standard), 235)?
+}
+
+priv fn smtp_cmd(mut sock: http.Socket, line: str, expect: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    smtp_write(mut sock, "$line\r\n")?
+    smtp_expect(mut sock, expect)?
+}
+
+priv fn smtp_expect(mut sock: http.Socket, expect: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    let code: u16 = smtp_read_reply(mut sock)?
+    if code != expect { fail SmtpError { message: "SMTP expected $expect, got $code" } }
+}
+
+priv fn smtp_read_reply(mut sock: http.Socket) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    let deadline: u64 = std.sys.Clock.now() + SMTP_TIMEOUT_MS * 1_000_000
+    let mut_code: u16 = 0
+    loop {
+        let line: str = smtp_read_line(mut sock, deadline)?
+        if line.len() < 3 { fail SmtpError { message: "bad SMTP reply" } }
+        mut_code = std.num.parse_u16(line[0..3].clone()) ?? fail SmtpError { message: "bad SMTP reply code" }
+        if line.len() >= 4 && line.byte(3) == 45 { continue }
+        break
+    }
+    mut_code
+}
+
+priv fn smtp_read_line(mut sock: http.Socket, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    let line: Option<str> = http.Socket.read_line_str(mut sock, 8_192, deadline) catch {
+        std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP read failed: $kind" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail SmtpError { message: "SMTP TLS read failed" },
+        std.io.TooLong { .. } => fail SmtpError { message: "SMTP reply line too long" },
+        std.Malformed { .. } => fail SmtpError { message: "SMTP reply is not UTF-8" },
+    }
+    line ?? fail SmtpError { message: "SMTP server closed the connection" }
+}
+
+priv fn smtp_write(mut sock: http.Socket, text: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+    let deadline: u64 = std.sys.Clock.now() + SMTP_TIMEOUT_MS * 1_000_000
+    http.Socket.write_all(mut sock, std.bytes.of_str(text), deadline) catch {
+        std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP write failed: $kind" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail SmtpError { message: "SMTP TLS write failed" },
+    }
+}
+
+priv fn smtp_message(settings: bp.store.SmtpRow, to: str, subject: str, from_name: str, content: EmailContent) -> str {
+    let plain: str = render_plain(from_name, content)
+    let html: str = render_html(from_name, content)
+    let boundary: str = "pertisk-bproxy-alt"
+    let from_hdr: str = if settings.from_name.trim().is_empty() {
+        settings.from_email.trim().clone()
+    } else {
+        "${settings.from_name.trim()} <${settings.from_email.trim()}>"
+    }
+    let out: str = "From: $from_hdr\r\nTo: $to\r\nSubject: $subject\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"$boundary\"\r\n\r\n"
+    out.push("--$boundary\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n$plain\r\n")
+    out.push("--$boundary\r\nContent-Type: text/html; charset=utf-8\r\n\r\n$html\r\n")
+    out.push("--$boundary--\r\n")
+    smtp_dot_stuff(out)
+}
+
+priv fn smtp_dot_stuff(body: str) -> str {
+    let out: str = ""
+    for line in body.split("\n") {
+        let trimmed: str = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if trimmed.starts_with(".") { out.push(".") }
+        out.push(trimmed)
+        out.push("\r\n")
+    }
+    if out.ends_with("\r\n") { return out[0..out.len() - 2].clone() }
+    out
+}
+
+priv fn render_plain(from_name: str, content: EmailContent) -> str {
+    let out: str = "${content.headline}\n\n"
+    for paragraph in content.paragraphs {
+        out.push("$paragraph\n\n")
+    }
+    for row in content.details {
+        out.push("${row.0}:\t${row.1}\n")
+    }
+    if !content.details.is_empty() { out.push("\n") }
+    if !content.action_url.is_empty() {
+        out.push("${content.action_label}:\n${content.action_url}\n\n")
+    }
+    out.push("---\n$from_name")
+    out
+}
+
+priv fn render_html(from_name: str, content: EmailContent) -> str {
+    let headline: str = html_escape(content.headline)
+    let brand: str = html_escape(from_name)
+    let paragraphs: str = ""
+    for paragraph in content.paragraphs {
+        paragraphs.push("<p style=\"margin:0 0 16px;font-size:15px;line-height:1.6;color:#3f3f46;\">${html_escape(paragraph)}</p>")
+    }
+    let details: str = ""
+    if !content.details.is_empty() {
+        details.push("<table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"margin:0 0 20px;background:#fafafa;border:1px solid #e4e4e7;border-radius:12px;\"><tr><td style=\"padding:16px 18px;\">")
+        for row in content.details {
+            details.push("<p style=\"margin:0 0 8px;font-size:14px;color:#18181b;\"><strong>${html_escape(row.0)}:</strong> ${html_escape(row.1)}</p>")
+        }
+        details.push("</td></tr></table>")
+    }
+    let action: str = ""
+    if !content.action_url.is_empty() {
+        let href: str = html_escape(content.action_url)
+        let label: str = html_escape(content.action_label)
+        action.push("<p style=\"margin:8px 0 0;\"><a href=\"$href\" style=\"display:inline-block;padding:12px 20px;background:#18181b;color:#ffffff;text-decoration:none;border-radius:10px;\">$label</a></p>")
+    }
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><title>$headline</title></head><body style=\"margin:0;padding:24px;background:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;\"><table role=\"presentation\" width=\"100%\"><tr><td align=\"center\"><table role=\"presentation\" width=\"100%\" style=\"max-width:560px;background:#ffffff;border:1px solid #e4e4e7;border-radius:14px;padding:28px;\"><tr><td><p style=\"margin:0 0 12px;font-size:18px;font-weight:700;color:#18181b;\">$brand</p><h1 style=\"margin:0 0 18px;font-size:22px;color:#18181b;\">$headline</h1>$paragraphs$details$action</td></tr></table></td></tr></table></body></html>"
+}
+
+priv fn html_escape(raw: str) -> str {
+    raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn with_dashboard(move content: EmailContent, dashboard_url: str) -> EmailContent {
+    let .Some(url) = normalize_http_url(dashboard_url) else { return content }
+    EmailContent {
+        headline: content.headline.clone(),
+        paragraphs: clone_strs(content.paragraphs),
+        details: clone_pairs(content.details),
+        action_label: "Open management UI",
+        action_url: url,
+    }
+}
+
+priv fn clone_pairs(src: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for row in src {
+        out.push((row.0.clone(), row.1.clone()))
+    }
+    out
+}
+
+priv fn normalize_http_url(raw: str) -> Option<str> {
+    let text: str = raw.trim().clone()
+    if text.is_empty() { return .None }
+    let lower: str = std.text.ascii_lower_str(text)
+    let candidate: str = if lower.starts_with("https://") || lower.starts_with("http://") {
+        text.clone()
+    } else if lower.contains("://") {
+        return .None
+    } else {
+        "https://$text"
+    }
+    let check: str = std.text.ascii_lower_str(candidate)
+    if !(check.starts_with("https://") || check.starts_with("http://")) { return .None }
+    if candidate.contains("\"") || candidate.contains("'") || candidate.contains("<") { return .None }
+    .Some(candidate)
+}
+
+priv fn test_content() -> EmailContent {
+    EmailContent {
+        headline: "SMTP is configured",
+        paragraphs: ["This is a test email from Pertisk BProxy.", "If you received this message, SMTP delivery is working."],
+        details: [],
+    }
+}
+
+priv fn login_content(username: str, ip: str, occurred_at: str, user_agent: str) -> EmailContent {
+    EmailContent {
+        headline: "Successful management login",
+        paragraphs: ["User \"$username\" signed in to the management UI.", "If this was not you, change the admin password immediately."],
+        details: auth_details(username, ip, occurred_at, user_agent),
+    }
+}
+
+priv fn login_failure_content(username: str, ip: str, occurred_at: str, user_agent: str) -> EmailContent {
+    EmailContent {
+        headline: "Failed management login",
+        paragraphs: ["A failed login attempt was made for username \"$username\".", "If this was not you, review management access and consider changing the admin password."],
+        details: auth_details(username, ip, occurred_at, user_agent),
+    }
+}
+
+priv fn password_change_content(username: str, ip: str, occurred_at: str, user_agent: str) -> EmailContent {
+    EmailContent {
+        headline: "Management password changed",
+        paragraphs: ["The password for user \"$username\" was changed.", "If you did not make this change, secure the account and review access immediately."],
+        details: auth_details(username, ip, occurred_at, user_agent),
+    }
+}
+
+priv fn auth_details(username: str, ip: str, occurred_at: str, user_agent: str) -> Vec<(str, str)> {
+    [
+        ("Username", username.clone()),
+        ("IP address", ip.clone()),
+        ("Time", occurred_at.clone()),
+        ("User agent", truncate_ua(user_agent)),
+    ]
+}
+
+priv fn truncate_ua(ua: str) -> str {
+    if ua.len() <= 180 { return ua.clone() }
+    ua[0..180].clone()
+}
+
+priv fn sample_content(kind: str) -> (str, EmailContent) {
+    if kind == "login" { return ("Successful management login", login_content("admin", "203.0.113.42", "2026-07-23 04:12:08 UTC", "Mozilla/5.0")) }
+    if kind == "login_failure" { return ("Failed management login", login_failure_content("admin", "203.0.113.42", "2026-07-23 04:12:08 UTC", "Mozilla/5.0")) }
+    if kind == "password_change" { return ("Management password changed", password_change_content("admin", "203.0.113.42", "2026-07-23 04:12:08 UTC", "Mozilla/5.0")) }
+    ("Pertisk BProxy SMTP test", test_content())
+}

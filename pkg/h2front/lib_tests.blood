@@ -4,6 +4,20 @@ test "h2 front package loads" {
     assert ready()
 }
 
+test "accepted tcp peer is a numeric ip" {
+    provide { std.sys.Host, PeerLookup } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8, v6_only: .None })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let accepted: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move accepted)
+        let ip: str = peer_ip(accepted)
+        assert ip == "127.0.0.1"
+    }
+}
+
 test "chunked decoder yields sse payload bytes" {
     let pump: LivePump = LivePump { chunked: true }
     let wire: Vec<u8> = std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n")

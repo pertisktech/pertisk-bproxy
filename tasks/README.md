@@ -2,7 +2,7 @@
 
 Target: rewrite [pertisk-proxy](/Users/dotnetnat/projects/pertisk-tech/pertisk-proxy) (Rust + Pingora) as a Blood reverse proxy in this repo.
 
-Status of this folder: T00–T02 and T05–T17 are done. T03 still needs socket client-IP / `Host` override. T04 has WebSocket splice and SSE; inbound request streaming is still buffered. HTTPS origins verify against system roots; Blood has no skip-verify switch. T09 later endpoints (backup, websocket live) remain follow-ups. Tunnel packages stay on the Rust release train.
+Status of this folder: T00–T19 are done. HTTPS origins verify against system roots; Blood has no skip-verify switch. Management `/api/ws` upgrades on the admin listener. T18 `get.sh` waits for T20. T19 skipped Scylla because the lab host is SQLite-only. T20 lab backup, inventory, dual-run, and runbook are in [docs/cutover.md](../docs/cutover.md). T20 stays open until written TLS-risk acceptance, a TLS 1.2 decision, soak, and a Rust rollback path. Tunnel packages stay on the Rust release train.
 
 ## Read first
 

@@ -1,9 +1,25 @@
 namespace bp.h3front
 
-/// One buffered HTTP/3 request assembled from stream events.
+/// One HTTP/3 request held until a buffered reply, SSE pump, or completed origin body.
 pub struct PendingReq {
     pub headers: Vec<http.h3.Header> = [],
     pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub kind: u64 = 0,
+    pub response: Option<http.Response> = .None,
+    pub job: Option<bp.proxy.H3StreamJob> = .None,
+    pub hop: Option<bp.proxy.FrontFetch> = .None,
+    pub method: http.Method = http.Method.Get,
+}
+
+priv struct H3Hop {
+    pub key: u64 = 0,
+    pub sock: http.Socket,
+    pub hop: bp.proxy.FrontFetch,
+    pub method: http.Method,
+    pub chunked: bool = false,
+    pub bytes_in: u64 = 0,
+    pub conn_id: u64 = 0,
+    pub stream_id: quic.StreamId,
 }
 
 /// HTTP/3 listener.
@@ -36,7 +52,7 @@ pub fn serve_once(
     seen_generation: u64,
     tune: bp.proxy.Http3Tune,
     worker_id: u64,
-) -> u8 needs { quic.Native, Reuse, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
+) -> u8 needs { quic.Native, Reuse, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let addr: std.sys.SocketAddr = parse_udp_addr(listen)
     let cfg: quic.ServerConfig = quic.ServerConfig {
         cert_pem: pem_bytes(cert_pem),
@@ -61,6 +77,7 @@ pub fn serve_once(
         std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("h3 listen log failed on $path: $kind"),
     }
     let pending: Map<u64, PendingReq> = Map.new()
+    let hops: Vec<H3Hop> = Vec.new_linear()
     let clients: Map<u64, str> = Map.new()
     let pumps: Map<u64, LivePump> = Map.new()
     let running: bool = true
@@ -78,7 +95,7 @@ pub fn serve_once(
             .Ok(()) => {},
         }
         while bound.next_event() is .Some(ev) {
-            handle_event(mut bound, routes, mut pending, mut clients, mut pumps, default_deny, tune.live_pump_cap, move ev)
+            handle_event(mut bound, routes, mut pending, mut hops, mut clients, mut pumps, default_deny, tune.live_pump_cap, move ev)
         }
         if pumps.len() > 0 {
             pump_h3_streams(mut bound, routes, mut pumps)
@@ -88,6 +105,7 @@ pub fn serve_once(
         }
     }
     close_all_pumps(mut bound, routes, mut pumps)
+    close_all_h3_hops(routes, move hops)
     bound.close()
     Shared.release_mutex(move routes)
     0
@@ -97,57 +115,304 @@ priv fn handle_event(
     mut server: http.h3.Server,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pending: Map<u64, PendingReq>,
+    mut hops: Vec<H3Hop>,
     mut clients: Map<u64, str>,
     mut pumps: Map<u64, LivePump>,
     default_deny: bool,
     live_pump_cap: u64,
     move ev: http.h3.ServerEvent,
-) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     match move ev {
         .PeerConnected { conn_id, peer_addr } => {
             clients.insert(conn_id, peer_addr.text())
         },
         .Headers { conn_id, stream_id, headers, fin } => {
-            let key: u64 = stream_key(conn_id, stream_id)
             if fin {
                 reply_request(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, headers, std.bytes.Bytes.new())
             } else {
-                pending.insert(key, PendingReq { headers: move headers, body: std.bytes.Bytes.new() })
+                start_h3_pending(mut server, routes, mut pending, mut hops, clients, default_deny, conn_id, stream_id, move headers)
             }
         },
         .Data { conn_id, stream_id, data, fin } => {
             let key: u64 = stream_key(conn_id, stream_id)
-            let req: PendingReq = match pending.remove(key) {
-                .Some(existing) => existing,
-                .None => PendingReq {},
-            }
-            req.body.push_bytes(data.view_of())
-            server.recycle_buf(conn_id, move data)
-            if req.body.len() > 33_554_432 {
-                pending.shift_remove(key)
-                send_simple(mut server, conn_id, stream_id, 413, "payload too large")
-            } else if fin {
-                reply_request(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, req.headers, move req.body)
+            if h3_hop_open(mut hops, key) {
+                write_h3_hop(mut server, routes, mut hops, key, data.view_of(), fin)
+                server.recycle_buf(conn_id, move data)
             } else {
-                pending.insert(key, move req)
+                let req: PendingReq = match pending.remove(key) {
+                    .Some(existing) => existing,
+                    .None => PendingReq {},
+                }
+                req.body.push_bytes(data.view_of())
+                server.recycle_buf(conn_id, move data)
+                if req.body.len() > 33_554_432 {
+                    pending.shift_remove(key)
+                    send_simple(mut server, conn_id, stream_id, 413, "payload too large")
+                } else if fin {
+                    finish_h3_pending(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, move req)
+                } else {
+                    pending.insert(key, move req)
+                }
             }
         },
         .Finished { conn_id, stream_id } => {
             let key: u64 = stream_key(conn_id, stream_id)
-            if pending.remove(key) is .Some(req) {
-                reply_request(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, req.headers, move req.body)
+            if h3_hop_open(mut hops, key) {
+                write_h3_hop(mut server, routes, mut hops, key, [], true)
+            } else if pending.remove(key) is .Some(req) {
+                finish_h3_pending(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, move req)
             }
         },
         .PeerClosed { conn_id, .. } => {
             clients.shift_remove(conn_id)
             drop_conn_pending(mut pending, conn_id)
+            drop_conn_h3_hops(routes, mut hops, conn_id)
             drop_conn_pumps(mut server, routes, mut pumps, conn_id)
         },
         .StreamReset { conn_id, stream_id, error_code: _ } => {
+            drop_h3_hop(routes, mut hops, stream_key(conn_id, stream_id))
             drop_stream_pump(mut server, routes, mut pumps, conn_id, stream_id)
         },
         .Trailers { .. } | .GoAway { .. } | .Datagram { .. } | .SettingsReceived { .. } => {},
     }
+}
+
+priv fn start_h3_pending(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut pending: Map<u64, PendingReq>,
+    mut hops: Vec<H3Hop>,
+    clients: Map<u64, str>,
+    default_deny: bool,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    move headers0: Vec<http.h3.Header>,
+) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let headers: Vec<http.h3.Header> = move headers0
+    let key: u64 = stream_key(conn_id, stream_id)
+    let method_name: str = http.h3.find_header(headers, ":method") ?? "GET"
+    let .Some(method) = bp.proxy.parse_method(method_name) else {
+        pending.insert(key, PendingReq { headers: move headers, body: std.bytes.Bytes.new() })
+        return
+    }
+    let target: str = http.h3.find_header(headers, ":path") ?? "/"
+    let (path, query) = bp.proxy.split_target(target)
+    let host: str = http.h3.find_header(headers, ":authority") ?? http.h3.find_header(headers, "host") ?? ""
+    let bag: bp.proxy.HeaderBag = bag_from_h3(method_name, clone_h3_headers(headers))
+    let body_len: u64 = std.num.parse_u64(bag.get("content-length") ?? "0") ?? 0
+    let peer: str = clients.lookup(conn_id) ?? "-"
+    let peer_ip: str = if peer == "-" { "-" } else { peer_host(peer) }
+    let client: str = client_from(bag, peer)
+    match bp.proxy.plan_h3_ready(routes, default_deny, method, host, path, query, bag, body_len, client, peer_ip) {
+        .Fetch { hop } => {
+            match start_h3_hop(routes, mut hops, key, conn_id, stream_id, method, host, path, query, bag, move hop, peer_ip, body_len) {
+                .Some(response) => {
+                    pending.insert(key, PendingReq { headers: move headers, body: std.bytes.Bytes.new(), kind: 1, response: .Some(move response), method })
+                },
+                .None => {},
+            }
+        },
+        .Reply { response } => {
+            pending.insert(key, PendingReq { headers: move headers, body: std.bytes.Bytes.new(), kind: 1, response: .Some(move response), method })
+        },
+        .Stream { job } => {
+            pending.insert(key, PendingReq { headers: move headers, body: std.bytes.Bytes.new(), kind: 2, job: .Some(job), method })
+        },
+    }
+}
+
+priv fn start_h3_hop(
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut hops: Vec<H3Hop>,
+    key: u64,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: bp.proxy.HeaderBag,
+    move hop: bp.proxy.FrontFetch,
+    peer: str,
+    body_len: u64,
+) -> Option<http.Response> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let chunked: bool = body_len == 0 && (method == http.Method.Post || method == http.Method.Put || method == http.Method.Patch)
+    let plan: bp.proxy.OriginBodyPlan = if chunked {
+        bp.proxy.OriginBodyPlan.Chunked
+    } else if body_len > 0 || method == http.Method.Post || method == http.Method.Put || method == http.Method.Patch {
+        bp.proxy.OriginBodyPlan.Length { n: body_len }
+    } else {
+        bp.proxy.OriginBodyPlan.Empty
+    }
+    let head: Vec<u8> = bp.proxy.build_origin_head(method, host, path, query, bag, bp.proxy.clone_front_hit(hop.hit), true, peer, plan)
+    match bp.proxy.start_origin_sock(bp.proxy.clone_front_hit(hop.hit), hop.timeout_ms) {
+        .Fail { status, body } => {
+            .Some(bp.proxy.finish_h3_fetch(routes, hop, method, http.Response.text(status, body)))
+        },
+        .Ready { sock } => {
+            let origin: http.Socket = move sock
+            let deadline: u64 = std.sys.Clock.now() + hop.timeout_ms * 1_000_000
+            if !bp.proxy.write_origin_sock(mut origin, head.view_of(), deadline) {
+                origin.close()
+                return .Some(bp.proxy.finish_h3_fetch(routes, hop, method, http.Response.text(502, "bad gateway")))
+            }
+            hops.push_linear(H3Hop { key, sock: move origin, hop, method, chunked, bytes_in: 0, conn_id, stream_id })
+            .None
+        },
+    }
+}
+
+priv fn finish_h3_pending(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    clients: Map<u64, str>,
+    mut pumps: Map<u64, LivePump>,
+    default_deny: bool,
+    live_pump_cap: u64,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    move req0: PendingReq,
+) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let req: PendingReq = move req0
+    if req.kind == 1 {
+        let .Some(response) = req.response else { return }
+        send_http_response(mut server, conn_id, stream_id, req.method, move response)
+        return
+    }
+    if req.kind == 2 {
+        let .Some(job) = req.job else { return }
+        if start_h3_stream(mut pumps, job, conn_id, stream_id, live_pump_cap) is .Some(failed) {
+            bp.proxy.finish_h3_stream(routes, job.request_id, failed.status, 0)
+            send_http_response(mut server, conn_id, stream_id, req.method, move failed)
+        }
+        return
+    }
+    reply_request(mut server, routes, clients, mut pumps, default_deny, live_pump_cap, conn_id, stream_id, req.headers, move req.body)
+}
+
+priv fn write_h3_hop(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut hops: Vec<H3Hop>,
+    key: u64,
+    data: [u8],
+    fin: bool,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < hops.len() {
+        if hops[i].key == key { at = .Some(i) }
+        i += 1
+    }
+    let .Some(idx) = at else { return }
+    match hops.try_remove(idx) {
+        .None => return,
+        .Some(live0) => write_h3_live(mut server, routes, mut hops, data, fin, move live0),
+    }
+}
+
+priv fn write_h3_live(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut hops: Vec<H3Hop>,
+    data: [u8],
+    fin: bool,
+    move live0: H3Hop,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let live: H3Hop = move live0
+    let deadline: u64 = std.sys.Clock.now() + live.hop.timeout_ms * 1_000_000
+    if data.len() > 0 {
+        let wrote: bool = if live.chunked {
+            bp.proxy.write_origin_chunk(mut live.sock, data, deadline)
+        } else {
+            bp.proxy.write_origin_sock(mut live.sock, data, deadline)
+        }
+        if !wrote {
+            live.sock.close()
+            send_http_response(mut server, live.conn_id, live.stream_id, live.method, bp.proxy.finish_h3_fetch(routes, live.hop, live.method, http.Response.text(502, "bad gateway")))
+            return
+        }
+        live.bytes_in += data.len()
+    }
+    if live.bytes_in > 33_554_432 {
+        live.sock.close()
+        send_http_response(mut server, live.conn_id, live.stream_id, live.method, bp.proxy.finish_h3_fetch(routes, live.hop, live.method, http.Response.text(413, "payload too large")))
+        return
+    }
+    if !fin {
+        hops.push_linear(move live)
+        return
+    }
+    if live.chunked && !bp.proxy.write_origin_chunk_end(mut live.sock, deadline) {
+        live.sock.close()
+        send_http_response(mut server, live.conn_id, live.stream_id, live.method, bp.proxy.finish_h3_fetch(routes, live.hop, live.method, http.Response.text(502, "bad gateway")))
+        return
+    }
+    bp.proxy.note_obs_bytes_in(routes, live.hop.request_id, live.bytes_in)
+    match bp.proxy.finish_origin_sock(move live.sock, live.method, live.hop.timeout_ms) {
+        .Fail { status, body } => {
+            send_http_response(mut server, live.conn_id, live.stream_id, live.method, bp.proxy.finish_h3_fetch(routes, live.hop, live.method, http.Response.text(status, body)))
+        },
+        .Ready { reply } => {
+            let answered: http.Response = bp.proxy.response_from_origin_reply(live.method, move reply)
+            send_http_response(mut server, live.conn_id, live.stream_id, live.method, bp.proxy.finish_h3_fetch(routes, live.hop, live.method, move answered))
+        },
+    }
+}
+
+priv fn h3_hop_open(mut hops: Vec<H3Hop>, key: u64) -> bool {
+    let i: u64 = 0
+    while i < hops.len() {
+        if hops[i].key == key { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn drop_h3_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, mut hops: Vec<H3Hop>, key: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < hops.len() {
+        if hops[i].key == key { at = .Some(i) }
+        i += 1
+    }
+    let .Some(idx) = at else { return }
+    match hops.try_remove(idx) {
+        .None => {},
+        .Some(live) => finish_dropped_h3_hop(routes, move live),
+    }
+}
+
+priv fn finish_dropped_h3_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, move live0: H3Hop) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let live: H3Hop = move live0
+    live.sock.close()
+    let _: http.Response = bp.proxy.finish_h3_fetch(routes, live.hop, live.method, http.Response.text(499, "client closed"))
+}
+
+priv fn drop_conn_h3_hops(routes: Shared<Mutex<bp.proxy.LiveState>>, mut hops: Vec<H3Hop>, conn_id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let drop: Vec<u64> = []
+    let i: u64 = 0
+    while i < hops.len() {
+        if (hops[i].key >> 32) == conn_id { drop.push(hops[i].key) }
+        i += 1
+    }
+    for key in drop {
+        drop_h3_hop(routes, mut hops, key)
+    }
+}
+
+priv fn close_all_h3_hops(routes: Shared<Mutex<bp.proxy.LiveState>>, move hops: Vec<H3Hop>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    Vec.drain_with(move hops) { move live =>
+        finish_dropped_h3_hop(routes, move live)
+    }
+}
+
+priv fn clone_h3_headers(src: Vec<http.h3.Header>) -> Vec<http.h3.Header> {
+    let out: Vec<http.h3.Header> = []
+    for header in src {
+        out.push(http.h3.Header.new(header.name.clone(), header.value.clone()))
+    }
+    out
 }
 
 priv fn reply_request(
@@ -161,7 +426,7 @@ priv fn reply_request(
     stream_id: quic.StreamId,
     headers: Vec<http.h3.Header>,
     move body: std.bytes.Bytes,
-) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let method_name: str = http.h3.find_header(headers, ":method") ?? "GET"
     let .Some(method) = bp.proxy.parse_method(method_name) else {
         send_simple(mut server, conn_id, stream_id, 501, "unsupported method")
@@ -177,9 +442,10 @@ priv fn reply_request(
     }
     let bag: bp.proxy.HeaderBag = bag_from_h3(method_name, headers)
     let peer: str = clients.lookup(conn_id) ?? "-"
+    let peer_ip: str = if peer == "-" { "-" } else { peer_host(peer) }
     let client: str = client_from(bag, peer)
     let payload: Vec<u8> = bytes_to_vec(move body)
-    match bp.proxy.plan_h3(routes, default_deny, method, host, path, query, bag, payload, client) {
+    match bp.proxy.plan_h3(routes, default_deny, method, host, path, query, bag, payload, client, peer_ip) {
         .Reply { response } => send_http_response(mut server, conn_id, stream_id, method, move response),
         .Stream { job } => {
             if start_h3_stream(mut pumps, job, conn_id, stream_id, live_pump_cap) is .Some(failed) {

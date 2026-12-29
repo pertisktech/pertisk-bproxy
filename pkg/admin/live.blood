@@ -4,9 +4,10 @@ priv const MAX_LIVE_CONNECTIONS: u64 = 64
 priv const LIVE_HEARTBEAT_MS: u64 = 15_000
 priv const LIVE_TOPIC: str = "admin-live"
 
-/// In-memory registry of open `/api/live` EventSource connections.
+/// In-memory registry of open `/api/live` EventSource connections and `/api/ws` sessions.
 pub struct LiveHub {
     pub conns: Map<u64, LiveConn> = Map.new(),
+    pub ws: u64 = 0,
 }
 
 /// One live SSE subscriber and the channels it asked for.
@@ -18,8 +19,8 @@ pub struct LiveConn {
     pub last_sent_ms: Map<str, u64> = Map.new(),
 }
 
-/// Management Exchange that streams `/api/live` and lifts the rest through [[http.App]].
-pub layer LiveFront(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, move live: Shared<Mutex<LiveHub>>): http.Exchange needs { http.App, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+/// Management Exchange that streams `/api/live`, upgrades `/api/ws`, and lifts the rest through [[http.App]].
+pub layer LiveFront(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, move live: Shared<Mutex<LiveHub>>, jobs: std.sync.Sink<AdminWsJob>): http.Exchange needs { http.App, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
     }
@@ -30,6 +31,9 @@ pub layer LiveFront(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State
             if path == "/api/live" && req.method() == http.Method.Get {
                 return live_exchange(routes, state, live, meta, req)
             }
+            if path == "/api/ws" && req.method() == http.Method.Get {
+                return ws_exchange(state, live, meta, req)
+            }
             if path == "/api" || path.starts_with("/api/") {
                 return http.Outcome.Reply(with_live_cors(json_error(404, "API route not found: $path")))
             }
@@ -39,7 +43,14 @@ pub layer LiveFront(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State
         if path == "/api/live" && req.method() == http.Method.Get {
             return live_exchange(routes, state, live, meta, req)
         }
+        if path == "/api/ws" && req.method() == http.Method.Get {
+            return ws_exchange(state, live, meta, req)
+        }
         http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        take_admin_ws(jobs, move detached)
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -66,7 +77,7 @@ priv fn live_exchange(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, l
     if channels.is_empty() {
         return http.Outcome.Reply(with_live_cors(json_error(400, "channels required")))
     }
-    let count: u64 = Shared.with_mutex(live) { mut hub => hub.conns.len() }
+    let count: u64 = Shared.with_mutex(live) { mut hub => live_conn_count(hub) }
     if count >= MAX_LIVE_CONNECTIONS {
         return http.Outcome.Reply(with_live_cors(json_error(503, "too many live connections")))
     }
@@ -105,6 +116,48 @@ priv fn publish_due(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, liv
             push_live_snapshots(routes, state, live, id, now_ms, false)
         }
     }
+}
+
+priv fn ws_exchange(state: State, live: Shared<Mutex<LiveHub>>, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if live_session(state, req) is .None {
+        return http.Outcome.Reply(with_live_cors(json_error(401, "unauthorized")))
+    }
+    if no_conn(meta.conn_id) {
+        return http.Outcome.Reply(with_live_cors(json_error(400, "websocket upgrade required")))
+    }
+    if !req.head.is_upgrade() {
+        return http.Outcome.Reply(with_live_cors(json_error(400, "websocket upgrade required")))
+    }
+    let proto: str = req.head.upgrade_protocol(req.rx.view_of()) ?? ""
+    if !std.text.eq_ignore_ascii_case(proto, "websocket") {
+        return http.Outcome.Reply(with_live_cors(json_error(400, "websocket upgrade required")))
+    }
+    let key: str = req.header("Sec-WebSocket-Key") ?? ""
+    let accept: str = http.websocket_accept_key(key)
+    if accept.is_empty() {
+        return http.Outcome.Reply(with_live_cors(json_error(400, "invalid websocket key")))
+    }
+    let count: u64 = Shared.with_mutex(live) { mut hub => live_conn_count(hub) }
+    if count >= MAX_LIVE_CONNECTIONS {
+        return http.Outcome.Reply(with_live_cors(json_error(503, "too many live connections")))
+    }
+    let head: http.ResponseHead = admin_ws_head(accept) catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            return http.Outcome.Reply(with_live_cors(json_error(500, "upgrade failed")))
+        },
+    }
+    http.Outcome.Upgrade { head, flight: http.FlightId.new(meta.request_id) }
+}
+
+priv fn admin_ws_head(accept: str) -> http.ResponseHead fails { http.InvalidHeader } {
+    http.ResponseHead.new(101)
+        .with_header("Upgrade", "websocket")?
+        .with_header("Connection", "Upgrade")?
+        .with_header("Sec-WebSocket-Accept", accept)?
+}
+
+priv fn live_conn_count(hub: LiveHub) -> u64 {
+    hub.conns.len() + hub.ws
 }
 
 priv fn no_conn(conn: http.ConnId) -> bool {

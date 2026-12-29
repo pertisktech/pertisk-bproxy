@@ -39,6 +39,6 @@ Deploy from macOS or Linux:
 VERSION=0.2.27 DEPLOY_HOST=almalinux@10.1.1.78 ./scripts/build-deploy.sh
 ```
 
-The lab package is `pertisk-bproxy`. The binary is `/usr/bin/pertisk-bproxy`, the unit is `pertisk-bproxy.service`, config is `/etc/pertisk-bproxy/pertisk-bproxy.conf`, data is `/var/lib/pertisk-bproxy`, and the admin UI is `/usr/share/pertisk-bproxy/admin/dist`.
+The lab package is `pertisk-bproxy`. The binary is `/usr/bin/pertisk-bproxy`, the unit is `pertisk-bproxy.service`, config is `/etc/pertisk-bproxy/pertisk-bproxy.conf`, data is `/var/lib/pertisk-bproxy`, and the admin UI is `/usr/share/pertisk-bproxy/admin/dist`. Cutover and rollback: [docs/cutover.md](docs/cutover.md).
 
 Release binaries (`--release --opt 3`) for Linux amd64 and arm64: `./scripts/release-build.sh`. Docker images and the Helm chart: [docs/packaging.md](docs/packaging.md).

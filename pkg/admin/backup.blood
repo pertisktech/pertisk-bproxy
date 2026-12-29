@@ -1,0 +1,402 @@
+namespace bp.admin
+
+@derive(std.Json)
+priv struct BackupCert {
+    pub hosts: Vec<str>,
+    pub cert_pem: str,
+    pub key_pem: str,
+    pub source_type: str,
+}
+
+@derive(std.Json)
+priv struct BackupDns {
+    pub id: str,
+    pub name: str,
+    pub provider_type: str,
+    pub created_at: str,
+}
+
+@derive(std.Json)
+priv struct RestoreBody {
+    pub data: str = "",
+    pub merge: bool = false,
+}
+
+@derive(std.Json)
+priv struct RestoreOk {
+    pub message: str,
+    pub restored_count: u64,
+    pub errors: Option<Vec<str>> = .None,
+    pub note: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct S3SettingsBody {
+    pub enabled: bool,
+    pub endpoint: str,
+    @std.Json(rename: "region")
+    pub r#region: str,
+    pub bucket: str,
+    pub prefix: str,
+    pub access_key_id: str,
+    pub has_secret_access_key: bool,
+    pub force_path_style: bool,
+    pub updated_at: str,
+}
+
+@derive(std.Json)
+priv struct S3UpdateBody {
+    pub enabled: bool = false,
+    pub endpoint: str = "",
+    @std.Json(rename: "region")
+    pub r#region: str = "us-east-1",
+    pub bucket: str = "",
+    pub prefix: str = "",
+    pub access_key_id: str = "",
+    pub secret_access_key: Option<str> = .None,
+    pub force_path_style: bool = false,
+}
+
+@derive(std.Json)
+priv struct ExportS3Ok {
+    pub ok: bool,
+    pub bucket: str,
+    pub key: str,
+}
+
+/// Route `/api/backup*` for the React Backup page.
+priv fn handle_backup(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    if path == "/api/backup/export" && method == http.Method.Get {
+        return handle_backup_export(routes, state)
+    }
+    if path == "/api/backup/restore" && method == http.Method.Post {
+        return handle_backup_restore(routes, state, req)
+    }
+    if path == "/api/backup/s3" && method == http.Method.Get {
+        return handle_s3_get(state)
+    }
+    if path == "/api/backup/s3" && method == http.Method.Put {
+        return handle_s3_put(state, req)
+    }
+    if path == "/api/backup/s3/test" && method == http.Method.Post {
+        return handle_s3_test(state)
+    }
+    if path == "/api/backup/export-s3" && method == http.Method.Post {
+        return handle_backup_export_s3(routes, state)
+    }
+    json_error(404, "API route not found: $path")
+}
+
+priv fn handle_backup_export(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let built: (str, str) = build_proxy_backup(routes, state) catch {
+        BackupFail { status, message } => return json_error(status, message),
+    }
+    http.Response.text(200, built.1.clone())
+        .with_content_type("application/json")
+        .with_header("Content-Disposition", "attachment; filename=\"${built.0}\"")
+}
+
+priv struct BackupFail {
+    pub status: u16,
+    pub message: str,
+}
+
+priv fn build_proxy_backup(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> (str, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BackupFail } {
+    let store: bp.store.Store = open_store(state.db_path) ?? fail BackupFail { status: 500, message: "database open failed" }
+    let stored: Option<str> = store.get_current_config() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            fail BackupFail { status: 500, message }
+        },
+    }
+    let live_json: str = Shared.with_mutex(routes) { mut live => live.config_json.clone() }
+    let config_json: str = if !live_json.trim().is_empty() {
+        ui_config_json(live_json)
+    } else if stored is .Some(json) {
+        ui_config_json(json)
+    } else {
+        empty_ui_config()
+    }
+    let certs: Vec<bp.store.CertificateRow> = store.list_certificates() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            fail BackupFail { status: 500, message }
+        },
+    }
+    let dns: Vec<bp.store.DnsProviderRow> = store.list_dns_providers() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            fail BackupFail { status: 500, message }
+        },
+    }
+    bp.store.Store.close(move store)
+    let cert_views: Vec<BackupCert> = []
+    for row in certs {
+        cert_views.push(BackupCert {
+            hosts: clone_strs(row.hosts),
+            cert_pem: row.cert_pem.clone(),
+            key_pem: row.key_pem.clone(),
+            source_type: row.source_type.clone(),
+        })
+    }
+    let dns_views: Vec<BackupDns> = []
+    for row in dns {
+        dns_views.push(BackupDns {
+            id: row.id.clone(),
+            name: row.name.clone(),
+            provider_type: row.provider_type.clone(),
+            created_at: row.created_at.clone(),
+        })
+    }
+    let created: str = bp.store.now_rfc3339()
+    let body: str = "{\"config\":$config_json,\"certificates\":${std.json.encode(cert_views)},\"dns_providers\":${std.json.encode(dns_views)},\"created_at\":${std.json.encode(created)}}"
+    let stamp: str = backup_stamp(created)
+    ("pertisk-bproxy-backup-$stamp.json", body)
+}
+
+priv fn backup_stamp(rfc: str) -> str {
+    let compact: (str, str) = compact_amz(rfc)
+    "${compact.1}-${compact.0[9..15]}"
+}
+
+priv fn handle_backup_restore(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let body: RestoreBody = decode_body<RestoreBody>(req) ?? return json_error(400, "invalid restore body")
+    let root: std.json.Value = std.json.Value.parse(body.data) catch {
+        std.json.Bad { .. } => return json_error(400, "Invalid backup format"),
+    }
+    let .Some(config_val) = root.get_view("config") else {
+        return json_error(400, "Invalid backup format: missing config")
+    }
+    let backup_config: str = std.json.Value.encode(config_val)
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let restored: u64 = 0
+    let errors: Vec<str> = []
+    restore_certificates(mut store, root, body.merge, mut restored, mut errors)
+    let current: str = load_restore_base(routes, mut store)
+    let next: str = if body.merge { merge_config_json(current, backup_config) } else { backup_config.clone() }
+    match apply_live(routes, next) {
+        .Ok(_) => {
+            store.save_current_config(next) catch {
+                bp.store.Error { message } => errors.push("Failed to restore config: $message"),
+            }
+            restored += 1
+        },
+        .Err(message) => errors.push("Failed to restore config: $message"),
+    }
+    bp.store.Store.close(move store)
+    Shared.with_mutex(routes) { mut live =>
+        bp.proxy.kick_acme(mut live)
+        bp.proxy.bump_tls(mut live)
+    }
+    let note: str = "DNS provider credentials are not included in backups. Re-add DNS providers manually after restore."
+    json_ok(200, RestoreOk {
+        message: if errors.is_empty() { "Backup restored" } else { "Backup restored with errors" },
+        restored_count: restored,
+        errors: if errors.is_empty() { .None } else { .Some(errors) },
+        note: .Some(note),
+    })
+}
+
+priv fn load_restore_base(routes: Shared<Mutex<bp.proxy.LiveState>>, mut store: bp.store.Store) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let live_json: str = Shared.with_mutex(routes) { mut live => live.config_json.clone() }
+    if !live_json.trim().is_empty() { return ui_config_json(live_json) }
+    let stored: Option<str> = store.get_current_config() catch {
+        bp.store.Error { .. } => .None,
+    }
+    if stored is .Some(json) { return ui_config_json(json) }
+    empty_ui_config()
+}
+
+priv fn restore_certificates(mut store: bp.store.Store, root: std.json.Value, merge: bool, mut restored: u64, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(list) = root.get_view("certificates") else { return }
+    if !list.is_array() { return }
+    let existing: Vec<str> = []
+    if merge {
+        let rows: Vec<bp.store.CertificateRow> = store.list_certificates() catch {
+            bp.store.Error { .. } => [],
+        }
+        for row in rows {
+            for host in row.hosts { existing.push(host.clone()) }
+        }
+    }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let cert: BackupCert = std.json.decode(std.json.Value.encode(item)) catch {
+            std.json.Bad { .. } => {
+                errors.push("Failed to restore certificate")
+                continue
+            },
+        }
+        if merge && cert_hosts_exist(existing, cert.hosts) { continue }
+        store.add_certificate(clone_strs(cert.hosts), cert.cert_pem, cert.key_pem, cert.source_type) catch {
+            bp.store.Error { message } => {
+                errors.push("Failed to restore certificate: $message")
+                continue
+            },
+        }
+        restored += 1
+    }
+}
+
+priv fn cert_hosts_exist(existing: Vec<str>, hosts: Vec<str>) -> bool {
+    for host in hosts {
+        for have in existing {
+            if have == host { return true }
+        }
+    }
+    false
+}
+
+priv fn merge_config_json(current: str, backup: str) -> str {
+    let cur: std.json.Value = std.json.Value.parse(ui_config_json(current)) catch {
+        std.json.Bad { .. } => return backup.clone(),
+    }
+    let bak: std.json.Value = std.json.Value.parse(ui_config_json(backup)) catch {
+        std.json.Bad { .. } => return current.clone(),
+    }
+    let sites: str = merge_json_array(cur, bak, "sites", "host")
+    let backends: str = merge_json_array(cur, bak, "backends", "name")
+    let tls: str = merge_tls_array(cur, bak)
+    "{\"sites\":$sites,\"backends\":$backends,\"tls\":$tls}"
+}
+
+priv fn merge_json_array(cur: std.json.Value, bak: std.json.Value, key: str, id_key: str) -> str {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    append_unique_objects(cur, key, id_key, mut out, mut seen)
+    append_unique_objects(bak, key, id_key, mut out, mut seen)
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn append_unique_objects(root: std.json.Value, key: str, id_key: str, mut out: Vec<str>, mut seen: Vec<str>) {
+    let .Some(list) = root.get_view(key) else { return }
+    if !list.is_array() { return }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let id: str = json_field_str(item, id_key)
+        if id.is_empty() || seen.contains(id) { continue }
+        seen.push(id)
+        out.push(std.json.Value.encode(item))
+    }
+}
+
+priv fn merge_tls_array(cur: std.json.Value, bak: std.json.Value) -> str {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    append_unique_tls(cur, mut out, mut seen)
+    append_unique_tls(bak, mut out, mut seen)
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn append_unique_tls(root: std.json.Value, mut out: Vec<str>, mut seen: Vec<str>) {
+    let .Some(list) = root.get_view("tls") else { return }
+    if !list.is_array() { return }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let id: str = tls_hosts_id(item)
+        if id.is_empty() || seen.contains(id) { continue }
+        seen.push(id)
+        out.push(std.json.Value.encode(item))
+    }
+}
+
+priv fn tls_hosts_id(item: std.json.Value) -> str {
+    let .Some(hosts) = item.get_view("hosts") else { return "" }
+    if !hosts.is_array() { return "" }
+    let names: Vec<str> = []
+    for i in 0..hosts.len() {
+        if hosts.at_view(i) is .Some(v) {
+            if v.as_str() is .Some(name) { names.push(name.clone()) }
+        }
+    }
+    names.sort()
+    std.text.join(names, ",")
+}
+
+priv fn json_field_str(item: std.json.Value, key: str) -> str {
+    let .Some(v) = item.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn handle_s3_get(state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: bp.store.S3Row = store.get_s3_settings() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            return json_error(500, message)
+        },
+    }
+    bp.store.Store.close(move store)
+    json_ok(200, s3_body(row))
+}
+
+priv fn handle_s3_put(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let body: S3UpdateBody = decode_body<S3UpdateBody>(req) ?? return json_error(400, "invalid S3 settings body")
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: bp.store.S3Row = store.update_s3_settings(bp.store.S3Update {
+        enabled: body.enabled,
+        endpoint: body.endpoint.trim().clone(),
+        r#region: body.r#region.trim().clone(),
+        bucket: body.bucket.trim().clone(),
+        prefix: body.prefix.trim().clone(),
+        access_key_id: body.access_key_id.trim().clone(),
+        secret_access_key: clone_opt(body.secret_access_key),
+        force_path_style: body.force_path_style,
+    }) catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            return json_error(500, message)
+        },
+    }
+    bp.store.Store.close(move store)
+    json_ok(200, s3_body(row))
+}
+
+priv fn handle_s3_test(state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: bp.store.S3Row = store.get_s3_settings() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            return json_error(500, message)
+        },
+    }
+    bp.store.Store.close(move store)
+    s3_test(row) catch {
+        S3Error { message } => return json_error(400, message),
+    }
+    json_ok(200, OkBody { ok: true })
+}
+
+priv fn handle_backup_export_s3(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: bp.store.S3Row = store.get_s3_settings() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            return json_error(500, message)
+        },
+    }
+    bp.store.Store.close(move store)
+    if !row.enabled { return json_error(400, "S3 backup is disabled") }
+    let built: (str, str) = build_proxy_backup(routes, state) catch {
+        BackupFail { status, message } => return json_error(status, message),
+    }
+    let key: str = s3_object_key(row.prefix, built.0)
+    s3_put(row, key, built.1, "application/json") catch {
+        S3Error { message } => return json_error(400, message),
+    }
+    json_ok(200, ExportS3Ok { ok: true, bucket: row.bucket.clone(), key })
+}
+
+priv fn s3_body(row: bp.store.S3Row) -> S3SettingsBody {
+    S3SettingsBody {
+        enabled: row.enabled,
+        endpoint: row.endpoint.clone(),
+        r#region: row.r#region.clone(),
+        bucket: row.bucket.clone(),
+        prefix: row.prefix.clone(),
+        access_key_id: row.access_key_id.clone(),
+        has_secret_access_key: !row.secret_access_key.trim().is_empty(),
+        force_path_style: row.force_path_style,
+        updated_at: row.updated_at.clone(),
+    }
+}

@@ -165,6 +165,188 @@ pub fn Store.get_logging_settings(mut store: Store) -> LoggingRow needs { std.sy
     }
 }
 
+/// Singleton SMTP settings row (`id = 1`). Password stays on the store row.
+pub struct SmtpRow {
+    pub enabled: bool,
+    pub host: str,
+    pub port: i64,
+    pub username: str,
+    pub password: str,
+    pub from_email: str,
+    pub from_name: str,
+    pub use_tls: bool,
+    pub alert_to: str,
+    pub dashboard_url: str,
+    pub notify_login_failure: bool,
+    pub notify_login: bool,
+    pub notify_password_change: bool,
+    pub updated_at: str,
+}
+
+/// SMTP update. `password` omitted leaves the stored secret unchanged.
+pub struct SmtpUpdate {
+    pub enabled: bool,
+    pub host: str,
+    pub port: i64,
+    pub username: str,
+    pub password: Option<str> = .None,
+    pub from_email: str,
+    pub from_name: str,
+    pub use_tls: bool,
+    pub alert_to: str,
+    pub dashboard_url: str,
+    pub notify_login_failure: bool,
+    pub notify_login: bool,
+    pub notify_password_change: bool,
+}
+
+/// Singleton S3 settings row (`id = 1`). Secret stays on the store row.
+pub struct S3Row {
+    pub enabled: bool,
+    pub endpoint: str,
+    pub r#region: str,
+    pub bucket: str,
+    pub prefix: str,
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    pub force_path_style: bool,
+    pub updated_at: str,
+}
+
+/// S3 update. `secret_access_key` omitted leaves the stored secret unchanged.
+pub struct S3Update {
+    pub enabled: bool,
+    pub endpoint: str,
+    pub r#region: str,
+    pub bucket: str,
+    pub prefix: str,
+    pub access_key_id: str,
+    pub secret_access_key: Option<str> = .None,
+    pub force_path_style: bool,
+}
+
+/// Load SMTP settings, seeding defaults when the row is missing.
+pub fn Store.get_smtp_settings(mut store: Store) -> SmtpRow needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let none: [bsqlite.OwnedVal] = []
+    let rows: bsqlite.RowSet = query(mut store.db, "SELECT enabled, host, port, username, password, from_email, from_name, use_tls, alert_to, dashboard_url, notify_login_failure, notify_login, notify_password_change, updated_at FROM smtp_settings WHERE id = 1", none)?
+    if rows.is_empty() {
+        return SmtpRow {
+            enabled: false,
+            host: "",
+            port: 587,
+            username: "",
+            password: "",
+            from_email: "",
+            from_name: "Pertisk BProxy",
+            use_tls: true,
+            alert_to: "",
+            dashboard_url: "",
+            notify_login_failure: false,
+            notify_login: false,
+            notify_password_change: false,
+            updated_at: now_rfc3339(),
+        }
+    }
+    SmtpRow {
+        enabled: row_i64(rows, 0, 0) != 0,
+        host: row_text(rows, 0, 1),
+        port: row_i64(rows, 0, 2),
+        username: row_text(rows, 0, 3),
+        password: row_text(rows, 0, 4),
+        from_email: row_text(rows, 0, 5),
+        from_name: row_text(rows, 0, 6),
+        use_tls: row_i64(rows, 0, 7) != 0,
+        alert_to: row_text(rows, 0, 8),
+        dashboard_url: row_text(rows, 0, 9),
+        notify_login_failure: row_i64(rows, 0, 10) != 0,
+        notify_login: row_i64(rows, 0, 11) != 0,
+        notify_password_change: row_i64(rows, 0, 12) != 0,
+        updated_at: row_text(rows, 0, 13),
+    }
+}
+
+/// Persist SMTP settings. Omitted password keeps the previous secret.
+pub fn Store.update_smtp_settings(mut store: Store, update: SmtpUpdate) -> SmtpRow needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let current: SmtpRow = store.get_smtp_settings()?
+    let password: str = if update.password is .Some(next) { next.clone() } else { current.password.clone() }
+    let updated_at: str = now_rfc3339()
+    drop_changes(exec_params(
+        mut store.db,
+        "INSERT INTO smtp_settings (id, enabled, host, port, username, password, from_email, from_name, use_tls, alert_to, dashboard_url, notify_login_failure, notify_login, notify_password_change, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, host = excluded.host, port = excluded.port, username = excluded.username, password = excluded.password, from_email = excluded.from_email, from_name = excluded.from_name, use_tls = excluded.use_tls, alert_to = excluded.alert_to, dashboard_url = excluded.dashboard_url, notify_login_failure = excluded.notify_login_failure, notify_login = excluded.notify_login, notify_password_change = excluded.notify_password_change, updated_at = excluded.updated_at",
+        [
+            bsqlite.OwnedVal.Int(if update.enabled { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(update.host),
+            bsqlite.OwnedVal.Int(update.port),
+            bsqlite.OwnedVal.text(update.username),
+            bsqlite.OwnedVal.text(password),
+            bsqlite.OwnedVal.text(update.from_email),
+            bsqlite.OwnedVal.text(update.from_name),
+            bsqlite.OwnedVal.Int(if update.use_tls { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(update.alert_to),
+            bsqlite.OwnedVal.text(update.dashboard_url),
+            bsqlite.OwnedVal.Int(if update.notify_login_failure { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if update.notify_login { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if update.notify_password_change { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(updated_at),
+        ],
+    )?)
+    store.get_smtp_settings()?
+}
+
+/// Load S3 settings, seeding defaults when the row is missing.
+pub fn Store.get_s3_settings(mut store: Store) -> S3Row needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let none: [bsqlite.OwnedVal] = []
+    let rows: bsqlite.RowSet = query(mut store.db, "SELECT enabled, endpoint, region, bucket, prefix, access_key_id, secret_access_key, force_path_style, updated_at FROM s3_settings WHERE id = 1", none)?
+    if rows.is_empty() {
+        return S3Row {
+            enabled: false,
+            endpoint: "",
+            r#region: "us-east-1",
+            bucket: "",
+            prefix: "",
+            access_key_id: "",
+            secret_access_key: "",
+            force_path_style: false,
+            updated_at: now_rfc3339(),
+        }
+    }
+    S3Row {
+        enabled: row_i64(rows, 0, 0) != 0,
+        endpoint: row_text(rows, 0, 1),
+        r#region: row_text(rows, 0, 2),
+        bucket: row_text(rows, 0, 3),
+        prefix: row_text(rows, 0, 4),
+        access_key_id: row_text(rows, 0, 5),
+        secret_access_key: row_text(rows, 0, 6),
+        force_path_style: row_i64(rows, 0, 7) != 0,
+        updated_at: row_text(rows, 0, 8),
+    }
+}
+
+/// Persist S3 settings. Omitted secret keeps the previous key.
+pub fn Store.update_s3_settings(mut store: Store, update: S3Update) -> S3Row needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let current: S3Row = store.get_s3_settings()?
+    let secret: str = if update.secret_access_key is .Some(next) { next.clone() } else { current.secret_access_key.clone() }
+    let aws_region: str = if update.r#region.trim().is_empty() { "us-east-1" } else { update.r#region.trim().clone() }
+    let updated_at: str = now_rfc3339()
+    drop_changes(exec_params(
+        mut store.db,
+        "INSERT INTO s3_settings (id, enabled, endpoint, region, bucket, prefix, access_key_id, secret_access_key, force_path_style, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, endpoint = excluded.endpoint, region = excluded.region, bucket = excluded.bucket, prefix = excluded.prefix, access_key_id = excluded.access_key_id, secret_access_key = excluded.secret_access_key, force_path_style = excluded.force_path_style, updated_at = excluded.updated_at",
+        [
+            bsqlite.OwnedVal.Int(if update.enabled { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(update.endpoint),
+            bsqlite.OwnedVal.text(aws_region),
+            bsqlite.OwnedVal.text(update.bucket),
+            bsqlite.OwnedVal.text(update.prefix),
+            bsqlite.OwnedVal.text(update.access_key_id),
+            bsqlite.OwnedVal.text(secret),
+            bsqlite.OwnedVal.Int(if update.force_path_style { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(updated_at),
+        ],
+    )?)
+    store.get_s3_settings()?
+}
+
 /// Persist logging settings and return the stored row.
 pub fn Store.update_logging_settings(mut store: Store, enabled: bool, storage: str, ttl_days: i64) -> LoggingRow needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let kind: str = parse_log_storage(storage)

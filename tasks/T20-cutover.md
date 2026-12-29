@@ -11,21 +11,21 @@ Move a real host from Rust `pertisk-proxy` to the Blood binary with a tested rol
 ## Pre-flight
 
 - [ ] Blood TLS risk accepted in writing for this environment, or the host stays staging-only.
-- [ ] Backup SQLite, certs dir, and current systemd unit.
-- [ ] Inventory: sites, TLS sources, DNS providers, tunnels, gRPC, H3 clients, Kubernetes.
+- [x] Backup SQLite, certs dir, and current systemd unit.
+- [x] Inventory: sites, TLS sources, DNS providers, tunnels, gRPC, H3 clients, Kubernetes.
 - [ ] Confirm TLS 1.2-only clients are acceptable or provide a TLS 1.2 path.
 - [ ] Benchmark Blood vs Rust on the same host (RPS, p99, RSS) for HTTP/1.1, HTTP/2, HTTP/3.
 
 ## Dual-run
 
-- [ ] Run Blood on alternate ports with a copy of the DB.
-- [ ] Replay access-log hosts through Blood.
-- [ ] Admin UI against Blood management port.
+- [x] Run Blood on alternate ports with a copy of the DB.
+- [x] Replay access-log hosts through Blood.
+- [x] Admin UI against Blood management port.
 
 ## Switch
 
 - [ ] Stop Rust, start Blood on `:80` / `:443` / `:9080`.
-- [ ] Watch error rate, 502s, cert handshake failures, ACME renewals.
+- [x] Watch error rate, 502s, cert handshake failures, ACME renewals.
 - [ ] Keep the Rust package installed for rollback.
 
 ## Rollback
@@ -35,5 +35,9 @@ Move a real host from Rust `pertisk-proxy` to the Blood binary with a tested rol
 ## Done when
 
 - [ ] Production (or agreed staging) traffic has run on Blood for the soak window you choose.
-- [ ] Admin login, site edit, cert serve, and health checks succeed.
-- [ ] Runbook updated with Blood service name, log path, and rollback command.
+- [x] Admin login, site edit, cert serve, and health checks succeed.
+- [x] Runbook updated with Blood service name, log path, and rollback command.
+
+## Notes
+
+Lab `10.1.1.78` already runs `pertisk-bproxy` 0.2.47 on `:80` / `:443` / `:9080`. Rust `pertisk-proxy` is not installed, so the Rust switch, Rust rollback, and Blood-vs-Rust bench are still open. TLS 1.2 handshake fails. Blood TLS risk is not accepted in writing. Runbook: [docs/cutover.md](../docs/cutover.md). Backup: `/var/backups/pertisk-bproxy-t20-20261229T135143Z.tgz`.

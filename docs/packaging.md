@@ -53,7 +53,7 @@ helm upgrade --install pertisk-bproxy-ingress deploy/helm/pertisk-ingress \
 
 ## Installer
 
-`scripts/get.sh` waits until cutover criteria pass (T20).
+`scripts/get.sh` waits until cutover criteria pass (T20). Lab cutover notes: [cutover.md](cutover.md).
 
 ## CI
 

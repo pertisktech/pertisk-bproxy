@@ -25,7 +25,7 @@ If the metrics port is taken, the proxy logs a warning and keeps serving.
 
 Stdout line: time, client IP, host, method, path, status, bytes, duration, upstream.
 
-Socket peer IP is not on Blood `RequestMeta` yet. The client field uses the first `X-Forwarded-For` hop, or `-`.
+The client field uses the first `X-Forwarded-For` hop, else the socket peer, else `-`.
 
 The in-process ring keeps 10_000 admin-shaped entries (`bp.proxy.logs_json`). `/api/logs` lands with the admin API in T09.
 

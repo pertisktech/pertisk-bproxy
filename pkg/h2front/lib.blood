@@ -20,7 +20,7 @@ pub fn serve_once(
     listen: str,
     move identities: Shared<Mutex<tls.TlsServer>>,
     default_deny: bool,
-) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, PeerLookup } {
     let https_fd: std.os.Fd = bind_listen(listen) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("https bind failed on $path: $kind")
@@ -92,7 +92,8 @@ priv fn handle_conn(
     move identities: Shared<Mutex<tls.TlsServer>>,
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     default_deny: bool,
-) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, PeerLookup } {
+    let peer: str = peer_ip(fd)
     let accepted: Result<http.Socket, http.FetchError> = Shared.with_mutex(identities) { mut server =>
         try handshake_tls(move fd, server, 10_000)
     }
@@ -103,17 +104,19 @@ priv fn handle_conn(
         },
         .Ok(sock) => {
             if http.Socket.alpn(sock) is .Some(proto) && proto == "h2" {
-                serve_h2(open_tls_h2(move sock), move routes, default_deny)
+                serve_h2(open_tls_h2(move sock), move routes, default_deny, peer)
             } else {
-                serve_h1_tls(move sock, move routes, default_deny)
+                serve_h1_tls(move sock, move routes, default_deny, peer)
             }
         },
     }
     0
 }
 
-priv fn serve_h2(move peer: TlsH2, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+priv fn serve_h2(move tls_peer: TlsH2, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool, client_peer: str) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+    let peer: TlsH2 = move tls_peer
     let pending: Map<u32, PendingH2> = Map.new()
+    let hops: Vec<H2Hop> = Vec.new_linear()
     let pumps: Map<u32, LivePump> = Map.new()
     let running: bool = true
     while running {
@@ -133,7 +136,7 @@ priv fn serve_h2(move peer: TlsH2, move routes: Shared<Mutex<bp.proxy.LiveState>
             .Progress => {},
             .Eof => { running = false },
             .Event(ev) => {
-                handle_h2_event(mut peer, routes, mut pending, mut pumps, default_deny, move ev)
+                handle_h2_event(mut peer, routes, mut pending, mut hops, mut pumps, default_deny, client_peer, move ev)
             },
         }
         pump_h2_streams(mut peer, routes, mut pumps)
@@ -142,6 +145,7 @@ priv fn serve_h2(move peer: TlsH2, move routes: Shared<Mutex<bp.proxy.LiveState>
         }
     }
     close_all_pumps(mut peer, routes, mut pumps)
+    close_all_h2_hops(routes, move hops)
     TlsH2.close(move peer)
     Shared.release_mutex(move routes)
 }
@@ -150,52 +154,357 @@ priv struct PendingH2 {
     pub headers: Vec<http.H2Field> = [],
     pub body: Vec<u8> = [],
     pub trailers: Vec<bp.config.HeaderPair> = [],
+    pub kind: u64 = 0,
+    pub reply: bp.proxy.FrontReply = bp.proxy.FrontReply {},
+    pub job: Option<bp.proxy.H3StreamJob> = .None,
+    pub hop: Option<bp.proxy.FrontFetch> = .None,
+    pub method: http.Method = http.Method.Get,
+    pub host: str = "",
+    pub path: str = "/",
+    pub query: str = "",
+    pub bag: bp.proxy.HeaderBag = bp.proxy.HeaderBag { method: "GET", pairs: [] },
+}
+
+priv struct H2Hop {
+    pub stream: u32 = 0,
+    pub sock: http.Socket,
+    pub hop: bp.proxy.FrontFetch,
+    pub method: http.Method,
+    pub chunked: bool = false,
+    pub bytes_in: u64 = 0,
 }
 
 priv fn handle_h2_event(
     mut peer: TlsH2,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pending: Map<u32, PendingH2>,
+    mut hops: Vec<H2Hop>,
     mut pumps: Map<u32, LivePump>,
     default_deny: bool,
+    client_peer: str,
     move ev: http.H2StreamEvent,
 ) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     match move ev {
         .Headers { stream, headers, end_stream } => {
             if end_stream {
-                reply_h2(mut peer, routes, mut pumps, default_deny, stream, headers, [], [])
+                reply_h2(mut peer, routes, mut pumps, default_deny, client_peer, stream, headers, [], [])
             } else {
-                pending.insert(stream, PendingH2 { headers: move headers, body: [], trailers: [] })
+                start_h2_pending(routes, mut hops, mut pending, default_deny, client_peer, stream, move headers)
             }
         },
         .Data { stream, bytes, end_stream } => {
-            let req: PendingH2 = pending.shift_remove(stream) ?? PendingH2 {}
-            for b in bytes { req.body.push(b) }
             peer.release_stream_capacity(stream, bytes.len()) catch {
                 http.H2Error { .. } => std.sys.Stdio.eprintln("https http/2 stream capacity release failed"),
             }
-            if req.body.len() > 33_554_432 {
-                send_h2_simple(mut peer, stream, 413, "payload too large")
-            } else if end_stream {
-                reply_h2(mut peer, routes, mut pumps, default_deny, stream, req.headers, req.body, req.trailers)
+            if h2_hop_open(mut hops, stream) {
+                write_h2_hop(mut peer, routes, mut hops, stream, bytes.view_of(), end_stream)
             } else {
-                pending.insert(stream, move req)
+                let req: PendingH2 = pending.shift_remove(stream) ?? PendingH2 {}
+                for b in bytes { req.body.push(b) }
+                if req.body.len() > 33_554_432 {
+                    send_h2_simple(mut peer, stream, 413, "payload too large")
+                } else if end_stream {
+                    finish_h2_pending(mut peer, routes, mut pumps, default_deny, client_peer, stream, move req)
+                } else {
+                    pending.insert(stream, move req)
+                }
             }
         },
         .Trailers { stream, trailers } => {
-            let req: PendingH2 = pending.shift_remove(stream) ?? PendingH2 {}
-            let pairs: Vec<bp.config.HeaderPair> = clone_pairs(req.trailers)
-            for field in trailers {
-                pairs.push(bp.config.HeaderPair { name: field_name(field), value: field_value(field) })
+            if h2_hop_open(mut hops, stream) {
+                write_h2_hop(mut peer, routes, mut hops, stream, [], true)
+            } else {
+                let req: PendingH2 = pending.shift_remove(stream) ?? PendingH2 {}
+                let pairs: Vec<bp.config.HeaderPair> = clone_pairs(req.trailers)
+                for field in trailers {
+                    pairs.push(bp.config.HeaderPair { name: field_name(field), value: field_value(field) })
+                }
+                req.trailers = pairs
+                finish_h2_pending(mut peer, routes, mut pumps, default_deny, client_peer, stream, move req)
             }
-            reply_h2(mut peer, routes, mut pumps, default_deny, stream, req.headers, req.body, pairs)
         },
         .Reset { stream, .. } => {
             pending.shift_remove(stream)
+            drop_h2_hop(routes, mut hops, stream)
             drop_stream_pump(mut peer, routes, mut pumps, stream)
         },
         .Informational { .. } | .GoAway { .. } => {},
     }
+}
+
+priv fn start_h2_pending(
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut hops: Vec<H2Hop>,
+    mut pending: Map<u32, PendingH2>,
+    default_deny: bool,
+    client_peer: str,
+    stream: u32,
+    move headers0: Vec<http.H2Field>,
+) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+    let headers: Vec<http.H2Field> = move headers0
+    let method_name: str = find_h2(headers, ":method") ?? "GET"
+    let .Some(method) = bp.proxy.parse_method(method_name) else {
+        pending.insert(stream, PendingH2 { headers: move headers, body: [], trailers: [] })
+        return
+    }
+    let target: str = find_h2(headers, ":path") ?? "/"
+    let (path, query) = bp.proxy.split_target(target)
+    let host: str = find_h2(headers, ":authority") ?? find_h2(headers, "host") ?? ""
+    let bag: bp.proxy.HeaderBag = bag_from_h2(method_name, clone_h2_headers(headers))
+    let body_len: u64 = std.num.parse_u64(bag.get("content-length") ?? "0") ?? 0
+    let client: str = bp.proxy.client_ip_from(bag, client_peer)
+    match bp.proxy.plan_front_ready(routes, default_deny, method, host, path, query, clone_h2_bag(bag), body_len, client, client_peer, true, true) {
+        .Fetch { hop } => {
+            if hop.h2_origin {
+                pending.insert(stream, PendingH2 {
+                    headers: move headers,
+                    body: [],
+                    trailers: [],
+                    kind: 3,
+                    hop: .Some(hop),
+                    method,
+                    host,
+                    path,
+                    query,
+                    bag,
+                })
+                return
+            }
+            match start_h2_hop(routes, mut hops, stream, method, host, path, query, bag, move hop, client_peer, body_len) {
+                .Some(reply) => {
+                    pending.insert(stream, PendingH2 {
+                        headers: move headers,
+                        body: [],
+                        trailers: [],
+                        kind: 1,
+                        reply: move reply,
+                        method,
+                    })
+                },
+                .None => {},
+            }
+        },
+        .Reply { reply } => {
+            pending.insert(stream, PendingH2 {
+                headers: move headers,
+                body: [],
+                trailers: [],
+                kind: 1,
+                reply: move reply,
+                method,
+            })
+        },
+        .Stream { job } => {
+            pending.insert(stream, PendingH2 {
+                headers: move headers,
+                body: [],
+                trailers: [],
+                kind: 2,
+                job: .Some(job),
+                method,
+            })
+        },
+    }
+}
+
+priv fn start_h2_hop(
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut hops: Vec<H2Hop>,
+    stream: u32,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: bp.proxy.HeaderBag,
+    move hop: bp.proxy.FrontFetch,
+    peer: str,
+    body_len: u64,
+) -> Option<bp.proxy.FrontReply> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let chunked: bool = body_len == 0 && (method == http.Method.Post || method == http.Method.Put || method == http.Method.Patch)
+    let plan: bp.proxy.OriginBodyPlan = if chunked {
+        bp.proxy.OriginBodyPlan.Chunked
+    } else if body_len > 0 || method == http.Method.Post || method == http.Method.Put || method == http.Method.Patch {
+        bp.proxy.OriginBodyPlan.Length { n: body_len }
+    } else {
+        bp.proxy.OriginBodyPlan.Empty
+    }
+    let head: Vec<u8> = bp.proxy.build_origin_head(method, host, path, query, bag, bp.proxy.clone_front_hit(hop.hit), true, peer, plan)
+    match bp.proxy.start_origin_sock(bp.proxy.clone_front_hit(hop.hit), hop.timeout_ms) {
+        .Fail { status, body } => {
+            .Some(bp.proxy.finish_front_fetch(routes, hop.request_id, hop.hit, bp.proxy.reply_from_response(http.Response.text(status, body))))
+        },
+        .Ready { sock } => {
+            let origin: http.Socket = move sock
+            let deadline: u64 = std.sys.Clock.now() + hop.timeout_ms * 1_000_000
+            if !bp.proxy.write_origin_sock(mut origin, head.view_of(), deadline) {
+                origin.close()
+                return .Some(bp.proxy.finish_front_fetch(routes, hop.request_id, hop.hit, bp.proxy.reply_from_response(http.Response.text(502, "bad gateway"))))
+            }
+            hops.push_linear(H2Hop { stream, sock: move origin, hop, method, chunked, bytes_in: 0 })
+            .None
+        },
+    }
+}
+
+priv fn finish_h2_pending(
+    mut peer: TlsH2,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut pumps: Map<u32, LivePump>,
+    default_deny: bool,
+    client_peer: str,
+    stream: u32,
+    move req0: PendingH2,
+) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+    let req: PendingH2 = move req0
+    if req.kind == 1 {
+        send_h2_reply(mut peer, stream, req.method, move req.reply)
+        return
+    }
+    if req.kind == 2 {
+        let .Some(job) = req.job else { return }
+        if start_h2_stream(mut pumps, job, stream) is .Some(failed) {
+            bp.proxy.finish_front_stream(routes, job.request_id, failed.status, 0)
+            send_h2_reply(mut peer, stream, req.method, move failed)
+        }
+        return
+    }
+    if req.kind == 3 {
+        let .Some(hop) = req.hop else { return }
+        let omni: bool = Shared.with_mutex(routes) { mut live => live.omni_grpc }
+        let class: bp.proxy.GrpcClass = bp.proxy.classify_grpc(req.bag, bp.proxy.method_token(req.method), req.path, req.host, omni)
+        let reply: bp.proxy.FrontReply = bp.proxy.complete_front_fetch(routes, hop, req.method, req.host, req.path, req.query, req.bag, req.body, req.trailers, client_peer, true, true, class)
+        send_h2_reply(mut peer, stream, req.method, move reply)
+        return
+    }
+    reply_h2(mut peer, routes, mut pumps, default_deny, client_peer, stream, req.headers, req.body, req.trailers)
+}
+
+priv fn write_h2_hop(
+    mut peer: TlsH2,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut hops: Vec<H2Hop>,
+    stream: u32,
+    data: [u8],
+    end_stream: bool,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < hops.len() {
+        if hops[i].stream == stream { at = .Some(i) }
+        i += 1
+    }
+    let .Some(idx) = at else { return }
+    match hops.try_remove(idx) {
+        .None => return,
+        .Some(live0) => write_h2_live(mut peer, routes, mut hops, stream, data, end_stream, move live0),
+    }
+}
+
+priv fn write_h2_live(
+    mut peer: TlsH2,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut hops: Vec<H2Hop>,
+    stream: u32,
+    data: [u8],
+    end_stream: bool,
+    move live0: H2Hop,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let live: H2Hop = move live0
+    let deadline: u64 = std.sys.Clock.now() + live.hop.timeout_ms * 1_000_000
+    if data.len() > 0 {
+        let wrote: bool = if live.chunked {
+            bp.proxy.write_origin_chunk(mut live.sock, data, deadline)
+        } else {
+            bp.proxy.write_origin_sock(mut live.sock, data, deadline)
+        }
+        if !wrote {
+            live.sock.close()
+            let reply: bp.proxy.FrontReply = bp.proxy.finish_front_fetch(routes, live.hop.request_id, live.hop.hit, bp.proxy.reply_from_response(http.Response.text(502, "bad gateway")))
+            send_h2_reply(mut peer, stream, live.method, move reply)
+            return
+        }
+        live.bytes_in += data.len()
+    }
+    if live.bytes_in > 33_554_432 {
+        live.sock.close()
+        let reply: bp.proxy.FrontReply = bp.proxy.finish_front_fetch(routes, live.hop.request_id, live.hop.hit, bp.proxy.reply_from_response(http.Response.text(413, "payload too large")))
+        send_h2_reply(mut peer, stream, live.method, move reply)
+        return
+    }
+    if !end_stream {
+        hops.push_linear(move live)
+        return
+    }
+    if live.chunked && !bp.proxy.write_origin_chunk_end(mut live.sock, deadline) {
+        live.sock.close()
+        let reply: bp.proxy.FrontReply = bp.proxy.finish_front_fetch(routes, live.hop.request_id, live.hop.hit, bp.proxy.reply_from_response(http.Response.text(502, "bad gateway")))
+        send_h2_reply(mut peer, stream, live.method, move reply)
+        return
+    }
+    bp.proxy.note_obs_bytes_in(routes, live.hop.request_id, live.bytes_in)
+    match bp.proxy.finish_origin_sock(move live.sock, live.method, live.hop.timeout_ms) {
+        .Fail { status, body } => {
+            let reply: bp.proxy.FrontReply = bp.proxy.finish_front_fetch(routes, live.hop.request_id, live.hop.hit, bp.proxy.reply_from_response(http.Response.text(status, body)))
+            send_h2_reply(mut peer, stream, live.method, move reply)
+        },
+        .Ready { reply } => {
+            let answered: bp.proxy.FrontReply = bp.proxy.reply_from_response(bp.proxy.response_from_origin_reply(live.method, move reply))
+            let finished: bp.proxy.FrontReply = bp.proxy.finish_front_fetch(routes, live.hop.request_id, live.hop.hit, move answered)
+            send_h2_reply(mut peer, stream, live.method, move finished)
+        },
+    }
+}
+
+priv fn h2_hop_open(mut hops: Vec<H2Hop>, stream: u32) -> bool {
+    let i: u64 = 0
+    while i < hops.len() {
+        if hops[i].stream == stream { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn drop_h2_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, mut hops: Vec<H2Hop>, stream: u32) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < hops.len() {
+        if hops[i].stream == stream { at = .Some(i) }
+        i += 1
+    }
+    let .Some(idx) = at else { return }
+    match hops.try_remove(idx) {
+        .None => {},
+        .Some(live) => finish_dropped_h2_hop(routes, move live),
+    }
+}
+
+priv fn finish_dropped_h2_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, move live0: H2Hop) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let live: H2Hop = move live0
+    live.sock.close()
+    let reply: bp.proxy.FrontReply = bp.proxy.finish_front_fetch(routes, live.hop.request_id, live.hop.hit, bp.proxy.reply_from_response(http.Response.text(499, "client closed")))
+    let _: u16 = reply.status
+}
+
+priv fn close_all_h2_hops(routes: Shared<Mutex<bp.proxy.LiveState>>, move hops: Vec<H2Hop>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    Vec.drain_with(move hops) { move live =>
+        finish_dropped_h2_hop(routes, move live)
+    }
+}
+
+priv fn clone_h2_headers(src: Vec<http.H2Field>) -> Vec<http.H2Field> {
+    let out: Vec<http.H2Field> = []
+    for field in src {
+        out.push(http.H2Field.new(field_name(field), field_value(field)))
+    }
+    out
+}
+
+priv fn clone_h2_bag(bag: bp.proxy.HeaderBag) -> bp.proxy.HeaderBag {
+    let pairs: Vec<bp.config.HeaderPair> = []
+    for pair in bag.pairs {
+        pairs.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    bp.proxy.HeaderBag { method: bag.method.clone(), pairs }
 }
 
 priv fn reply_h2(
@@ -203,6 +512,7 @@ priv fn reply_h2(
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pumps: Map<u32, LivePump>,
     default_deny: bool,
+    client_peer: str,
     stream: u32,
     headers: Vec<http.H2Field>,
     body: Vec<u8>,
@@ -222,8 +532,8 @@ priv fn reply_h2(
         return
     }
     let bag: bp.proxy.HeaderBag = bag_from_h2(method_name, headers)
-    let client: str = client_from_bag(bag)
-    match bp.proxy.plan_front(routes, default_deny, method, host, path, query, bag, body, trailers, client, true, true) {
+    let client: str = bp.proxy.client_ip_from(bag, client_peer)
+    match bp.proxy.plan_front(routes, default_deny, method, host, path, query, bag, body, trailers, client, client_peer, true, true) {
         .Reply { reply } => send_h2_reply(mut peer, stream, method, move reply),
         .Stream { job } => {
             if start_h2_stream(mut pumps, job, stream) is .Some(failed) {
@@ -370,15 +680,6 @@ priv fn field_name(field: http.H2Field) -> str {
 
 priv fn field_value(field: http.H2Field) -> str {
     std.text.from_utf8_slice(field.value.view_of()) ?? ""
-}
-
-priv fn client_from_bag(bag: bp.proxy.HeaderBag) -> str {
-    if bag.get("X-Forwarded-For") is .Some(raw) {
-        let first: str = raw.split(",").get_cloned(0) ?? raw
-        let trimmed: str = first.trim().clone()
-        if !trimmed.is_empty() { return trimmed }
-    }
-    "-"
 }
 
 priv fn copy_span(rx: [u8], span: std.bytes.Span) -> Vec<u8> {

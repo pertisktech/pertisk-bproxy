@@ -17,16 +17,20 @@ Only if production still needs these. Default Blood install stays SQLite + memor
 
 ## SMTP
 
-- [ ] Settings row already in SQLite.
-- [ ] Send login / password-change mail. Blood has no SMTP package: raw SMTP over TLS or FFI.
+- [x] Settings row already in SQLite.
+- [x] Send login / password-change mail. Blood has no SMTP package: raw SMTP over TLS or FFI.
 
 ## S3 backup
 
-- [ ] Settings row already in SQLite.
-- [ ] SigV4 signed PUT/GET via `http.Client`.
-- [ ] Export/restore endpoints used by Admin → Backup.
+- [x] Settings row already in SQLite.
+- [x] SigV4 signed PUT/GET via `http.Client`.
+- [x] Export/restore endpoints used by Admin → Backup.
 
 ## Acceptance
 
 - SQLite-only deployments pass T20 without this task.
 - If a current host uses Scylla logs, either this task is done or that host stays on Rust.
+
+## Notes
+
+Lab host `10.1.1.78` is SQLite-only and has no Scylla. Scylla boxes are checked as skipped: logging settings still refuse `storage=scylla`. SMTP uses raw AUTH LOGIN over implicit TLS (465) or STARTTLS (587). S3 uses SigV4 PUT/list through a small HTTP/HTTPS client. Blood TLS and crypto remain pre-alpha.

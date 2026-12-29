@@ -218,4 +218,66 @@ test "opens a copy of the live Rust proxy sqlite when present" {
     }
 }
 
+test "smtp and s3 updates keep omitted secrets" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-store-smtp")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let store: Store = Store.open(path)?
+        defer Store.close(move store)
+        let smtp: SmtpRow = store.update_smtp_settings(SmtpUpdate {
+            enabled: true,
+            host: "smtp.example.com",
+            port: 587,
+            username: "mailer",
+            password: .Some("secret-one"),
+            from_email: "alerts@example.com",
+            from_name: "Lab",
+            use_tls: true,
+            alert_to: "ops@example.com",
+            dashboard_url: "https://admin.example.com",
+            notify_login_failure: true,
+            notify_login: true,
+            notify_password_change: false,
+        })?
+        assert smtp.enabled && smtp.password == "secret-one"
+        let smtp2: SmtpRow = store.update_smtp_settings(SmtpUpdate {
+            enabled: true,
+            host: "smtp.example.com",
+            port: 465,
+            username: "mailer",
+            from_email: "alerts@example.com",
+            from_name: "Lab",
+            use_tls: true,
+            alert_to: "ops@example.com",
+            dashboard_url: "https://admin.example.com",
+            notify_login_failure: true,
+            notify_login: true,
+            notify_password_change: true,
+        })?
+        assert smtp2.port == 465 && smtp2.password == "secret-one" && smtp2.notify_password_change
+        let s3: S3Row = store.update_s3_settings(S3Update {
+            enabled: true,
+            endpoint: "https://minio.example.com",
+            r#region: "ap-southeast-1",
+            bucket: "backups",
+            prefix: "proxy",
+            access_key_id: "AKIA",
+            secret_access_key: .Some("s3-secret"),
+            force_path_style: true,
+        })?
+        assert s3.r#region == "ap-southeast-1" && s3.secret_access_key == "s3-secret"
+        let s3b: S3Row = store.update_s3_settings(S3Update {
+            enabled: true,
+            endpoint: "https://minio.example.com",
+            r#region: "",
+            bucket: "backups",
+            prefix: "proxy/",
+            access_key_id: "AKIA",
+            force_path_style: true,
+        })?
+        assert s3b.r#region == "us-east-1" && s3b.secret_access_key == "s3-secret"
+    }
+}
+
 priv fn drop_copy(_n: u64) {}

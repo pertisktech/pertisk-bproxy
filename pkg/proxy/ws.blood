@@ -33,6 +33,58 @@ pub fn https_redirect_response(host: str, path: str, query: str, https_port: u16
     http.Response.empty(308).with_header("Location", url)
 }
 
+/// Cleartext WebSocket decision after the request head is parsed.
+pub enum WsFront {
+    Reply { status: u16, body: str },
+    Ready { accept: str, origin_raw: i32, leftover: Vec<u8> },
+}
+
+/// Route a cleartext WebSocket upgrade and handshake the origin.
+pub fn prepare_http_websocket(
+    routes: Shared<Mutex<LiveState>>,
+    default_deny: bool,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    client: str,
+    peer: str,
+) -> WsFront needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
+    if default_deny && !table.has_host(host) {
+        return .Reply { status: 404, body: "not found" }
+    }
+    let .Some(matched) = table.match_hit(host, path) else {
+        return .Reply { status: 404, body: "not found" }
+    }
+    let resolved: Option<bp.router.Hit> = Shared.with_mutex(routes) { mut live => resolve_hit(mut live, move matched) }
+    let .Some(hit) = resolved else {
+        return .Reply { status: 503, body: "no healthy upstream" }
+    }
+    if t12_response(routes, hit, clone_ws_bag(bag), client, path, query) is .Some(_) {
+        return .Reply { status: 403, body: "forbidden" }
+    }
+    if edge_block_reason(routes, hit, client, host) is .Some(reason) {
+        return .Reply { status: 429, body: reason }
+    }
+    if !edge_auth_ok(hit, clone_ws_bag(bag), host, path, query) {
+        bump_auth_fail(routes)
+        return .Reply { status: 401, body: "unauthorized" }
+    }
+    if hit.backend.use_tls {
+        return .Reply { status: 502, body: "tls websocket origin not available" }
+    }
+    let key: str = bag.get("Sec-WebSocket-Key") ?? ""
+    let accept: str = http.websocket_accept_key(key)
+    if accept.is_empty() {
+        return .Reply { status: 400, body: "invalid websocket key" }
+    }
+    let hs: (i32, Vec<u8>) = origin_websocket_handshake_bag(host, path, query, bag, hit, peer) catch {
+        std.sys.IoError { .. } => return .Reply { status: 502, body: "bad gateway" },
+    }
+    .Ready { accept, origin_raw: hs.0, leftover: hs.1 }
+}
+
 /// Handshake the origin, returning the origin fd and bytes already read past the 101 head.
 pub fn origin_websocket_handshake(req: http.Request, hit: bp.router.Hit) -> (i32, Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let addr: std.sys.SocketAddr = origin_socket(hit.backend)?
@@ -65,7 +117,7 @@ pub fn close_raw(raw: i32) needs { std.sys.Net } {
 /// Drain splice jobs until the channel closes.
 ///
 /// Blood `fork` cannot take a non-`Shareable` `SpliceJob`, so splices run on this worker.
-/// HTTP `Outcome.Pipe` traffic stays on the reactor; a second WebSocket waits in `jobs`.
+/// HTTP origin hops stay on the reactor; a second WebSocket waits in `jobs`.
 pub fn run_splicer(jobs: std.sync.Channel<SpliceJob>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     loop {
         let job: SpliceJob = jobs.recv() catch {
@@ -215,6 +267,65 @@ priv fn origin_socket(backend: bp.router.Backend) -> std.sys.SocketAddr fails { 
     }
 }
 
+priv fn origin_websocket_handshake_bag(host: str, path: str, query: str, bag: HeaderBag, hit: bp.router.Hit, peer: str) -> (i32, Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = origin_socket(hit.backend)?
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 10, nsec: 0 }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout))?
+    let wire: Vec<u8> = websocket_request_bytes_bag(host, path, query, bag, hit, peer)
+    let sent: bool = (try std.sys.Net.send(fd, wire.view_of())) is .Ok(())
+    if !sent {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io_of(std.os.ECONNRESET, hit.backend.address)
+    }
+    let (ok, leftover) = read_origin_101(fd)
+    if !ok {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io_of(std.os.EPROTO, hit.backend.address)
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { path: io_path, kind } => std.sys.Stdio.eprintln("origin nonblocking failed on $io_path: $kind"),
+    }
+    let raw: i32 = std.os.into_raw(move fd)
+    (raw, leftover)
+}
+
+priv fn websocket_request_bytes_bag(host: str, path: str, query: str, bag: HeaderBag, hit: bp.router.Hit, peer: str) -> Vec<u8> {
+    let fwd_path: str = upstream_path(hit, path)
+    let target: str = if query.is_empty() { fwd_path } else { "$fwd_path?$query" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("GET $target HTTP/1.1\r\n")
+    out.push_str("Host: ${origin_host_header(host, hit.backend)}\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    if !host.is_empty() {
+        out.push_str("X-Forwarded-Host: $host\r\n")
+    }
+    out.push_str("X-Forwarded-Proto: http\r\n")
+    if hit.forward_client_ip {
+        if known_peer(peer) {
+            out.push_str("X-Real-IP: $peer\r\n")
+        }
+        if forwarded_for_value(bag.get("X-Forwarded-For"), peer) is .Some(xff) {
+            out.push_str("X-Forwarded-For: $xff\r\n")
+        }
+    }
+    for pair in bag.pairs {
+        if keep_ws_header(pair.name) {
+            out.push_str("${pair.name}: ${pair.value}\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn clone_ws_bag(bag: HeaderBag) -> HeaderBag {
+    let pairs: Vec<bp.config.HeaderPair> = []
+    for pair in bag.pairs {
+        pairs.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    HeaderBag { method: bag.method.clone(), pairs }
+}
+
 priv fn websocket_request_bytes(req: http.Request, hit: bp.router.Hit) -> Vec<u8> {
     let path_bytes: [u8] = req.path()
     let path: str = std.text.from_utf8_slice(path_bytes) ?? "/"
@@ -222,21 +333,25 @@ priv fn websocket_request_bytes(req: http.Request, hit: bp.router.Hit) -> Vec<u8
     let query: str = std.text.from_utf8_slice(query_bytes) ?? ""
     let fwd_path: str = upstream_path(hit, path)
     let target: str = if query.is_empty() { fwd_path } else { "$fwd_path?$query" }
-    let host: str = if hit.backend.host.contains(":") && !hit.backend.host.starts_with("[") {
-        "[${hit.backend.host}]:${hit.backend.port}"
-    } else {
-        "${hit.backend.host}:${hit.backend.port}"
-    }
+    let public_host: str = req.header("Host") ?? ""
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("GET $target HTTP/1.1\r\n")
-    out.push_str("Host: $host\r\n")
+    out.push_str("Host: ${origin_host_header(public_host, hit.backend)}\r\n")
     out.push_str("Upgrade: websocket\r\n")
     out.push_str("Connection: Upgrade\r\n")
-    let public_host: str = req.header("Host") ?? ""
     if !public_host.is_empty() {
         out.push_str("X-Forwarded-Host: $public_host\r\n")
     }
     out.push_str("X-Forwarded-Proto: http\r\n")
+    if hit.forward_client_ip {
+        let peer: str = stamped_peer(req)
+        if known_peer(peer) {
+            out.push_str("X-Real-IP: $peer\r\n")
+        }
+        if forwarded_for_value(req.header("X-Forwarded-For"), peer) is .Some(xff) {
+            out.push_str("X-Forwarded-For: $xff\r\n")
+        }
+    }
     copy_ws_headers(req, mut out)
     out.push_str("\r\n")
     std.bytes.Bytes.into_vec(move out)
@@ -273,6 +388,8 @@ priv fn keep_ws_header(name: str) -> bool {
     if std.text.eq_ignore_ascii_case(name, "x-forwarded-host") { return false }
     if std.text.eq_ignore_ascii_case(name, "x-forwarded-proto") { return false }
     if std.text.eq_ignore_ascii_case(name, "x-real-ip") { return false }
+    if std.text.eq_ignore_ascii_case(name, "x-forwarded-for") { return false }
+    if std.text.eq_ignore_ascii_case(name, "x-pertisk-peer") { return false }
     true
 }
 

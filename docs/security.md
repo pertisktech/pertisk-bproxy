@@ -22,7 +22,7 @@ Country data is MaxMind MMDB or a TSV of `start_ip`, `end_ip`, `country`. ASN da
 
 Default search paths include `/var/lib/pertisk-bproxy/geoip/`, `/var/lib/pertisk-b-proxy/geoip/`, `/var/lib/pertisk-proxy/geoip/`, and `/usr/share/GeoIP/`.
 
-Private and missing-DB lookups fail open. Socket peer IP is not on Blood `RequestMeta` yet, so the client key uses the first `X-Forwarded-For` hop, or `-`. A deny returns `403` with `X-Pertisk-Block: geoip-country` or `geoip-asn`.
+Private and missing-DB lookups fail open. The client key uses the first `X-Forwarded-For` hop, else the socket peer, else `-`. A deny returns `403` with `X-Pertisk-Block: geoip-country` or `geoip-asn`.
 
 Site `geoip` or a named `access_list_id` supplies the policy. Admin CRUD lives at `/api/access-lists`.
 

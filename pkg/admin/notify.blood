@@ -1,0 +1,217 @@
+namespace bp.admin
+
+@derive(std.Json)
+priv struct SmtpSettingsBody {
+    pub enabled: bool,
+    pub host: str,
+    pub port: i64,
+    pub username: str,
+    pub has_password: bool,
+    pub from_email: str,
+    pub from_name: str,
+    pub use_tls: bool,
+    pub alert_to: str,
+    pub dashboard_url: str,
+    pub notify_login_failure: bool,
+    pub notify_login: bool,
+    pub notify_password_change: bool,
+    pub updated_at: str,
+}
+
+@derive(std.Json)
+priv struct SmtpUpdateBody {
+    pub enabled: bool = false,
+    pub host: str = "",
+    pub port: i64 = 587,
+    pub username: str = "",
+    pub password: Option<str> = .None,
+    pub from_email: str = "",
+    pub from_name: str = "",
+    pub use_tls: bool = true,
+    pub alert_to: str = "",
+    pub dashboard_url: str = "",
+    pub notify_login_failure: bool = false,
+    pub notify_login: bool = false,
+    pub notify_password_change: bool = false,
+}
+
+@derive(std.Json)
+priv struct SmtpTestBody {
+    pub to: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SmtpTestOk {
+    pub ok: bool,
+    pub to: str,
+}
+
+@derive(std.Json)
+priv struct SmtpPreviewOk {
+    pub html: str,
+}
+
+/// Route `/api/notifications*` for SMTP settings and previews.
+priv fn handle_notifications(state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    if path == "/api/notifications/smtp" && method == http.Method.Get {
+        return handle_smtp_get(state)
+    }
+    if path == "/api/notifications/smtp" && method == http.Method.Put {
+        return handle_smtp_put(state, req)
+    }
+    if path == "/api/notifications/smtp/test" && method == http.Method.Post {
+        return handle_smtp_test(state, req)
+    }
+    if path == "/api/notifications/smtp/preview" && method == http.Method.Get {
+        return handle_smtp_preview(state, req)
+    }
+    json_error(404, "API route not found: $path")
+}
+
+priv fn handle_smtp_get(state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: bp.store.SmtpRow = store.get_smtp_settings() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            return json_error(500, message)
+        },
+    }
+    bp.store.Store.close(move store)
+    json_ok(200, smtp_body(row))
+}
+
+priv fn handle_smtp_put(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let body: SmtpUpdateBody = decode_body<SmtpUpdateBody>(req) ?? return json_error(400, "invalid SMTP settings body")
+    if body.port < 1 || body.port > 65_535 { return json_error(400, "port must be between 1 and 65535") }
+    let dashboard: str = normalize_http_url(body.dashboard_url) ?? body.dashboard_url.trim().clone()
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: bp.store.SmtpRow = store.update_smtp_settings(bp.store.SmtpUpdate {
+        enabled: body.enabled,
+        host: body.host.trim().clone(),
+        port: body.port,
+        username: body.username.trim().clone(),
+        password: clone_opt(body.password),
+        from_email: body.from_email.trim().clone(),
+        from_name: body.from_name.trim().clone(),
+        use_tls: body.use_tls,
+        alert_to: body.alert_to.trim().clone(),
+        dashboard_url: dashboard,
+        notify_login_failure: body.notify_login_failure,
+        notify_login: body.notify_login,
+        notify_password_change: body.notify_password_change,
+    }) catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            return json_error(500, message)
+        },
+    }
+    bp.store.Store.close(move store)
+    json_ok(200, smtp_body(row))
+}
+
+priv fn handle_smtp_test(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+    let body: SmtpTestBody = decode_body<SmtpTestBody>(req) ?? SmtpTestBody {}
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: bp.store.SmtpRow = store.get_smtp_settings() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            return json_error(500, message)
+        },
+    }
+    bp.store.Store.close(move store)
+    let to: str = if body.to is .Some(raw) && !raw.trim().is_empty() { raw.trim().clone() } else { row.alert_to.trim().clone() }
+    if to.is_empty() { return json_error(400, "set Alert to address or pass { to } in the request body") }
+    let sample: (str, EmailContent) = sample_content("test")
+    let content: EmailContent = with_dashboard(move sample.1, row.dashboard_url)
+    smtp_send(row, to, sample.0, content, false) catch {
+        SmtpError { message } => return json_error(400, message),
+    }
+    json_ok(200, SmtpTestOk { ok: true, to })
+}
+
+priv fn handle_smtp_preview(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let kind: str = query_str(req, "template") ?? "test"
+    if kind != "test" && kind != "login" && kind != "login_failure" && kind != "password_change" {
+        return json_error(400, "template must be test, login, login_failure, or password_change")
+    }
+    let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
+    let row: bp.store.SmtpRow = store.get_smtp_settings() catch {
+        bp.store.Error { message } => {
+            bp.store.Store.close(move store)
+            return json_error(500, message)
+        },
+    }
+    bp.store.Store.close(move store)
+    let from_name: str = if row.from_name.trim().is_empty() { "Pertisk BProxy" } else { row.from_name.trim().clone() }
+    let sample: (str, EmailContent) = sample_content(kind)
+    let linked: EmailContent = with_dashboard(move sample.1, row.dashboard_url)
+    let preview: EmailContent = if linked.action_url.is_empty() {
+        EmailContent {
+            headline: linked.headline.clone(),
+            paragraphs: clone_strs(linked.paragraphs),
+            details: clone_pairs(linked.details),
+            action_label: "Open management UI",
+            action_url: "https://admin.example.com",
+        }
+    } else {
+        linked
+    }
+    json_ok(200, SmtpPreviewOk { html: render_html(from_name, preview) })
+}
+
+priv fn smtp_body(row: bp.store.SmtpRow) -> SmtpSettingsBody {
+    SmtpSettingsBody {
+        enabled: row.enabled,
+        host: row.host.clone(),
+        port: row.port,
+        username: row.username.clone(),
+        has_password: !row.password.trim().is_empty(),
+        from_email: row.from_email.clone(),
+        from_name: row.from_name.clone(),
+        use_tls: row.use_tls,
+        alert_to: row.alert_to.clone(),
+        dashboard_url: row.dashboard_url.clone(),
+        notify_login_failure: row.notify_login_failure,
+        notify_login: row.notify_login,
+        notify_password_change: row.notify_password_change,
+        updated_at: row.updated_at.clone(),
+    }
+}
+
+/// Best-effort auth alert. Failures stay on stderr and do not change the API result.
+priv fn notify_auth(state: State, kind: str, username: str, req: http.Request) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
+    let store: bp.store.Store = open_store(state.db_path) ?? return
+    let row: bp.store.SmtpRow = store.get_smtp_settings() catch {
+        bp.store.Error { .. } => {
+            bp.store.Store.close(move store)
+            return
+        },
+    }
+    bp.store.Store.close(move store)
+    if !row.enabled { return }
+    if kind == "login" && !row.notify_login { return }
+    if kind == "login_failure" && !row.notify_login_failure { return }
+    if kind == "password_change" && !row.notify_password_change { return }
+    let to: str = row.alert_to.trim().clone()
+    if to.is_empty() { return }
+    let ip: str = req.header("X-Forwarded-For") ?? req.header("X-Real-IP") ?? "-"
+    let ua: str = req.header("User-Agent") ?? ""
+    let occurred: str = bp.store.now_rfc3339()
+    let content: EmailContent = if kind == "login" {
+        login_content(username, ip, occurred, ua)
+    } else if kind == "login_failure" {
+        login_failure_content(username, ip, occurred, ua)
+    } else {
+        password_change_content(username, ip, occurred, ua)
+    }
+    let subject: str = if kind == "login" {
+        "Successful management login"
+    } else if kind == "login_failure" {
+        "Failed management login"
+    } else {
+        "Management password changed"
+    }
+    smtp_send(row, to, subject, with_dashboard(move content, row.dashboard_url), true) catch {
+        SmtpError { message } => std.sys.Stdio.eprintln("smtp auth alert failed: $message"),
+    }
+}

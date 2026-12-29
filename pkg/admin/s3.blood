@@ -1,0 +1,246 @@
+namespace bp.admin
+
+priv const S3_TIMEOUT_MS: u64 = 15_000
+
+priv struct S3Error {
+    pub message: str,
+}
+
+/// SigV4 PUT of one object.
+priv fn s3_put(settings: bp.store.S3Row, key: str, body: str, content_type: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
+    let reply: WireReply = s3_call(settings, "PUT", key, "", body, content_type)?
+    if reply.status < 200 || reply.status >= 300 {
+        fail S3Error { message: "S3 PutObject failed: HTTP ${reply.status} ${reply.body}" }
+    }
+}
+
+/// List up to one object to prove credentials and bucket access.
+priv fn s3_test(settings: bp.store.S3Row) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
+    let prefix: str = normalize_s3_prefix(settings.prefix)
+    let mut_query: str = "list-type=2&max-keys=1"
+    if !prefix.is_empty() {
+        mut_query = "list-type=2&max-keys=1&prefix=${uri_encode(prefix, true)}"
+    }
+    let reply: WireReply = s3_call(settings, "GET", "", mut_query, "", "")?
+    if reply.status < 200 || reply.status >= 300 {
+        fail S3Error { message: "S3 connection test failed: HTTP ${reply.status} ${reply.body}" }
+    }
+}
+
+priv fn s3_object_key(prefix: str, filename: str) -> str {
+    let clean: str = normalize_s3_prefix(prefix)
+    if clean.is_empty() { filename.clone() } else { "$clean$filename" }
+}
+
+priv fn normalize_s3_prefix(prefix: str) -> str {
+    let p: str = prefix.trim().clone()
+    let stripped: str = if p.starts_with("/") { p[1..p.len()].clone() } else { p }
+    if stripped.is_empty() { return "" }
+    if stripped.ends_with("/") { stripped } else { "$stripped/" }
+}
+
+priv fn s3_call(settings: bp.store.S3Row, method: str, key: str, query: str, body: str, content_type: str) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
+    if settings.access_key_id.trim().is_empty() { fail S3Error { message: "S3 access key id is not configured" } }
+    if settings.secret_access_key.trim().is_empty() { fail S3Error { message: "S3 secret access key is not configured" } }
+    if settings.bucket.trim().is_empty() { fail S3Error { message: "S3 bucket is not configured" } }
+    let aws_region: str = if settings.r#region.trim().is_empty() { "us-east-1" } else { settings.r#region.trim().clone() }
+    let target: S3Target = s3_target(settings, key, query)?
+    let stamps: (str, str) = amz_dates()
+    let payload_hash: str = sha256_hex(body)
+    let headers: Vec<(str, str)> = sign_s3(settings, aws_region, method, target, query, body, content_type, payload_hash, stamps.0, stamps.1)
+    let url: str = if query.is_empty() { target.url } else { "${target.url}?$query" }
+    wire_request(method, url, headers, body, S3_TIMEOUT_MS) catch {
+        WireError { message } => fail S3Error { message },
+    }
+}
+
+priv struct S3Target {
+    pub url: str,
+    pub host: str,
+    pub canonical_uri: str,
+}
+
+priv fn s3_target(settings: bp.store.S3Row, key: str, _query: str) -> S3Target fails { S3Error } {
+    let aws_region: str = if settings.r#region.trim().is_empty() { "us-east-1" } else { settings.r#region.trim().clone() }
+    let endpoint: str = settings.endpoint.trim().clone()
+    let bucket: str = settings.bucket.trim().clone()
+    let encoded_key: str = uri_encode_path(key)
+    if endpoint.is_empty() {
+        let host: str = "$bucket.s3.$aws_region.amazonaws.com"
+        let path: str = if encoded_key.is_empty() { "/" } else { "/$encoded_key" }
+        return S3Target { url: "https://$host$path", host, canonical_uri: path }
+    }
+    let parsed: WireUrl = parse_wire_url(if endpoint.contains("://") { endpoint.clone() } else { "https://$endpoint" }) catch {
+        WireError { message } => fail S3Error { message },
+    }
+    let scheme: str = if parsed.https { "https" } else { "http" }
+    if settings.force_path_style || parsed.host.contains(":") || is_ipv4(parsed.host) {
+        let host: str = wire_host_header(parsed)
+        let path: str = if encoded_key.is_empty() { "/$bucket" } else { "/$bucket/$encoded_key" }
+        return S3Target { url: "$scheme://$host$path", host, canonical_uri: path }
+    }
+    let host: str = "$bucket.${wire_host_header(parsed)}"
+    let path: str = if encoded_key.is_empty() { "/" } else { "/$encoded_key" }
+    S3Target { url: "$scheme://$host$path", host, canonical_uri: path }
+}
+
+priv fn is_ipv4(host: str) -> bool {
+    (try std.sys.Ipv4Addr.parse(host)).ok() is .Some(_)
+}
+
+priv fn sign_s3(settings: bp.store.S3Row, aws_region: str, method: str, target: S3Target, query: str, _body: str, content_type: str, payload_hash: str, amz_date: str, date_stamp: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    headers.push(("host", target.host.clone()))
+    headers.push(("x-amz-content-sha256", payload_hash.clone()))
+    headers.push(("x-amz-date", amz_date.clone()))
+    if !content_type.is_empty() {
+        headers.push(("content-type", content_type.clone()))
+    }
+    sort_header_pairs(mut headers)
+    let canonical_headers: str = ""
+    let signed: str = ""
+    for i in 0..headers.len() {
+        let .Some(pair) = headers.get_view(i) else { continue }
+        canonical_headers.push("${pair.0}:${pair.1}\n")
+        if !signed.is_empty() { signed.push(";") }
+        signed.push(pair.0)
+    }
+    let canonical_query: str = canonical_query_string(query)
+    let canonical: str = "$method\n${target.canonical_uri}\n$canonical_query\n$canonical_headers\n$signed\n$payload_hash"
+    let scope: str = "$date_stamp/$aws_region/s3/aws4_request"
+    let string_to_sign: str = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n${sha256_hex(canonical)}"
+    let signing_key: [u8; 32] = s3_signing_key(settings.secret_access_key, date_stamp, aws_region)
+    let signature: str = hmac_hex(signing_key, string_to_sign)
+    let auth: str = "AWS4-HMAC-SHA256 Credential=${settings.access_key_id}/$scope, SignedHeaders=$signed, Signature=$signature"
+    let out: Vec<(str, str)> = []
+    out.push(("Authorization", auth))
+    out.push(("x-amz-content-sha256", payload_hash.clone()))
+    out.push(("x-amz-date", amz_date.clone()))
+    if !content_type.is_empty() {
+        out.push(("Content-Type", content_type.clone()))
+    }
+    out
+}
+
+priv fn sort_header_pairs(mut headers: Vec<(str, str)>) {
+    let i: u64 = 1
+    while i < headers.len() {
+        let j: u64 = i
+        while j > 0 {
+            let .Some(prev) = headers.get_cloned(j - 1) else { break }
+            let .Some(cur) = headers.get_cloned(j) else { break }
+            if prev.0 <= cur.0 { break }
+            headers[j - 1] = cur
+            headers[j] = prev
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn canonical_query_string(query: str) -> str {
+    if query.trim().is_empty() { return "" }
+    let parts: Vec<str> = query.split("&")
+    parts.sort()
+    std.text.join(parts, "&")
+}
+
+priv fn s3_signing_key(secret: str, date_stamp: str, aws_region: str) -> [u8; 32] {
+    let k_date: [u8; 32] = hmac_raw(std.bytes.of_str("AWS4$secret"), date_stamp)
+    let k_region: [u8; 32] = hmac_raw32(k_date, aws_region)
+    let k_service: [u8; 32] = hmac_raw32(k_region, "s3")
+    hmac_raw32(k_service, "aws4_request")
+}
+
+priv fn hmac_raw(key: [u8], text: str) -> [u8; 32] {
+    let mac: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(key)
+    mac.update(std.bytes.of_str(text))
+    mac.finish()
+}
+
+priv fn hmac_raw32(key: [u8; 32], text: str) -> [u8; 32] {
+    let bytes: Vec<u8> = []
+    for i in 0..32 { bytes.push(key[i]) }
+    hmac_raw(bytes.view_of(), text)
+}
+
+priv fn hmac_hex(key: [u8; 32], text: str) -> str {
+    let digest: [u8; 32] = hmac_raw(key, text)
+    hex32(digest)
+}
+
+priv fn sha256_hex(text: str) -> str {
+    let hasher: std.crypto.Sha256 = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str(text))
+    hex32(hasher.finish())
+}
+
+priv fn hex32(bytes: [u8; 32]) -> str {
+    let out: Vec<u8> = []
+    for i in 0..32 {
+        out.push(bytes[i])
+    }
+    std.text.to_hex(out)
+}
+
+priv fn amz_dates() -> (str, str) needs { std.sys.Clock } {
+    let rfc: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    compact_amz(rfc)
+}
+
+priv fn compact_amz(rfc: str) -> (str, str) {
+    let date: str = if rfc.len() >= 10 { rfc[0..10].clone().replace("-", "") } else { "19700101" }
+    let time: str = "000000"
+    if (try rfc.find("T")).ok() is .Some(at) {
+        let rest: str = rfc[at + 1..rfc.len()].clone()
+        let hhmmss: str = if rest.len() >= 8 { rest[0..8].clone().replace(":", "") } else { "000000" }
+        time = hhmmss
+    }
+    ("${date}T${time}Z", date)
+}
+
+priv fn uri_encode_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let parts: Vec<str> = path.split("/")
+    let encoded: Vec<str> = []
+    for part in parts {
+        encoded.push(uri_encode(part, true))
+    }
+    std.text.join(encoded, "/")
+}
+
+priv fn uri_encode(raw: str, _encode_slash: bool) -> str {
+    let out: str = ""
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if unreserved(b) {
+            out.push(utf8_byte(b))
+        } else {
+            out.push("%")
+            out.push(hex_byte(b))
+        }
+    }
+    out
+}
+
+priv fn unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let hi: u8 = b / 16
+    let lo: u8 = b % 16
+    let out: str = ""
+    out.push(utf8_byte(hex_char(hi)))
+    out.push(utf8_byte(hex_char(lo)))
+    out
+}
+
+priv fn hex_char(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+priv fn utf8_byte(b: u8) -> str {
+    let one: Vec<u8> = [b]
+    std.text.from_utf8(one) ?? ""
+}

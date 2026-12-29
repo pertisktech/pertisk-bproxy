@@ -1,0 +1,79 @@
+namespace bp.h2front
+
+/// Accept cleartext HTTP and serve HTTP/1.1 on the public socket.
+pub fn serve_cleartext(
+    move listener: std.os.Fd,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    default_deny: bool,
+    auto_https: bool,
+    https_port: u16,
+    move halt: Shared<Mutex<bool>>,
+) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, PeerLookup } {
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("http peer listen nonblocking failed on $path: $kind")
+            std.sys.Net.close_quiet(move listener)
+            Shared.release_mutex(move routes)
+            Shared.release_mutex(move halt)
+            return 1
+        },
+    }
+    let kids: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
+    let running: bool = true
+    scope {
+        while running {
+            if (Shared.with_mutex(halt) { mut stopped => stopped }) {
+                running = false
+                continue
+            }
+            match (try std.sys.Net.accept(listener)) {
+                .Err(std.sys.IoError { .. }) => {
+                    std.sys.Clock.sleep(std.time.millis(20))
+                },
+                .Ok(fd) => {
+                    let raw: i32 = std.os.into_raw(move fd)
+                    kids.push_linear(fork {
+                        handle_cleartext(std.os.from_raw(raw), routes.share(), default_deny, auto_https, https_port)
+                    })
+                },
+            }
+        }
+        while kids.len() > 0 {
+            let kid: std.tasks.Task<u8, std.tasks.NoError> = kids.pop_linear() catch {
+                std.NotFound { .. } => break,
+            }
+            match std.tasks.Task.join(move kid) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        kids.drain_with { move kid =>
+            match std.tasks.Task.join(move kid) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move halt)
+    0
+}
+
+priv fn handle_cleartext(
+    move client_fd: std.os.Fd,
+    move routes: Shared<Mutex<bp.proxy.LiveState>>,
+    default_deny: bool,
+    auto_https: bool,
+    https_port: u16,
+) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, PeerLookup } {
+    let peer: str = peer_ip(client_fd)
+    let sock: http.Socket = http.Socket.from_fd(move client_fd) catch {
+        std.sys.IoError { .. } => {
+            Shared.release_mutex(move routes)
+            return 0
+        },
+    }
+    serve_h1_plain(move sock, move routes, default_deny, auto_https, https_port, peer)
+    0
+}

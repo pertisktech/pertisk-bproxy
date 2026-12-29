@@ -14,7 +14,7 @@ Blood 0.0.26 has no bcrypt package. The store keeps bcrypt hashes so existing ad
 - Config JSON lives in `proxy_config` under key `current`.
 - Runtime env overrides live under key `runtime_env`.
 
-Open applies `CREATE TABLE IF NOT EXISTS`, additive `ALTER TABLE` migrations (`certificates.expires_at`, SMTP notify flags, `dashboard_url`), and seeds SMTP/S3/logging rows.
+Open applies `CREATE TABLE IF NOT EXISTS`, additive `ALTER TABLE` migrations (`certificates.expires_at`, SMTP notify flags, `dashboard_url`), and seeds SMTP/S3/logging rows. SMTP and S3 settings rows are readable and updatable; omitted `password` / `secret_access_key` keep the stored secret. Scylla is not implemented. Logging storage stays `sqlite` or `memory`.
 
 `bsqlite` writer admission refuses auto-vacuum databases. The Rust proxy files use `auto_vacuum=0`.
 

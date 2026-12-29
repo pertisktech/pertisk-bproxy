@@ -144,6 +144,80 @@ test "alt-svc advertises h3 on the listen port" {
     assert value.contains("h3-29=\":443\"")
 }
 
+test "cleartext peer stamp replaces a spoofed hop header" {
+    let raw: Vec<u8> = std.bytes.of_str("GET /api/x HTTP/1.1\r\nHost: app.example.com\r\nX-Pertisk-Peer: 9.9.9.9\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n")
+    let stamped: Vec<u8> = stamp_peer_head(raw.view_of(), "127.0.0.1")
+    let text: str = std.text.from_utf8(stamped) ?? ""
+    assert text.contains("X-Pertisk-Peer: 127.0.0.1")
+    assert !text.contains("9.9.9.9")
+    assert text.contains("X-Forwarded-For: 203.0.113.9")
+    let .Some(frame) = parse_request_frame(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert !frame.chunked
+    assert !frame.upgrade
+}
+
+test "chunked body scan finds the terminating chunk" {
+    let raw: Vec<u8> = std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n")
+    match scan_chunked_body(raw.view_of(), 0) {
+        .Done { end } => assert end == raw.len(),
+        .Need | .Bad => assert false,
+    }
+    match scan_chunked_piece(raw.view_of(), 0) {
+        .Data { start, n, next } => {
+            assert start == 3
+            assert n == 5
+            assert next == 10
+        },
+        .Need | .Done { .. } | .Bad => assert false,
+    }
+}
+
+test "forwarded client headers append the socket hop" {
+    assert known_peer("127.0.0.1")
+    assert !known_peer("-")
+    assert forwarded_for_value(.None, "10.0.0.8") == .Some("10.0.0.8")
+    assert forwarded_for_value(.Some("203.0.113.9"), "10.0.0.8") == .Some("203.0.113.9, 10.0.0.8")
+    assert forwarded_for_value(.Some("203.0.113.9"), "-") == .Some("203.0.113.9")
+    let bag: HeaderBag = HeaderBag {
+        method: "GET",
+        pairs: [bp.config.HeaderPair { name: "X-Forwarded-For", value: "203.0.113.9, 10.0.0.1" }],
+    }
+    assert client_ip_from(bag, "10.0.0.8") == "203.0.113.9"
+    let empty: HeaderBag = HeaderBag { method: "GET", pairs: [] }
+    assert client_ip_from(empty, "10.0.0.8") == "10.0.0.8"
+}
+
+test "origin wire keeps the public host" {
+    let hit: bp.router.Hit = bp.router.Hit {
+        route_path: "/api",
+        backend: bp.router.Backend { address: "127.0.0.1:18081", host: "127.0.0.1", port: 18081 },
+        forward_client_ip: true,
+    }
+    let bag: HeaderBag = HeaderBag {
+        method: "GET",
+        pairs: [bp.config.HeaderPair { name: "Host", value: "app.example.com" }],
+    }
+    let wire: Vec<u8> = build_origin_wire(http.Method.Get, "app.example.com", "/api/x", "", bag, [], hit, false, "127.0.0.1")
+    let text: str = std.text.from_utf8(wire) ?? ""
+    assert text.contains("Host: app.example.com")
+    assert !text.contains("Host: 127.0.0.1:18081")
+    assert text.contains("X-Forwarded-Host: app.example.com")
+    assert text.contains("X-Real-IP: 127.0.0.1")
+    assert origin_host_header("", hit.backend) == "127.0.0.1:18081"
+    assert origin_host_header("app.example.com:18444", hit.backend) == "app.example.com"
+    let chunked: Vec<u8> = build_origin_head(http.Method.Post, "app.example.com", "/upload", "", bag, hit, false, "127.0.0.1", OriginBodyPlan.Chunked)
+    let chunked_text: str = std.text.from_utf8(chunked) ?? ""
+    assert chunked_text.contains("Transfer-Encoding: chunked")
+    assert !chunked_text.contains("Content-Length:")
+    let sized: Vec<u8> = build_origin_head(http.Method.Post, "app.example.com", "/upload", "", bag, hit, false, "127.0.0.1", OriginBodyPlan.Length { n: 4 })
+    let sized_text: str = std.text.from_utf8(sized) ?? ""
+    assert sized_text.contains("Content-Length: 4")
+    assert !sized_text.contains("Transfer-Encoding:")
+}
+
 test "HTTP-01 tokens publish and clear" {
     let live: LiveState = LiveState { table: bp.router.RouteTable {}, path: "routes.yaml" }
     set_http01(mut live, "tok", "tok.thumb")

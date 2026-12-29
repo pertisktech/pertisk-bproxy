@@ -29,6 +29,7 @@ pub struct LiveState {
     pub watch: bool = true,
     pub modified_ns: i64 = 0,
     pub pending: Map<u64, PendingWs> = Map.new(),
+    pub pending_pull: Map<u64, PendingPull> = Map.new(),
     pub consul: Option<bp.config.ConsulConfig> = .None,
     pub consul_live: Map<str, Vec<bp.upstream.Endpoint>> = Map.new(),
     pub consul_rr: Map<str, u64> = Map.new(),

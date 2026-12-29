@@ -4,7 +4,7 @@ Blood toolchain 0.0.26. `pkg/admin` serves the React admin HTTP API on `PERTISK_
 
 ## Auth
 
-The current admin stores a Bearer token in `localStorage` (`pertisk_token`). Login is `POST /api/auth/login` with `{username,password}` and returns `{token,username,expires_in}`. Protected routes expect `Authorization: Bearer <token>`. `GET /api/live` also accepts `?token=` because EventSource cannot set headers.
+The current admin stores a Bearer token in `localStorage` (`pertisk_token`). Login is `POST /api/auth/login` with `{username,password}` and returns `{token,username,expires_in}`. Protected routes expect `Authorization: Bearer <token>`. `GET /api/live` and `GET /api/ws` also accept `?token=` because EventSource and browser WebSocket cannot set headers.
 
 Blood 0.0.26 has no bcrypt package. Verify and hash go through the system `htpasswd` (`-vb` / `-nbBC 12`). Fresh databases still seed `admin` / `admin` with the Rust `$2y$12$` hash.
 
@@ -38,7 +38,9 @@ Vite stays on `:5173` and proxies `/api`, `/live`, `/ready`, `/healthz`, and `/r
 
 ## Later APIs
 
-`/api/access-lists` and `/api/waf-policies` persist named GeoIP and WAF policies in the stored config JSON. `/api/dns-providers` stores DNS-01 credentials for ACME. `PUT /api/config` kicks Auto-SSL. `GET /api/tunnel/status` fetches `PERTISK_TUNNEL_STATUS_URL` (default `http://127.0.0.1:7700/status`) with a 3s timeout and returns the tunnel server JSON, or `502` `{ "error": "..." }` when that URL is down. `GET /api/live` streams `text/event-stream` snapshots for `channels=config,management,metrics,...` and keeps the connection open with a 15s heartbeat. Backup, SMTP, S3, and `/api/ws` return `501` `{ "error": "not available" }`. Those pages stay usable until T19. GeoIP, WAF, bot, and captcha notes: [security.md](security.md). ACME notes: [tls.md](tls.md). Tunnel notes: [tunnel.md](tunnel.md).
+`/api/access-lists` and `/api/waf-policies` persist named GeoIP and WAF policies in the stored config JSON. `/api/dns-providers` stores DNS-01 credentials for ACME. `PUT /api/config` kicks Auto-SSL. `GET /api/tunnel/status` fetches `PERTISK_TUNNEL_STATUS_URL` (default `http://127.0.0.1:7700/status`) with a 3s timeout and returns the tunnel server JSON, or `502` `{ "error": "..." }` when that URL is down. `GET /api/live` streams `text/event-stream` snapshots for `channels=config,management,metrics,...` and keeps the connection open with a 15s heartbeat. The React admin prefers SSE. `GET /api/ws` upgrades to a management WebSocket: JSON `{op:"subscribe"|"unsubscribe",channels:[...]}` and `{op:"logs_filter",...}`, then `{channel,data}` snapshots on the same 3s/5s/10s intervals. SSE and WebSocket share a 64-connection live cap. Loopback tests without an upgrade still get `400 websocket upgrade required`.
+
+Backup: `GET /api/backup/export` downloads a JSON attachment with `config`, `certificates`, and `dns_providers` (names only). `POST /api/backup/restore` takes `{data, merge}`. S3 settings are `GET/PUT /api/backup/s3`; `POST /api/backup/s3/test` lists one object; `POST /api/backup/export-s3` PUTs the export with SigV4. SMTP settings are `GET/PUT /api/notifications/smtp`; test and HTML preview are `POST /api/notifications/smtp/test` and `GET /api/notifications/smtp/preview`. Login, failed login, and password-change alerts send when SMTP is enabled. Scylla is not used: this install stays SQLite. GeoIP, WAF, bot, and captcha notes: [security.md](security.md). ACME notes: [tls.md](tls.md). Tunnel notes: [tunnel.md](tunnel.md).
 
 ## Lab bcrypt
 
