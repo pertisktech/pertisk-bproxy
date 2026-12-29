@@ -9,6 +9,7 @@ VERSION="${VERSION:-0.1.0}"
 RELEASE_DIR="${RELEASE_DIR:-$ROOT/release}"
 TOPDIR="${TOPDIR:-$ROOT/.rpmbuild}"
 BIN_SRC="${BIN_SRC:-}"
+RPM_TARGET="${RPM_TARGET:-$(uname -m)}"
 
 if [ -z "$BIN_SRC" ]; then
   if ! command -v blood >/dev/null 2>&1; then
@@ -46,11 +47,12 @@ cp -a admin/dist "$TOPDIR/SOURCES/admin-dist"
 install -m 0644 build/rpm/pertisk-bproxy.spec "$TOPDIR/SPECS/pertisk-bproxy.spec"
 
 rpmbuild -bb \
+  --target "$RPM_TARGET" \
   --define "_topdir $TOPDIR" \
   --define "version $VERSION" \
-  --define "_arch $(uname -m)" \
+  --define "_arch $RPM_TARGET" \
   "$TOPDIR/SPECS/pertisk-bproxy.spec"
 
-find "$RELEASE_DIR" -name 'pertisk-bproxy-*.rpm' -delete
+find "$RELEASE_DIR" -name "pertisk-bproxy-${VERSION}-*.${RPM_TARGET}.rpm" -delete
 find "$TOPDIR/RPMS" -name "pertisk-bproxy-${VERSION}-*.rpm" -exec cp -f {} "$RELEASE_DIR/" \;
 ls -l "$RELEASE_DIR"/pertisk-bproxy-"${VERSION}"-*.rpm

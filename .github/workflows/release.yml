@@ -65,27 +65,9 @@ jobs:
               ;;
           esac
 
-      - name: Set up QEMU for multi-arch builds
-        if: matrix.goarch != steps.native_plat.outputs.arch
-        uses: docker/setup-qemu-action@v3
-
-      - name: Register binfmt and verify target platform
-        if: matrix.goarch != steps.native_plat.outputs.arch
-        run: |
-          set -euo pipefail
-          docker run --privileged --rm tonistiigi/binfmt --install "${{ matrix.goarch }}"
-          want=x86_64
-          if [ "${{ matrix.goarch }}" = "arm64" ]; then
-            want=aarch64
-          fi
-          got="$(docker run --rm --platform "linux/${{ matrix.goarch }}" ubuntu:26.04 uname -m)"
-          echo "platform linux/${{ matrix.goarch }} reports $got"
-          test "$got" = "$want"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
         with:
-          # Host docker builder honors kernel binfmt for linux/arm64.
           driver: docker
 
       - name: Setup Node
@@ -127,8 +109,8 @@ jobs:
           blood build bingress.main --release --opt 3 -o "./pertisk-ingress-linux-${{ matrix.goarch }}"
           chmod +x "./${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}" "./pertisk-ingress-linux-${{ matrix.goarch }}"
 
-      - name: Build proxy + ingress binaries (Docker)
-        if: steps.native_deps.outputs.ok != 'true' || matrix.goarch != steps.native_plat.outputs.arch
+      - name: Build proxy + ingress binaries (Docker, native arch)
+        if: steps.native_deps.outputs.ok != 'true' && matrix.goarch == steps.native_plat.outputs.arch
         run: |
           set -euo pipefail
           PLATFORM="linux/${{ matrix.goarch }}"
@@ -139,6 +121,27 @@ jobs:
             -f docker/Dockerfile.release \
             --build-arg BLOOD_VERSION=${{ env.BLOOD_VERSION }} \
             --build-arg BLOOD_OPT=3 \
+            --build-arg BLOOD_CPU=${{ matrix.goarch == 'amd64' && 'generic' || '' }} \
+            --target artifacts \
+            -o "type=local,dest=$OUT" \
+            .
+          cp "$OUT/pertisk-bproxy" "./${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}"
+          cp "$OUT/pertisk-ingress" "./pertisk-ingress-linux-${{ matrix.goarch }}"
+          chmod +x "./${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}" "./pertisk-ingress-linux-${{ matrix.goarch }}"
+
+      - name: Build proxy + ingress binaries (Docker, cross arch)
+        if: matrix.goarch != steps.native_plat.outputs.arch
+        run: |
+          set -euo pipefail
+          OUT="release/linux-${{ matrix.goarch }}"
+          mkdir -p "$OUT"
+          docker buildx build \
+            --platform "linux/${{ steps.native_plat.outputs.arch }}" \
+            -f docker/Dockerfile.cross \
+            --build-arg BLOOD_VERSION=${{ env.BLOOD_VERSION }} \
+            --build-arg BLOOD_OPT=3 \
+            --build-arg TARGETARCH=${{ matrix.goarch }} \
+            --build-arg BLOOD_CPU=${{ matrix.goarch == 'amd64' && 'generic' || '' }} \
             --target artifacts \
             -o "type=local,dest=$OUT" \
             .

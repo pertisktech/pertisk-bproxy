@@ -38,12 +38,12 @@ build_rpm() {
     echo "rpmbuild unavailable and docker missing" >&2
     exit 1
   fi
-  docker run --rm --platform "linux/${deb_arch}" \
+  docker run --rm \
     -v "$ROOT:/src" -w /src \
     almalinux:10 bash -lc "
       set -euo pipefail
       dnf install -y rpm-build >/tmp/dnf.log
-      BIN_SRC='$BIN_SRC' VERSION='$VERSION' ./scripts/build-rpm.sh
+      BIN_SRC='$BIN_SRC' VERSION='$VERSION' RPM_TARGET='${rpm_arch}' ./scripts/build-rpm.sh
     "
 }
 

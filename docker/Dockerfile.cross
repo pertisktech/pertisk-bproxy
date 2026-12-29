@@ -1,0 +1,65 @@
+# Cross-build Blood proxy + ingress for TARGETARCH on a native BUILDPLATFORM host.
+# The container never executes TARGETARCH binaries, so QEMU/binfmt is unused.
+#
+#   docker buildx build --platform linux/arm64 \
+#     -f docker/Dockerfile.cross --build-arg TARGETARCH=amd64 \
+#     --target artifacts -o type=local,dest=release/linux-amd64 .
+
+ARG UBUNTU_IMAGE=ubuntu:26.04
+ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_OPT=3
+ARG BLOOD_CPU=
+ARG NGTCP2_VERSION=1.27.1
+ARG TARGETARCH
+
+FROM --platform=$BUILDPLATFORM ${UBUNTU_IMAGE} AS cross
+ARG BLOOD_VERSION
+ARG BLOOD_OPT
+ARG BLOOD_CPU
+ARG NGTCP2_VERSION
+ARG TARGETARCH
+ARG TARGETPLATFORM
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates clang cmake curl git lld pkg-config python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY docker/install-blood.sh /usr/local/sbin/install-blood.sh
+RUN chmod +x /usr/local/sbin/install-blood.sh \
+    && BLOOD_VERSION="$BLOOD_VERSION" /usr/local/sbin/install-blood.sh
+COPY scripts/install-h3-libs-cross.sh /usr/local/sbin/install-h3-libs-cross.sh
+RUN set -eux; \
+    arch="${TARGETARCH}"; \
+    if [ -z "$arch" ]; then arch="${TARGETPLATFORM#linux/}"; fi; \
+    case "$arch" in \
+      amd64) dpkg --add-architecture amd64; pkgs="gcc-x86-64-linux-gnu g++-x86-64-linux-gnu libc6-dev-amd64-cross libssl-dev:amd64" ;; \
+      arm64) dpkg --add-architecture arm64; pkgs="gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross libssl-dev:arm64" ;; \
+      *) echo "unsupported TARGETARCH: $arch" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends $pkgs; \
+    rm -rf /var/lib/apt/lists/*; \
+    chmod +x /usr/local/sbin/install-h3-libs-cross.sh; \
+    TARGETARCH="$arch" NGTCP2_VERSION="$NGTCP2_VERSION" /usr/local/sbin/install-h3-libs-cross.sh
+WORKDIR /src
+COPY workspace.blood package.lock ./
+COPY apps ./apps
+COPY pkg ./pkg
+ENV PATH="/usr/local/bin:/opt/blood/bin:${PATH}"
+ENV PKG_CONFIG_PATH="/usr/local/lib/pkgconfig"
+ENV LD_LIBRARY_PATH="/usr/local/lib"
+RUN set -eux; \
+    arch="${TARGETARCH}"; \
+    if [ -z "$arch" ]; then arch="${TARGETPLATFORM#linux/}"; fi; \
+    case "$arch" in \
+      amd64) triple=x86_64-unknown-linux-gnu ;; \
+      arm64) triple=aarch64-unknown-linux-gnu ;; \
+      *) echo "unsupported TARGETARCH: $arch" >&2; exit 1 ;; \
+    esac; \
+    if [ -n "${BLOOD_CPU}" ]; then export BLOOD_CPU; fi; \
+    mkdir -p /out; \
+    blood build bproxy.main --release --opt "${BLOOD_OPT}" --target "$triple" -o /out/pertisk-bproxy; \
+    blood build bingress.main --release --opt "${BLOOD_OPT}" --target "$triple" -o /out/pertisk-ingress; \
+    chmod 0755 /out/pertisk-bproxy /out/pertisk-ingress
+
+FROM scratch AS artifacts
+COPY --from=cross /out/ /
