@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Cross-build ngtcp2 for TARGETARCH (amd64|arm64) into PREFIX (default /usr/local).
 # Run inside a native-arch Ubuntu container with the matching GNU cross compiler
 # and libssl-dev:$TARGETARCH already installed.

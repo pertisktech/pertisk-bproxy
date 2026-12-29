@@ -58,7 +58,7 @@ install_h3() {
     return 0
   fi
   chmod +x "$ROOT/scripts/install-h3-libs.sh"
-  "$ROOT/scripts/install-h3-libs.sh"
+  bash "$ROOT/scripts/install-h3-libs.sh"
 }
 
 if [ "${CI_SKIP_NATIVE_DEPS:-0}" = "1" ]; then

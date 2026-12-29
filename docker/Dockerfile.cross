@@ -39,7 +39,7 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends $pkgs; \
     rm -rf /var/lib/apt/lists/*; \
     chmod +x /usr/local/sbin/install-h3-libs-cross.sh; \
-    TARGETARCH="$arch" NGTCP2_VERSION="$NGTCP2_VERSION" /usr/local/sbin/install-h3-libs-cross.sh
+    TARGETARCH="$arch" NGTCP2_VERSION="$NGTCP2_VERSION" bash /usr/local/sbin/install-h3-libs-cross.sh
 WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY apps ./apps

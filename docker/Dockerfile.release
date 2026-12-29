@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY scripts/install-h3-libs.sh /usr/local/sbin/install-h3-libs.sh
 RUN chmod +x /usr/local/sbin/install-h3-libs.sh \
-    && NGTCP2_VERSION="$NGTCP2_VERSION" /usr/local/sbin/install-h3-libs.sh
+    && NGTCP2_VERSION="$NGTCP2_VERSION" bash /usr/local/sbin/install-h3-libs.sh
 
 FROM ${UBUNTU_IMAGE} AS builder
 ARG BLOOD_VERSION

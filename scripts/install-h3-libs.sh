@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Build ngtcp2 with the OpenSSL crypto backend into PREFIX (default /usr/local).
 # Blood HTTP/3 needs ngtcp2 1.23+ and OpenSSL 3.5+. Distro packages are often older.
 set -euo pipefail
