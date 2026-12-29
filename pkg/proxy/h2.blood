@@ -62,6 +62,14 @@ pub fn plan_front(
     https: bool,
     h2: bool,
 ) -> FrontPlan needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if !looks_unmatched_front(path) && is_health_probe(method, path) {
+        if h2 {
+            count_h2_probe(routes, host, health_bytes(method, path))
+        } else {
+            count_h1_probe(routes, health_bytes(method, path))
+        }
+        return .Reply { reply: health_front_reply(path, method) }
+    }
     let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
     begin_obs_front(routes, request_id, method, host, path, client, body.len(), https, h2)
     let omni: bool = Shared.with_mutex(routes) { mut live => live.omni_grpc }
@@ -99,6 +107,26 @@ pub fn plan_front(
 /// Finish observation for an HTTPS stream after the origin or client closes.
 pub fn finish_front_stream(routes: Shared<Mutex<LiveState>>, request_id: u64, status: u16, bytes_out: u64) needs { std.sys.Clock, std.sys.Stdio } {
     finish_h3_stream(routes, request_id, status, bytes_out)
+}
+
+/// Canned probe reply used by the Pingora-style HTTPS health short-circuit.
+pub fn health_front_reply(path: str, method: http.Method) -> FrontReply {
+    let json: bool = is_json_health_path(path)
+    let ctype: str = if json { "application/json" } else { "text/plain" }
+    let body: Vec<u8> = if method == http.Method.Head {
+        []
+    } else if json {
+        std.bytes.of_str("{\"status\":\"ok\"}")
+    } else {
+        std.bytes.of_str("ok")
+    }
+    FrontReply {
+        status: 200,
+        content_type: ctype,
+        headers: [],
+        body,
+        trailers: [],
+    }
 }
 
 /// Convert a buffered HTTP response into a front reply.

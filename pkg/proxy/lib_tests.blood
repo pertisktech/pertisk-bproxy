@@ -37,6 +37,17 @@ test "json and plain health bodies" {
     }
 }
 
+test "front health reply matches probe bodies" {
+    let json: FrontReply = health_front_reply("/api/health", http.Method.Get)
+    assert json.status == 200
+    assert json.content_type == "application/json"
+    assert json.body.len() == 15
+    assert health_bytes(http.Method.Get, "/api/health") == 15
+    let head: FrontReply = health_front_reply("/api/health", http.Method.Head)
+    assert head.body.len() == 0
+    assert health_bytes(http.Method.Head, "/api/health") == 0
+}
+
 test "in-process log ring json uses admin fields" {
     let live: LiveState = LiveState { table: bp.router.RouteTable {}, path: "routes.yaml" }
     live.logs.push(bp.metrics.LogEntry {

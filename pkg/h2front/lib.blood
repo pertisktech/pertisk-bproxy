@@ -216,6 +216,11 @@ priv fn reply_h2(
     let target: str = find_h2(headers, ":path") ?? "/"
     let (path, query) = bp.proxy.split_target(target)
     let host: str = find_h2(headers, ":authority") ?? find_h2(headers, "host") ?? ""
+    if bp.proxy.is_health_probe(method, path) {
+        send_h2_reply(mut peer, stream, method, bp.proxy.health_front_reply(path, method))
+        bp.proxy.count_h2_probe(routes, host, bp.proxy.health_bytes(method, path))
+        return
+    }
     let bag: bp.proxy.HeaderBag = bag_from_h2(method_name, headers)
     let client: str = client_from_bag(bag)
     match bp.proxy.plan_front(routes, default_deny, method, host, path, query, bag, body, trailers, client, true, true) {

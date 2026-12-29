@@ -42,6 +42,17 @@ pub fn serve_h1_tls(
             continue
         }
         let body: Vec<u8> = slice_h1(buf.view_of(), head_end + 4, req.body_len)
+        if bp.proxy.is_health_probe(req.method, req.path) {
+            write_reply_h1(mut live, req.method, bp.proxy.health_front_reply(req.path, req.method), !req.keep_alive) catch {
+                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+                    running = false
+                },
+            }
+            bp.proxy.count_h1_probe(routes, bp.proxy.health_bytes(req.method, req.path))
+            drop_prefix(mut buf, head_end + 4 + req.body_len)
+            if !req.keep_alive { running = false }
+            continue
+        }
         match bp.proxy.plan_front(routes, default_deny, req.method, req.host, req.path, req.query, req.bag, body, [], client_from_h1(req.bag), true, false) {
             .Reply { reply } => {
                 write_reply_h1(mut live, req.method, move reply, !req.keep_alive) catch {

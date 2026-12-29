@@ -46,6 +46,12 @@ pub fn health_response(path: str, method: http.Method) -> http.Response {
     http.Response.text(200, "ok")
 }
 
+/// Bytes a probe writes for GET; HEAD writes none.
+pub fn health_bytes(method: http.Method, path: str) -> u64 {
+    if method == http.Method.Head { return 0 }
+    if is_json_health_path(path) { 15 } else { 2 }
+}
+
 /// Prometheus scrape response.
 pub fn metrics_response(c: bp.metrics.Counters) -> http.Response {
     metrics_response_sites(c, Map.new(), Map.new())
