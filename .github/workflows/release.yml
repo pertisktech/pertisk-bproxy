@@ -65,12 +65,28 @@ jobs:
               ;;
           esac
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
       - name: Set up QEMU for multi-arch builds
         if: matrix.goarch != steps.native_plat.outputs.arch
         uses: docker/setup-qemu-action@v3
+
+      - name: Register binfmt and verify target platform
+        if: matrix.goarch != steps.native_plat.outputs.arch
+        run: |
+          set -euo pipefail
+          docker run --privileged --rm tonistiigi/binfmt --install "${{ matrix.goarch }}"
+          want=x86_64
+          if [ "${{ matrix.goarch }}" = "arm64" ]; then
+            want=aarch64
+          fi
+          got="$(docker run --rm --platform "linux/${{ matrix.goarch }}" ubuntu:26.04 uname -m)"
+          echo "platform linux/${{ matrix.goarch }} reports $got"
+          test "$got" = "$want"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          # Host docker builder honors kernel binfmt for linux/arm64.
+          driver: docker
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -118,10 +134,6 @@ jobs:
           PLATFORM="linux/${{ matrix.goarch }}"
           OUT="release/linux-${{ matrix.goarch }}"
           mkdir -p "$OUT"
-          if [ "${{ matrix.goarch }}" != "${{ steps.native_plat.outputs.arch }}" ]; then
-            echo "Cross-building $PLATFORM on linux/${{ steps.native_plat.outputs.arch }}; registering binfmt"
-            docker run --privileged --rm tonistiigi/binfmt --install "${{ matrix.goarch }}"
-          fi
           docker buildx build \
             --platform "$PLATFORM" \
             -f docker/Dockerfile.release \
