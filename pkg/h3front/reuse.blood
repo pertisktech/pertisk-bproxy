@@ -1,6 +1,7 @@
 /// UDP `SO_REUSEPORT` switch used before extra HTTP/3 shards bind.
 ///
 /// The C override of `bind()` lives in `reuse_bind.c`. TCP sockets stay exclusive.
+/// Linux UDP binds also request GRO and busy-poll so QUIC wakeups stay short.
 namespace bp.h3front
 
 pub shareable extern service Reuse {

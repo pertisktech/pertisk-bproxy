@@ -64,14 +64,20 @@ pub fn serve_once(
     let clients: Map<u64, str> = Map.new()
     let pumps: Map<u64, LivePump> = Map.new()
     let running: bool = true
+    let ticks: u64 = 0
     while running {
-        let snap: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.stop, live.tls_generation) }
-        if snap.0 || snap.1 != seen_generation {
-            running = false
-            continue
+        if ticks == 0 {
+            let snap: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.stop, live.tls_generation) }
+            if snap.0 || snap.1 != seen_generation {
+                running = false
+                continue
+            }
         }
+        ticks = if ticks >= 63 { 0 } else { ticks + 1 }
         match (try bound.drive_once(20)) {
-            .Err(http.h3.Error.Timeout) => {},
+            .Err(http.h3.Error.Timeout) => {
+                ticks = 0
+            },
             .Err(err) => {
                 std.sys.Stdio.eprintln("h3 drive: $err")
             },
@@ -162,6 +168,11 @@ priv fn reply_request(
     headers: Vec<http.h3.Header>,
     move body: std.bytes.Bytes,
 ) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    if h3_health_hit(headers) is .Some(hit) {
+        send_h3_health(mut server, conn_id, stream_id, hit.0, hit.1)
+        bp.proxy.count_h3_probe(routes, hit.2, hit.3)
+        return
+    }
     let method_name: str = http.h3.find_header(headers, ":method") ?? "GET"
     let .Some(method) = bp.proxy.parse_method(method_name) else {
         send_simple(mut server, conn_id, stream_id, 501, "unsupported method")
@@ -170,11 +181,6 @@ priv fn reply_request(
     let target: str = http.h3.find_header(headers, ":path") ?? "/"
     let (path, query) = bp.proxy.split_target(target)
     let host: str = http.h3.find_header(headers, ":authority") ?? http.h3.find_header(headers, "host") ?? ""
-    if query.is_empty() && bp.proxy.is_health_probe(method, path) {
-        send_h3_health(mut server, conn_id, stream_id, method, path)
-        bp.proxy.count_h3_probe(routes, host, health_bytes(method, path))
-        return
-    }
     let bag: bp.proxy.HeaderBag = bag_from_h3(method_name, headers)
     let peer: str = clients.lookup(conn_id) ?? "-"
     let client: str = client_from(bag, peer)
@@ -198,6 +204,29 @@ priv fn send_http_response(mut server: http.h3.Server, conn_id: u64, stream_id: 
     }
 }
 
+priv fn h3_health_hit(headers: Vec<http.h3.Header>) -> Option<(http.Method, str, str, u64)> {
+    let method_raw: str = ""
+    let path: str = ""
+    let host: str = ""
+    for header in headers {
+        if header.name == ":method" {
+            method_raw = header.value.clone()
+        } else if header.name == ":path" {
+            path = header.value.clone()
+        } else if header.name == ":authority" {
+            host = header.value.clone()
+        } else if host.is_empty() && header.name == "host" {
+            host = header.value.clone()
+        }
+    }
+    if path.contains("?") { return .None }
+    let method_name: str = if method_raw.is_empty() { "GET" } else { method_raw }
+    let .Some(method) = bp.proxy.parse_method(method_name) else { return .None }
+    let probe_path: str = if path.is_empty() { "/" } else { path }
+    if !bp.proxy.is_health_probe(method, probe_path) { return .None }
+    .Some((method, probe_path.clone(), host, bp.proxy.health_bytes(method, probe_path)))
+}
+
 priv fn send_h3_health(mut server: http.h3.Server, conn_id: u64, stream_id: quic.StreamId, method: http.Method, path: str) needs { quic.Native, std.sys.Stdio } {
     let json: bool = bp.proxy.is_json_health_path(path)
     let ctype: str = if json { "application/json" } else { "text/plain" }
@@ -211,11 +240,6 @@ priv fn send_h3_health(mut server: http.h3.Server, conn_id: u64, stream_id: quic
     server.send_response_bytes(conn_id, stream_id, 200, [http.h3.Header.new("content-type", ctype)], body.view_of()) catch {
         err => std.sys.Stdio.eprintln("h3 health send: $err"),
     }
-}
-
-priv fn health_bytes(method: http.Method, path: str) -> u64 {
-    if method == http.Method.Head { return 0 }
-    if bp.proxy.is_json_health_path(path) { 15 } else { 2 }
 }
 
 priv fn send_simple(mut server: http.h3.Server, conn_id: u64, stream_id: quic.StreamId, status: u16, body: str) needs { quic.Native, std.sys.Stdio } {

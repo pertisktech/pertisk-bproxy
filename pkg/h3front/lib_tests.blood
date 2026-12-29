@@ -30,6 +30,24 @@ test "h3 health probe matches k6 path" {
         .Text(body) => assert body == "{\"status\":\"ok\"}",
         .Empty | .SizedEmpty(_) | .Bytes(_) => assert false,
     }
+    let hit: Option<(http.Method, str, str, u64)> = h3_health_hit([
+        http.h3.Header.new(":method", "GET"),
+        http.h3.Header.new(":path", "/api/health"),
+        http.h3.Header.new(":authority", "admin.blood.pertisk.com"),
+    ])
+    let .Some(probe) = hit else {
+        assert false
+        return
+    }
+    assert probe.0 is http.Method.Get
+    assert probe.1 == "/api/health"
+    assert probe.2 == "admin.blood.pertisk.com"
+    assert probe.3 == 15
+    assert h3_health_hit([
+        http.h3.Header.new(":method", "GET"),
+        http.h3.Header.new(":path", "/api/health?x=1"),
+        http.h3.Header.new(":authority", "admin.blood.pertisk.com"),
+    ]) is .None
 }
 
 test "splits h3 path and query" {
