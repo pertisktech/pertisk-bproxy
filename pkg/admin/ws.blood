@@ -31,14 +31,18 @@ pub fn run_admin_ws(
                 running = false
                 continue
             }
-            match jobs.recv_timeout(200_000_000) {
+            let got: Result<AdminWsJob, std.sync.RecvTimeoutError> = jobs.recv_timeout(200_000_000)
+            match move got {
                 .Ok(job) => {
                     let raw: i32 = job.client_raw
-                    let leftover: Shared<Mutex<Vec<u8>>> = Shared.new_mutex(move job.leftover)
+                    if raw >= 0 {
+                        Shared.with_mutex(live) { mut hub =>
+                            hub.ws_left.insert(raw.to_u64(), clone_u8s(job.leftover))
+                        }
+                    }
                     kids.push_linear(fork {
-                        serve_admin_ws(raw, leftover.share(), routes.share(), state.cloned(), live.share(), halt.share())
+                        serve_admin_ws(raw, routes.share(), state.cloned(), live.share(), halt.share())
                     })
-                    Shared.release_mutex(move leftover)
                 },
                 .Err(std.sync.RecvTimeoutError.Timeout) => {},
                 .Err(std.sync.RecvTimeoutError.Closed) => { running = false },
@@ -67,7 +71,8 @@ pub fn run_admin_ws(
     0
 }
 
-priv fn reap_ws_kids(mut kids: Vec<std.tasks.Task<u8, std.tasks.NoError>>) needs { std.tasks.Tasks } {
+priv fn reap_ws_kids(move kids_in: Vec<std.tasks.Task<u8, std.tasks.NoError>>) -> Vec<std.tasks.Task<u8, std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let kids: Vec<std.tasks.Task<u8, std.tasks.NoError>> = move kids_in
     let keep: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
     while kids.len() > 0 {
         let kid: std.tasks.Task<u8, std.tasks.NoError> = kids.pop_linear() catch {
@@ -82,31 +87,28 @@ priv fn reap_ws_kids(mut kids: Vec<std.tasks.Task<u8, std.tasks.NoError>>) needs
             keep.push_linear(move kid)
         }
     }
-    while keep.len() > 0 {
-        let kid: std.tasks.Task<u8, std.tasks.NoError> = keep.pop_linear() catch {
-            std.NotFound { .. } => break,
-        }
-        kids.push_linear(move kid)
-    }
-    Vec.drain_with(move keep) { move kid =>
+    Vec.drain_with(move kids) { move kid =>
         match std.tasks.Task.join(move kid) {
             .Ok(_) => {},
             .Err(_) => {},
         }
     }
+    keep
 }
 
 priv fn serve_admin_ws(
     client_raw: i32,
-    move leftover_share: Shared<Mutex<Vec<u8>>>,
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     state: State,
     move live: Shared<Mutex<LiveHub>>,
     move halt: Shared<Mutex<bool>>,
 ) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
     Shared.with_mutex(live) { mut hub => hub.ws += 1 }
-    let leftover: Vec<u8> = Shared.with_mutex(leftover_share) { mut buf => clone_u8s(buf) }
-    Shared.release_mutex(move leftover_share)
+    let leftover: Vec<u8> = if client_raw >= 0 {
+        Shared.with_mutex(live) { mut hub => hub.ws_left.remove(client_raw.to_u64()) ?? [] }
+    } else {
+        []
+    }
     if client_raw < 0 {
         drop_admin_ws(live)
         Shared.release_mutex(move routes)

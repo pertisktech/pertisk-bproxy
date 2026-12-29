@@ -671,10 +671,11 @@ priv fn serve_management(
         let ws_worker = fork {
             bp.admin.run_admin_ws(ws_jobs, routes.share(), state.cloned(), live.share(), ws_halt.share())
         }
+        let live_jobs: std.sync.Sink<bp.admin.AdminWsJob> = ws_sink.share()
         try {
             provide {
                 bp.admin.Front(routes.share(), state.cloned()),
-                bp.admin.LiveFront(routes.share(), state.cloned(), live.share(), ws_sink.share()),
+                bp.admin.LiveFront(routes.share(), state.cloned(), live.share(), live_jobs),
                 bp.admin.LiveTicker(routes.share(), state, live.share()),
                 http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([112u8, 101u8, 114u8, 116u8, 105u8, 115u8, 107u8, 45u8, 98u8, 112u8, 114u8, 111u8, 120u8, 121u8, 45u8, 108u8]), http.SseHubConfig {}),
                 http.WorkerLane.None,
@@ -692,6 +693,7 @@ priv fn serve_management(
                 served = 1
             },
         }
+        std.sync.Sink.release(move live_jobs)
         Shared.with_mutex(ws_halt) { mut stopped => stopped = true }
         std.sync.Channel.close(ws_jobs)
         match std.tasks.Task.join(move ws_worker) {

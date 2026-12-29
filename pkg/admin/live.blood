@@ -8,6 +8,7 @@ priv const LIVE_TOPIC: str = "admin-live"
 pub struct LiveHub {
     pub conns: Map<u64, LiveConn> = Map.new(),
     pub ws: u64 = 0,
+    pub ws_left: Map<u64, Vec<u8>> = Map.new(),
 }
 
 /// One live SSE subscriber and the channels it asked for.
