@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# Restore runner ownership of the self-hosted workspace and drop leftover
-# root-owned trees such as .rpmbuild from a previous Docker package job.
+# Restore runner ownership of the self-hosted workspace.
+# Safe to run before checkout: do not depend on repo files being present.
 set -euo pipefail
 
 ROOT="${GITHUB_WORKSPACE:-$(pwd)}"
+mkdir -p "$ROOT"
 cd "$ROOT"
 
 uid="$(id -u)"
 gid="$(id -g)"
 
 needs_reclaim() {
-  if [ -e .rpmbuild ] && { [ ! -w .rpmbuild ] || [ ! -O .rpmbuild ]; }; then
-    return 0
-  fi
-  if [ -e .rpmbuild/BUILD ] && { [ ! -w .rpmbuild/BUILD ] || [ ! -O .rpmbuild/BUILD ]; }; then
+  if [ -e .rpmbuild ]; then
     return 0
   fi
   find . -xdev ! -user "$uid" -print -quit 2>/dev/null | grep -q .
@@ -39,7 +37,3 @@ if needs_reclaim; then
 fi
 
 rm -rf .rpmbuild
-if [ -d .git ]; then
-  git clean -ffdx
-  git reset --hard HEAD
-fi
