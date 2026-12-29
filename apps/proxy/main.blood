@@ -173,6 +173,7 @@ fn maybe_auto_ssl(db_path: str, move routes: Shared<Mutex<bp.proxy.LiveState>>) 
         Shared.release_mutex(move routes)
         return
     }
+    std.sys.Stdio.eprintln("Auto-SSL pass starting stage=$stage kick=$kick")
     bp.acme.auto_ssl_pass(db_path, routes.share())
     Shared.with_mutex(routes) { mut live =>
         live.acme_stage = if stage < 2 { stage + 1 } else { 2 }
@@ -377,7 +378,7 @@ priv fn serve_http_exchange(
     auto_https: bool,
     https: u16,
     drain: u64,
-) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, http.PipeLane } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, http.PipeLane } {
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("http nonblocking failed on $path: $kind")
@@ -803,7 +804,7 @@ priv fn serve_https_reload(
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client } {
     let http_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
@@ -826,7 +827,8 @@ priv fn serve_https_reload(
             code
         }
         let running: bool = true
-        let logged_load: bool = false
+        let last_tls_error: str = ""
+        let last_tls_log_ms: u64 = 0
         while running {
             if (Shared.with_mutex(routes) { mut live => live.stop }) {
                 running = false
@@ -835,9 +837,11 @@ priv fn serve_https_reload(
             maybe_auto_ssl(db_path, routes.share())
             match (try load_https(entries, cert_path, key_path, db_path)) {
                 .Err(bp.tlsfront.LoadError { message }) => {
-                    if !logged_load && !db_pems(db_path).is_empty() {
-                        std.sys.Stdio.eprintln("tls: $message")
-                        logged_load = true
+                    let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+                    if message != last_tls_error || now_ms < last_tls_log_ms || now_ms - last_tls_log_ms >= 30_000 {
+                        std.sys.Stdio.eprintln("tls: waiting for certificate ($message)")
+                        last_tls_error = message.clone()
+                        last_tls_log_ms = now_ms
                     }
                     std.sys.Clock.sleep(std.time.seconds(1))
                 },
@@ -875,20 +879,111 @@ priv fn serve_https_once(
     https: u16,
     drain: u64,
     move tls_server: tls.TlsServer,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.PipeLane } {
     let https_listen: str = listen_https_addr()
-    let _https_port: u16 = https
-    let _drain_ms: u64 = drain
-    let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
-    let served: u8 = provide {
-        http.Client.Reactor(acme_client()),
-        http.DnsLookup,
-    } {
-        bp.h2front.serve_once(routes.share(), https_listen, move tls_server, deny, seen)
+    let https_fd: std.os.Fd = bind_listen(https_listen) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("https bind failed on $path: $kind")
+            tls.TlsServer.close(move tls_server)
+            Shared.release_mutex(move routes)
+            std.sync.Sink.release(move sink)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            return 0
+        },
     }
+    std.sys.Net.set_nonblocking(https_fd, true) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("https nonblocking failed on $path: $kind")
+            std.sys.Net.close_quiet(move https_fd)
+            tls.TlsServer.close(move tls_server)
+            Shared.release_mutex(move routes)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let https_bind_port: u16 = std.sys.Net.local_port(https_fd) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("https local port failed on $path: $kind")
+            std.sys.Net.close_quiet(move https_fd)
+            tls.TlsServer.close(move tls_server)
+            Shared.release_mutex(move routes)
+            std.sync.Sink.release(move sink)
+            return 1
+        },
+    }
+    let (bound, handle) = http.BoundServer.from_listener(
+        move https_fd,
+        http.BoundAddr.Tcp { addr: 0, port: https_bind_port },
+        server_config(https_bind_port, drain),
+    )
+    std.sys.Stdio.write_out("listening tls on $https_listen alpn=http/1.1 tls=1.3\n") catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("tls listen log failed on $path: $kind"),
+    }
+    let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
+    let watch_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let watch_handle: http.ServerHandle = handle.share()
+    let https_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let https_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
+    let https_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
+    let served: u8 = 0
+    scope {
+        let watcher = fork {
+            watch_https_generation(watch_routes.share(), watch_handle.share(), seen)
+        }
+        try {
+            provide {
+                bp.proxy.Engine(move https_routes, https_sink, deny, false, https, true),
+                bp.proxy.Reloader(move https_reload),
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.Live(pipe_config()),
+                http.DnsLookup,
+            } {
+                http.BoundServer.run_tls(move bound, move tls_server)?
+            }
+        } catch {
+            std.sys.IoError { path: io_path, kind } => {
+                std.sys.Stdio.eprintln("https io error on $io_path: $kind")
+                served = 1
+            },
+            http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                log_route_conflict()
+                served = 1
+            },
+        }
+        http.ServerHandle.shutdown(handle)
+        match std.tasks.Task.join(move watcher) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        http.ServerHandle.release(move handle)
+        http.ServerHandle.release(move watch_handle)
+        std.sync.Sink.release(move https_sink)
+    }
+    Shared.release_mutex(move watch_routes)
     Shared.release_mutex(move routes)
     std.sync.Sink.release(move sink)
     served
+}
+
+priv fn watch_https_generation(move routes: Shared<Mutex<bp.proxy.LiveState>>, move handle: http.ServerHandle, seen: u64) -> u8 needs { std.sys.Clock } {
+    let running: bool = true
+    while running {
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+        let snap: (bool, u64, u64, u64, u64, u64, u64) = Shared.with_mutex(routes) { mut live =>
+            (live.stop, live.tls_generation, live.acme_stage, live.acme_boot_ms, live.acme_last_ms, live.acme_kick, live.acme_seen_kick)
+        }
+        if snap.0 || snap.1 != seen || acme_due(snap.2, snap.3, snap.4, snap.5, snap.6, now_ms) {
+            http.ServerHandle.shutdown(handle)
+            Shared.release_mutex(move routes)
+            http.ServerHandle.release(move handle)
+            return 0
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    Shared.release_mutex(move routes)
+    http.ServerHandle.release(move handle)
+    0
 }
 
 pub fn main() -> u8 {

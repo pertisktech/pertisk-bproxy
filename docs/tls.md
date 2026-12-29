@@ -10,7 +10,7 @@ HTTPS binds `LISTEN_HTTPS` (default `0.0.0.0:443`) when a readable identity exis
 - `TLS_CERT_PATH` + `TLS_KEY_PATH`
 - PEM rows in the certificates table (uploaded or ACME)
 
-`tls:` `source.type: acme` waits on HTTP and binds HTTPS after Auto-SSL writes the first cert. The HTTPS loop reloads identities when `tls_generation` changes, so a new cert is served without a process restart. Ingress always-on SNI bind is T16.
+`tls:` `source.type: acme` waits on HTTP and binds HTTPS after Auto-SSL writes the first cert. The HTTPS loop reloads identities when `tls_generation` changes, so a new cert is served without a process restart. While no identity is loaded, stderr repeats `tls: waiting for certificate (...)`. Auto-SSL writes sweep, skip, obtain, and failure lines, including `certificate was not generated` when a pass cannot issue. Ingress always-on SNI bind is T16.
 
 HTTP keeps listening on `LISTEN_HTTP`. HTTP-01 answers `GET /.well-known/acme-challenge/{token}` on that listener. The HTTPS reactor reuses the T03 reverse-proxy engine and sets `X-Forwarded-Proto: https`.
 

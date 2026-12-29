@@ -4,23 +4,25 @@ namespace bp.acme
 pub fn auto_ssl_pass(db_path: str, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let json: str = Shared.with_mutex(routes) { mut live => live_config(live) }
     if json.trim().is_empty() {
+        std.sys.Stdio.eprintln("Auto-SSL: no live config; certificate was not generated")
         Shared.release_mutex(move routes)
         return
     }
     let doc: bp.config.Document = bp.config.load_from_str(json) catch {
         bp.config.LoadError { message } => {
-            std.sys.Stdio.eprintln("Auto-SSL: config skipped: $message")
+            std.sys.Stdio.eprintln("Auto-SSL: config skipped: $message; certificate was not generated")
             Shared.release_mutex(move routes)
             return
         },
     }
     if !bp.config.has_acme_entries(doc.tls) {
+        std.sys.Stdio.eprintln("Auto-SSL: no ACME TLS entries; certificate was not generated")
         Shared.release_mutex(move routes)
         return
     }
     let store: bp.store.Store = bp.store.Store.open(db_path) catch {
         bp.store.Error { message } => {
-            std.sys.Stdio.eprintln("Auto-SSL: store open failed: $message")
+            std.sys.Stdio.eprintln("Auto-SSL: store open failed: $message; certificate was not generated")
             Shared.release_mutex(move routes)
             return
         },
@@ -42,7 +44,7 @@ priv fn live_config(live: bp.proxy.LiveState) -> str needs { std.sys.Fs } {
 priv fn sweep(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let rows: Vec<bp.store.CertificateRow> = store.list_certificates() catch {
         bp.store.Error { message } => {
-            std.sys.Stdio.eprintln("Auto-SSL: list certificates failed: $message")
+            std.sys.Stdio.eprintln("Auto-SSL: list certificates failed: $message; certificate was not generated")
             Shared.release_mutex(move routes)
             return
         },
@@ -60,8 +62,16 @@ priv fn sweep(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, 
         }
     }
     let fresh: Vec<bp.store.CertificateRow> = store.list_certificates() catch {
-        bp.store.Error { .. } => [],
+        bp.store.Error { message } => {
+            std.sys.Stdio.eprintln("Auto-SSL: re-list certificates failed: $message")
+            []
+        },
     }
+    let acme_n: u64 = 0
+    for entry in doc.tls {
+        if bp.config.is_acme_entry(entry) { acme_n += 1 }
+    }
+    std.sys.Stdio.eprintln("Auto-SSL sweep: ${doc.tls.len()} TLS config(s) ($acme_n ACME), ${fresh.len()} cert(s) in DB")
     for entry in doc.tls {
         if !bp.config.is_acme_entry(entry) { continue }
         obtain_entry(mut store, db_path, doc, entry, clone_certs(fresh), routes.share())
@@ -72,17 +82,19 @@ priv fn sweep(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, 
 priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, entry: bp.config.TlsEntry, rows: Vec<bp.store.CertificateRow>, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let hosts: Vec<str> = trim_hosts(entry.hosts)
     if hosts.is_empty() {
+        std.sys.Stdio.eprintln("Auto-SSL: TLS entry has no hosts; certificate was not generated")
         Shared.release_mutex(move routes)
         return
     }
     drop_uploaded(mut store, rows, hosts, routes)
     let order: Vec<str> = order_hosts(hosts, entry.challenge)
     if order.is_empty() {
-        std.sys.Stdio.eprintln("Auto-SSL: no eligible domains for ${entry.challenge}")
+        std.sys.Stdio.eprintln("Auto-SSL: no eligible domains for ${entry.challenge}; certificate was not generated")
         Shared.release_mutex(move routes)
         return
     }
     if valid_acme(rows, order) {
+        std.sys.Stdio.eprintln("Auto-SSL: valid certificate already present for ${join_hosts(order)}")
         Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
         Shared.release_mutex(move routes)
         return
@@ -90,21 +102,22 @@ priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Doc
     drop_stale(mut store, rows, order, routes)
     let email: str = entry_email(entry, doc)
     if email.is_empty() {
-        std.sys.Stdio.eprintln("Auto-SSL: ACME email missing for ${join_hosts(order)}")
+        std.sys.Stdio.eprintln("Auto-SSL: ACME email missing for ${join_hosts(order)}; certificate was not generated")
         Shared.release_mutex(move routes)
         return
     }
+    std.sys.Stdio.eprintln("Auto-SSL: obtaining certificate for ${join_hosts(order)} challenge=${entry.challenge}")
     let account_path: str = account_key_path(db_path)
     let account: [u8; 32] = load_account_key(account_path) catch {
         Error { message } => {
-            std.sys.Stdio.eprintln("Auto-SSL: account key: $message")
+            std.sys.Stdio.eprintln("Auto-SSL: account key: $message; certificate was not generated")
             Shared.release_mutex(move routes)
             return
         },
     }
     let cert_key: [u8; 32] = generate_p256() catch {
         JoseError { message } => {
-            std.sys.Stdio.eprintln("Auto-SSL: cert key: $message")
+            std.sys.Stdio.eprintln("Auto-SSL: cert key: $message; certificate was not generated")
             Shared.release_mutex(move routes)
             return
         },
@@ -130,7 +143,7 @@ priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Doc
         { fqdn, value => set_txt_record(kind, creds, fqdn, value) },
     ) catch {
         Error { message } => {
-            std.sys.Stdio.eprintln("Auto-SSL failed for ${join_hosts(order)}: $message")
+            std.sys.Stdio.eprintln("Auto-SSL failed for ${join_hosts(order)}: $message; certificate was not generated")
             Shared.release_mutex(move routes)
             return
         },
@@ -138,7 +151,7 @@ priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Doc
     let expiry: Option<str> = cert_not_after(issued.cert_pem)
     let saved: str = store.add_certificate_expiring(issued.hosts, issued.cert_pem, issued.key_pem, "acme", expiry) catch {
         bp.store.Error { message } => {
-            std.sys.Stdio.eprintln("Auto-SSL: save cert failed: $message")
+            std.sys.Stdio.eprintln("Auto-SSL: save cert failed: $message; certificate was not generated")
             Shared.release_mutex(move routes)
             return
         },
