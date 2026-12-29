@@ -1,6 +1,6 @@
 # Default values for pertisk-ingress.
 # This is a YAML-formatted file. Declare variables to be passed into your templates.
-# Install into namespace pertisk-proxy: helm upgrade --install pertisk-ingress . -n pertisk-proxy --create-namespace
+# Install into namespace pertisk-bproxy: helm upgrade --install pertisk-bproxy-ingress . -n pertisk-bproxy --create-namespace
 
 # -- Number of controller replicas (ignored when autoscaling.enabled; use DaemonSet or multiple replicas + LB for HA)
 replicaCount: 3
@@ -24,8 +24,8 @@ autoscaling:
 
 # -- Controller image (override registry for your environment)
 image:
-  registry: ""
-  repository: pertisk-ingress
+  registry: registry.tools.thaidevops.co
+  repository: pertisk-bproxy/ingress
   tag: "" # defaults to Chart appVersion when empty
   pullPolicy: IfNotPresent # IfNotPresent, Always, Never
 

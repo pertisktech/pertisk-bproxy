@@ -1,0 +1,29 @@
+# Prebaked Ubuntu runtime for Blood release images.
+# Proxy needs OpenSSL 3.5+, CA certs, htpasswd, and ngtcp2 in /usr/local.
+# Ingress uses the same base; unused H3 libs are harmless.
+#
+#   ./build/ci-push-runtime-base.sh
+
+ARG UBUNTU_SRC=ubuntu:26.04
+ARG NGTCP2_VERSION=1.27.1
+FROM ${UBUNTU_SRC} AS h3
+ARG NGTCP2_VERSION
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake pkg-config curl ca-certificates openssl libssl-dev python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/install-h3-libs.sh /usr/local/sbin/install-h3-libs.sh
+RUN chmod +x /usr/local/sbin/install-h3-libs.sh \
+    && NGTCP2_VERSION="$NGTCP2_VERSION" /usr/local/sbin/install-h3-libs.sh
+
+FROM ${UBUNTU_SRC}
+ENV DEBIAN_FRONTEND=noninteractive
+COPY --from=h3 /usr/local/lib/libngtcp2.so* /usr/local/lib/
+COPY --from=h3 /usr/local/lib/libngtcp2_crypto_ossl.so* /usr/local/lib/
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates apache2-utils openssl curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && echo /usr/local/lib > /etc/ld.so.conf.d/usr-local.conf \
+    && ldconfig \
+    && mkdir -p /var/lib/pertisk-bproxy /usr/share/pertisk-bproxy/admin /etc/pertisk-bproxy /etc/pertisk-ingress \
+    && chown -R 65532:65532 /var/lib/pertisk-bproxy

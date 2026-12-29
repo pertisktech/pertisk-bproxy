@@ -31,7 +31,12 @@ if [ ! -f "ngtcp2-${NGTCP2_VERSION}.tar.gz" ]; then
   curl -fsSL -o "ngtcp2-${NGTCP2_VERSION}.tar.gz" \
     "https://github.com/ngtcp2/ngtcp2/releases/download/v${NGTCP2_VERSION}/ngtcp2-${NGTCP2_VERSION}.tar.gz"
 fi
-tar -xzf "ngtcp2-${NGTCP2_VERSION}.tar.gz"
+if ! tar -xzf "ngtcp2-${NGTCP2_VERSION}.tar.gz"; then
+  echo "tar extract failed; retrying with python3"
+  command -v python3 >/dev/null
+  python3 -c "import tarfile; tarfile.open('ngtcp2-${NGTCP2_VERSION}.tar.gz').extractall('.')"
+fi
+test -d "ngtcp2-${NGTCP2_VERSION}"
 cmake -S "ngtcp2-${NGTCP2_VERSION}" -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \

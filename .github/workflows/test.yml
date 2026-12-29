@@ -2,32 +2,66 @@ name: Tests
 
 on:
   push:
+    branches: [main, develop]
   pull_request:
 
 jobs:
-  blood:
-    name: blood test, lint, image build
-    runs-on: ubuntu-latest
+  unit-tests:
+    name: Unit tests
+    runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.26
+      - name: Try native deps (or fall back to Docker)
+        id: deps
         run: |
           set -euo pipefail
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
+          chmod +x build/ci-install-deps.sh
+          if ./build/ci-install-deps.sh; then
+            echo "mode=native" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if command -v docker >/dev/null 2>&1; then
+            echo "::warning::Native deps unavailable; running blood test in Docker"
+            echo "mode=docker" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::Cannot install native deps and Docker is not available" >&2
+          exit 1
 
-      - name: blood test
-        run: blood test
+      - name: blood test and lint (native)
+        if: steps.deps.outputs.mode == 'native'
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.blood/bin:${PATH}"
+          blood test
+          blood lint
 
-      - name: blood lint
-        run: blood lint
+      - name: blood test and lint (Docker)
+        if: steps.deps.outputs.mode == 'docker'
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD:/app" -w /app \
+            ubuntu:26.04 \
+            bash -lc '
+              set -euo pipefail
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ca-certificates clang curl git lld apache2-utils openssl pkg-config
+              curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+              export PATH="/root/.blood/bin:$PATH"
+              blood test
+              blood lint
+            '
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+  images:
+    name: Admin UI and image build
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Build admin UI
+      - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -37,10 +71,13 @@ jobs:
         with:
           version: 9
 
-      - name: Build admin dist
+      - name: Build admin UI
         run: |
           cd admin && pnpm install --frozen-lockfile && pnpm run build
           test -f admin/dist/index.html
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Build ingress image
         run: docker build -f docker/Dockerfile.ingress -t pertisk-ingress:ci .

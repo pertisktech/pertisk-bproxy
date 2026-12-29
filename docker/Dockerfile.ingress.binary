@@ -1,0 +1,23 @@
+# Runtime ingress image from a prebuilt Linux binary (release CI).
+
+ARG RUNTIME_IMAGE=ubuntu:26.04
+FROM ${RUNTIME_IMAGE}
+
+ARG BINARY_FILE=pertisk-ingress-linux-amd64
+COPY --chmod=755 ${BINARY_FILE} /usr/local/bin/pertisk-ingress
+COPY admin/dist /usr/share/pertisk-bproxy/admin/dist
+COPY apps/ingress/testdata/dummy.crt /etc/pertisk-ingress/dummy.crt
+COPY apps/ingress/testdata/dummy.key /etc/pertisk-ingress/dummy.key
+
+ENV PERTISK_ADMIN_DIST=/usr/share/pertisk-bproxy/admin/dist
+ENV PERTISK_DB_PATH=/var/lib/pertisk-bproxy/proxy.sqlite
+ENV PERTISK_MANAGEMENT_ADDR=0.0.0.0:9080
+ENV LISTEN_HTTP=0.0.0.0:8080
+ENV LISTEN_HTTPS=0.0.0.0:8443
+ENV PERTISK_INGRESS_DUMMY_CERT=/etc/pertisk-ingress/dummy.crt
+ENV PERTISK_INGRESS_DUMMY_KEY=/etc/pertisk-ingress/dummy.key
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+
+VOLUME /var/lib/pertisk-bproxy
+EXPOSE 8080 8443 9080
+ENTRYPOINT ["/usr/local/bin/pertisk-ingress"]

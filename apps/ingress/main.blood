@@ -163,7 +163,10 @@ priv fn apply_snap(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: S
     if leader {
         let path: str = bp.k8s.list_path("/apis/networking.k8s.io/v1/ingresses", settings.watch_namespace)
         let list_json: str = bp.k8s.get_list(cluster, path) catch {
-            bp.k8s.Error { .. } => "",
+            bp.k8s.Error { message } => {
+                bp.log.warn("ingress list: $message")
+                ""
+            },
         }
         if !list_json.is_empty() {
             bp.k8s.patch_ingress_status(cluster, settings, list_json)

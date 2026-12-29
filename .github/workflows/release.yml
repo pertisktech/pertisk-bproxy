@@ -1,0 +1,376 @@
+# Release on push tag — build Blood binaries (amd64 + arm64) and create a GitHub Release.
+# Packages: proxy DEB/RPM/tarball. Tunnel packages stay on the Rust release train.
+# Docker: COPY-only images from package binaries.
+# Helm: chart push after docker-build.
+# get.sh waits until cutover (T20).
+
+name: Release Packages
+
+on:
+  push:
+    tags:
+      - "*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  BINARY_NAME: pertisk-bproxy
+  BLOOD_VERSION: "0.0.26"
+  CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'registry.tools.thaidevops.co' }}
+  HARBOR_PROXY_IMAGE: ${{ vars.HARBOR_PROXY_IMAGE || 'registry.tools.thaidevops.co/pertisk-bproxy/proxy' }}
+  HARBOR_INGRESS_IMAGE: ${{ vars.HARBOR_INGRESS_IMAGE || 'registry.tools.thaidevops.co/pertisk-bproxy/ingress' }}
+  HARBOR_RUNTIME_IMAGE: ${{ vars.HARBOR_RUNTIME_IMAGE || 'registry.tools.thaidevops.co/pertisk-bproxy/runtime:ubuntu26' }}
+  HELM_CHART_REPO_URL: ${{ vars.HELM_CHART_REPO_URL || 'https://charts.tools.thaidevops.co' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.goarch }}
+    runs-on: [self-hosted, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: amd64
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - goarch: arm64
+            deb_arch: arm64
+            rpm_arch: aarch64
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Get version from tag
+        id: version
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/}"
+          VERSION="${VERSION#v}"
+          echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Detect native build platform
+        id: native_plat
+        run: |
+          case "$(uname -m)" in
+            x86_64|amd64)
+              echo "arch=amd64" >> "$GITHUB_OUTPUT"
+              ;;
+            aarch64|arm64)
+              echo "arch=arm64" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unsupported runner architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Build admin UI
+        run: |
+          cd admin && pnpm install --frozen-lockfile && pnpm run build
+          test -f admin/dist/index.html
+
+      - name: Try host Blood build deps
+        id: native_deps
+        run: |
+          set -euo pipefail
+          chmod +x build/ci-install-deps.sh scripts/install-h3-libs.sh
+          if ./build/ci-install-deps.sh; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Host deps unavailable; will use Docker for ${{ matrix.goarch }}"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build proxy + ingress binaries (native)
+        if: steps.native_deps.outputs.ok == 'true' && matrix.goarch == steps.native_plat.outputs.arch
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.blood/bin:${PATH}"
+          if [ "${{ matrix.goarch }}" = "amd64" ]; then
+            export BLOOD_CPU="${BLOOD_CPU:-generic}"
+          fi
+          blood build bproxy.main --release --opt 3 -o "./${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}"
+          blood build bingress.main --release --opt 3 -o "./pertisk-ingress-linux-${{ matrix.goarch }}"
+          chmod +x "./${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}" "./pertisk-ingress-linux-${{ matrix.goarch }}"
+
+      - name: Build proxy + ingress binaries (Docker)
+        if: steps.native_deps.outputs.ok != 'true' || matrix.goarch != steps.native_plat.outputs.arch
+        run: |
+          set -euo pipefail
+          PLATFORM="linux/${{ matrix.goarch }}"
+          OUT="release/linux-${{ matrix.goarch }}"
+          mkdir -p "$OUT"
+          docker buildx build \
+            --platform "$PLATFORM" \
+            -f docker/Dockerfile.release \
+            --build-arg BLOOD_VERSION=${{ env.BLOOD_VERSION }} \
+            --build-arg BLOOD_OPT=3 \
+            --target artifacts \
+            -o "type=local,dest=$OUT" \
+            .
+          cp "$OUT/pertisk-bproxy" "./${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}"
+          cp "$OUT/pertisk-ingress" "./pertisk-ingress-linux-${{ matrix.goarch }}"
+          chmod +x "./${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}" "./pertisk-ingress-linux-${{ matrix.goarch }}"
+
+      - name: Build DEB and RPM packages
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          deb_arch: ${{ matrix.deb_arch }}
+          rpm_arch: ${{ matrix.rpm_arch }}
+          BIN_SRC: ./${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}
+        run: chmod +x build/ci-package-deb-rpm.sh scripts/build-rpm.sh && ./build/ci-package-deb-rpm.sh
+
+      - name: Verify packages before upload
+        run: |
+          set -euo pipefail
+          ls -la release/
+          test "$(find release -maxdepth 1 -name '*.deb' | wc -l)" -ge 1
+          test "$(find release -maxdepth 1 -name '*.rpm' | wc -l)" -ge 1
+
+      - name: Create tarball
+        run: |
+          mkdir -p tarball/usr/bin tarball/admin
+          cp "${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}" tarball/usr/bin/pertisk-bproxy
+          cp -r admin/dist tarball/admin/
+          tar -czvf "${{ env.BINARY_NAME }}-v${{ steps.version.outputs.VERSION }}-linux-${{ matrix.goarch }}.tar.gz" -C tarball usr admin
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.goarch }}
+          if-no-files-found: error
+          path: |
+            ${{ env.BINARY_NAME }}-linux-${{ matrix.goarch }}
+            pertisk-ingress-linux-${{ matrix.goarch }}
+            admin/dist/
+            release/*.deb
+            release/*.rpm
+            *.tar.gz
+          retention-days: 1
+
+  docker-build:
+    name: Docker multi-arch images
+    needs: build
+    runs-on: [self-hosted, linux]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Get version from tag
+        id: version
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/}"
+          VERSION="${VERSION#v}"
+          echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Docker
+        run: |
+          DOCKER_TEMP_DIR="$RUNNER_TEMP/.docker"
+          mkdir -p "$DOCKER_TEMP_DIR"
+          echo '{"auths":{},"credsStore":"","credHelpers":{}}' > "$DOCKER_TEMP_DIR/config.json"
+          echo "DOCKER_CONFIG=$DOCKER_TEMP_DIR" >> "$GITHUB_ENV"
+
+      - name: Login to container registry
+        run: |
+          set -euo pipefail
+          : "${DOCKER_CONFIG:?DOCKER_CONFIG unset}"
+          USERNAME="${{ secrets.HARBOR_USERNAME }}"
+          PASSWORD="${{ secrets.HARBOR_PASSWORD }}"
+          REGISTRY="${{ env.CONTAINER_REGISTRY }}"
+          test -n "$USERNAME" || { echo "::error::HARBOR_USERNAME secret is empty"; exit 1; }
+          test -n "$PASSWORD" || { echo "::error::HARBOR_PASSWORD secret is empty"; exit 1; }
+          echo "$PASSWORD" | docker login "$REGISTRY" -u "$USERNAME" --password-stdin
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker-container
+          driver-opts: network=host
+
+      - name: Download package binaries + admin
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          path: packages
+          merge-multiple: true
+
+      - name: Stage binaries for image build
+        run: |
+          set -euo pipefail
+          for f in \
+            pertisk-bproxy-linux-amd64 \
+            pertisk-bproxy-linux-arm64 \
+            pertisk-ingress-linux-amd64 \
+            pertisk-ingress-linux-arm64
+          do
+            test -f "packages/$f" || { echo "::error::missing packages/$f"; ls -la packages; exit 1; }
+            cp "packages/$f" "./$f"
+            chmod +x "./$f"
+          done
+          mkdir -p admin
+          if [ -d packages/admin/dist ]; then
+            rm -rf admin/dist
+            cp -a packages/admin/dist admin/dist
+          else
+            echo "::error::admin/dist missing in artifacts"
+            exit 1
+          fi
+          test -f admin/dist/index.html
+
+      - name: Ensure runtime base
+        run: |
+          set -euo pipefail
+          img="${{ env.HARBOR_RUNTIME_IMAGE }}"
+          if docker buildx imagetools inspect "$img" >/dev/null 2>&1; then
+            echo "OK $img"
+            echo "RUNTIME_IMAGE=$img" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "::warning::Missing $img — building runtime locally"
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
+            -f docker/Dockerfile.runtime -t pertisk-bproxy-runtime:ci --load .
+          echo "RUNTIME_IMAGE=pertisk-bproxy-runtime:ci" >> "$GITHUB_ENV"
+
+      - name: Build and push images from CI binaries
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          HARBOR_PROXY_IMAGE: ${{ env.HARBOR_PROXY_IMAGE }}
+          HARBOR_INGRESS_IMAGE: ${{ env.HARBOR_INGRESS_IMAGE }}
+        run: |
+          set -euo pipefail
+          chmod +x build/ci-docker-images-from-bins.sh
+          ./build/ci-docker-images-from-bins.sh
+
+      - name: Summary
+        run: |
+          echo "## Docker Images Built and Pushed" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Version:** v${{ steps.version.outputs.VERSION }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`${{ env.HARBOR_INGRESS_IMAGE }}:${{ steps.version.outputs.VERSION }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`${{ env.HARBOR_PROXY_IMAGE }}:${{ steps.version.outputs.VERSION }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  helm-publish:
+    name: Publish Helm chart
+    needs: docker-build
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get version from tag
+        id: version
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/}"
+          VERSION="${VERSION#v}"
+          echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Helm
+        run: |
+          set -euo pipefail
+          if command -v helm >/dev/null 2>&1; then
+            helm version
+            exit 0
+          fi
+          HELM_VERSION="${HELM_VERSION:-3.21.1}"
+          HELM_INSTALL_DIR="${HOME}/.local/bin"
+          mkdir -p "$HELM_INSTALL_DIR"
+          case "$(uname -m)" in
+            x86_64|amd64) HELM_ARCH=amd64 ;;
+            aarch64|arm64) HELM_ARCH=arm64 ;;
+            *) echo "unsupported architecture for helm: $(uname -m)" >&2; exit 1 ;;
+          esac
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${HELM_ARCH}.tar.gz" -o "$TMP/helm.tgz"
+          tar -xzf "$TMP/helm.tgz" -C "$TMP"
+          install -m 755 "$TMP/linux-${HELM_ARCH}/helm" "$HELM_INSTALL_DIR/helm"
+          echo "$HELM_INSTALL_DIR" >> "$GITHUB_PATH"
+          helm version
+
+      - name: Publish pertisk-bproxy-ingress chart
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          HELM_CHART_REPO_URL: ${{ env.HELM_CHART_REPO_URL }}
+          HELM_CHART_TOKEN: ${{ secrets.HELM_CHART_TOKEN }}
+          HELM_USER: ${{ secrets.HELM_USER }}
+          HELM_PASSWORD: ${{ secrets.HELM_PASSWORD }}
+        run: chmod +x build/publish-helm-ingress.sh && ./build/publish-helm-ingress.sh
+
+  release:
+    name: Create Release
+    needs: build
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get version from tag
+        id: version
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/}"
+          VERSION="${VERSION#v}"
+          echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          path: packages
+          merge-multiple: true
+
+      - name: List packages
+        run: |
+          set -euo pipefail
+          find packages -type f | sort
+          deb_count=$(find packages -name '*.deb' | wc -l | tr -d ' ')
+          rpm_count=$(find packages -name '*.rpm' | wc -l | tr -d ' ')
+          if [ "$rpm_count" -lt 2 ]; then
+            echo "::error::Expected at least 2 RPM files (amd64 + arm64), found ${rpm_count}"
+            exit 1
+          fi
+          if [ "$deb_count" -lt 2 ]; then
+            echo "::error::Expected at least 2 DEB files (amd64 + arm64), found ${deb_count}"
+            exit 1
+          fi
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd packages
+          find . \( -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' \) -type f -print0 \
+            | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          HARBOR_PROXY_IMAGE: ${{ env.HARBOR_PROXY_IMAGE }}
+          HARBOR_INGRESS_IMAGE: ${{ env.HARBOR_INGRESS_IMAGE }}
+          HELM_CHART_REPO_URL: ${{ env.HELM_CHART_REPO_URL }}
+          PACKAGES_DIR: packages
+        run: |
+          chmod +x build/ci-release-body.sh
+          ./build/ci-release-body.sh > packages/RELEASE_BODY.md
+          grep -q '\.rpm' packages/RELEASE_BODY.md
+
+      - name: Publish GitHub Release
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+          TAG: v${{ steps.version.outputs.VERSION }}
+          PACKAGES_DIR: packages
+          NOTES_FILE: packages/RELEASE_BODY.md
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.local/bin:${PATH}"
+          chmod +x build/ci-install-gh.sh build/ci-publish-release.sh
+          ./build/ci-publish-release.sh

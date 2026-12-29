@@ -856,8 +856,8 @@ priv fn serve_https_reload(
                         https,
                         drain,
                         clone_tls_entries(entries),
-                        cert_path.clone(),
-                        key_path.clone(),
+                        cert_path,
+                        key_path,
                         db_path,
                         move tls_server,
                     )

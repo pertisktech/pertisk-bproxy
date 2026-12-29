@@ -15,7 +15,7 @@ pub fn resolve_service(cluster: Cluster, ns: str, name: str, port: u16) -> Vec<s
 priv fn is_self_management(name: str, ns: str, port: u16) -> bool needs { std.sys.Env } {
     let mgmt: u16 = 9080
     if port != mgmt { return false }
-    let helm_ns: str = std.sys.Env.var("PERTISK_HELM_NAMESPACE") ?? "pertisk-proxy"
+    let helm_ns: str = std.sys.Env.var("PERTISK_HELM_NAMESPACE") ?? "pertisk-bproxy"
     if ns != helm_ns.trim() { return false }
     if std.sys.Env.var("PERTISK_HELM_SERVICE_NAME") is .Some(svc) {
         if !svc.trim().is_empty() && name == svc.trim() { return true }

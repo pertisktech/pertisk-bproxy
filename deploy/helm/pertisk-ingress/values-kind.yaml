@@ -1,6 +1,6 @@
 # Kind / local cluster overrides for the Blood ingress chart.
 #   helm upgrade --install pertisk-bproxy-ingress deploy/helm/pertisk-ingress \
-#     -n pertisk-t18 --create-namespace -f deploy/helm/pertisk-ingress/values-kind.yaml
+#     -n pertisk-bproxy --create-namespace -f deploy/helm/pertisk-ingress/values-kind.yaml
 
 replicaCount: 1
 

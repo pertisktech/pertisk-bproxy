@@ -48,7 +48,7 @@ Chart: `deploy/helm/pertisk-ingress`. Image, Ingress class, GeoIP mounts, and th
 
 ```sh
 helm upgrade --install pertisk-bproxy-ingress deploy/helm/pertisk-ingress \
-  -n pertisk-proxy --create-namespace
+  -n pertisk-bproxy --create-namespace
 ```
 
 ## Installer
@@ -57,4 +57,11 @@ helm upgrade --install pertisk-bproxy-ingress deploy/helm/pertisk-ingress \
 
 ## CI
 
-`.github/workflows/test.yml` runs `blood test`, `blood lint`, and both image builds.
+Workflows match the Rust proxy layout on self-hosted Linux runners:
+
+- `.github/workflows/test.yml` — `blood test`, `blood lint`, admin build, both image builds
+- `.github/workflows/release.yml` — tag `*.*.*`: amd64/arm64 binaries, DEB/RPM/tarball, Harbor images, Helm chart, GitHub Release
+
+Tunnel packages stay on the Rust release train. `get.sh` waits until T20.
+
+Harbor images default to `registry.tools.thaidevops.co/pertisk-bproxy/{proxy,ingress}`. Push the runtime base once with `./build/ci-push-runtime-base.sh`.

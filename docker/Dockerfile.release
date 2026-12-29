@@ -14,7 +14,7 @@ FROM ${UBUNTU_IMAGE} AS h3
 ARG NGTCP2_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential cmake pkg-config curl ca-certificates openssl libssl-dev \
+      build-essential cmake pkg-config curl ca-certificates openssl libssl-dev python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY scripts/install-h3-libs.sh /usr/local/sbin/install-h3-libs.sh
 RUN chmod +x /usr/local/sbin/install-h3-libs.sh \

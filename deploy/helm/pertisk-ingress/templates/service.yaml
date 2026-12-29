@@ -10,7 +10,7 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.service.type }}
-  {{- if and .Values.service.externalTrafficPolicy (ne (toString .Values.service.externalTrafficPolicy) "") }}
+  {{- if and (or (eq .Values.service.type "LoadBalancer") (eq .Values.service.type "NodePort")) .Values.service.externalTrafficPolicy (ne (toString .Values.service.externalTrafficPolicy) "") }}
   externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
   {{- end }}
   {{- if and (eq .Values.service.type "LoadBalancer") (kindIs "slice" .Values.service.loadBalancerSourceRanges) (gt (len .Values.service.loadBalancerSourceRanges) 0) }}

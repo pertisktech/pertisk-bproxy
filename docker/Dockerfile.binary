@@ -1,0 +1,24 @@
+# Runtime proxy image from a prebuilt Linux binary (release CI).
+# COPY-only after the runtime base exists so amd64 runners can publish arm64.
+
+ARG RUNTIME_IMAGE=ubuntu:26.04
+FROM ${RUNTIME_IMAGE}
+
+ARG BINARY_FILE=pertisk-bproxy-linux-amd64
+COPY --chmod=755 ${BINARY_FILE} /usr/local/bin/pertisk-bproxy
+COPY admin/dist /usr/share/pertisk-bproxy/admin/dist
+COPY build/rpm/pertisk-bproxy.conf /etc/pertisk-bproxy/pertisk-bproxy.conf
+
+ENV PERTISK_DB_PATH=/var/lib/pertisk-bproxy/proxy.sqlite
+ENV PERTISK_ADMIN_DIST=/usr/share/pertisk-bproxy/admin/dist
+ENV PERTISK_MANAGEMENT_ADDR=0.0.0.0:9080
+ENV LISTEN_HTTP=0.0.0.0:80
+ENV LISTEN_HTTPS=0.0.0.0:443
+ENV LISTEN_H3_UDP=0.0.0.0:443
+ENV ENABLE_H3=true
+ENV LD_LIBRARY_PATH=/usr/local/lib
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+
+VOLUME /var/lib/pertisk-bproxy
+EXPOSE 80 443 443/udp 9080
+ENTRYPOINT ["/usr/local/bin/pertisk-bproxy"]
