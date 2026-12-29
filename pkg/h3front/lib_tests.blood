@@ -25,3 +25,11 @@ test "h3 treats live sse as a long lived stream" {
     assert bp.proxy.is_long_lived(class, "GET", "/api/live", bag)
 }
 
+test "chunked decoder yields sse payload bytes" {
+    let pump: LivePump = LivePump { chunked: true }
+    let wire: Vec<u8> = std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n")
+    let decoded: (Vec<u8>, bool) = decode_chunked(mut pump, wire.view_of())
+    assert decoded.1
+    assert (std.text.from_utf8(decoded.0) ?? "") == "hello"
+}
+

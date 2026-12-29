@@ -28,6 +28,75 @@ pub fn split_target(target: str) -> (str, str) {
     }
 }
 
+/// HTTP/3 work: a buffered reply, or an origin SSE stream to pump on the reactor.
+pub enum H3Plan {
+    Reply { response: http.Response },
+    Stream { job: H3StreamJob },
+}
+
+/// Origin HTTP/1.1 request for a long-lived H3 SSE stream.
+pub struct H3StreamJob {
+    pub request_id: u64 = 0,
+    pub origin_host: str = "",
+    pub origin_port: u16 = 80,
+    pub wire: Vec<u8> = [],
+    pub extra_headers: Vec<bp.config.HeaderPair> = [],
+}
+
+/// Plan an HTTP/3 request: buffer ordinary replies, stream GET SSE origins.
+pub fn plan_h3(
+    routes: Shared<Mutex<LiveState>>,
+    default_deny: bool,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    client: str,
+) -> H3Plan needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+    let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
+    begin_obs_h3(routes, request_id, method, host, path, client, body.len())
+    match dispatch_h3_inner(routes, default_deny, request_id, method, host, path, query, bag, body, client) {
+        .Reply { response } => {
+            let with_alt: http.Response = with_alt_svc(routes, request_id, move response)
+            set_obs_status(routes, request_id, with_alt.status)
+            Shared.with_mutex(routes) { mut live =>
+                if live.pending_obs.get_view(request_id) is .Some(obs) {
+                    live.pending_obs.insert(request_id, with_bytes_out(obs, body_len(with_alt)))
+                }
+            }
+            finish_obs(routes, request_id)
+            .Reply { response: move with_alt }
+        },
+        .Stream { job } => {
+            let marked: http.Response = with_alt_svc(routes, request_id, http.Response.empty(200))
+            let extra: Vec<bp.config.HeaderPair> = clone_header_pairs(job.extra_headers)
+            if marked.header("Alt-Svc") is .Some(alt) {
+                extra.push(bp.config.HeaderPair { name: "Alt-Svc", value: alt })
+            }
+            .Stream { job: H3StreamJob {
+                request_id: job.request_id,
+                origin_host: job.origin_host.clone(),
+                origin_port: job.origin_port,
+                wire: clone_bytes(job.wire),
+                extra_headers: extra,
+            } }
+        },
+    }
+}
+
+/// Finish observation for an H3 stream after the origin or client closes.
+pub fn finish_h3_stream(routes: Shared<Mutex<LiveState>>, request_id: u64, status: u16, bytes_out: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    set_obs_status(routes, request_id, status)
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_obs.get_view(request_id) is .Some(obs) {
+            live.pending_obs.insert(request_id, with_bytes_out(obs, bytes_out))
+        }
+    }
+    finish_obs(routes, request_id)
+}
+
 /// Buffered reverse-proxy dispatch for HTTP/3. Origin stays HTTP/1.1.
 pub fn dispatch_h3(
     routes: Shared<Mutex<LiveState>>,
@@ -40,18 +109,13 @@ pub fn dispatch_h3(
     body: Vec<u8>,
     client: str,
 ) -> http.Response needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
-    let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
-    begin_obs_h3(routes, request_id, method, host, path, client, body.len())
-    let answered: http.Response = dispatch_h3_inner(routes, default_deny, request_id, method, host, path, query, bag, body, client)
-    let with_alt: http.Response = with_alt_svc(routes, request_id, move answered)
-    set_obs_status(routes, request_id, with_alt.status)
-    Shared.with_mutex(routes) { mut live =>
-        if live.pending_obs.get_view(request_id) is .Some(obs) {
-            live.pending_obs.insert(request_id, with_bytes_out(obs, body_len(with_alt)))
-        }
+    match plan_h3(routes, default_deny, method, host, path, query, bag, body, client) {
+        .Reply { response } => move response,
+        .Stream { job } => {
+            finish_h3_stream(routes, job.request_id, 501, 0)
+            http.Response.text(501, "streaming over http/3 is not available")
+        },
     }
-    finish_obs(routes, request_id)
-    with_alt
 }
 
 priv fn dispatch_h3_inner(
@@ -65,60 +129,73 @@ priv fn dispatch_h3_inner(
     bag: HeaderBag,
     body: Vec<u8>,
     client: str,
-) -> http.Response needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+) -> H3Plan needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
     if looks_unmatched(path) {
         let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
         if table.match_hit(host, path) is .Some(matched) {
             if t12_response(routes, matched, clone_bag(bag), client, path, query) is .Some(blocked) {
-                return with_pairs(move blocked, matched.security_headers)
+                return h3_reply(with_pairs(move blocked, matched.security_headers))
             }
         }
-        return http.Response.text(404, "not found")
+        return h3_reply(http.Response.text(404, "not found"))
     }
     if is_health_probe(method, path) {
-        return health_response(path, method)
+        return h3_reply(health_response(path, method))
     }
     if http01_response(routes, method, path) is .Some(chall) {
-        return chall
+        return h3_reply(chall)
     }
     let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
     if default_deny && !table.has_host(host) {
-        return http.Response.text(404, "not found")
+        return h3_reply(http.Response.text(404, "not found"))
     }
     let .Some(matched) = table.match_hit(host, path) else {
-        return http.Response.text(404, "not found")
+        return h3_reply(http.Response.text(404, "not found"))
     }
     let resolved: Option<bp.router.Hit> = Shared.with_mutex(routes) { mut live => resolve_hit(mut live, move matched) }
     let .Some(hit) = resolved else {
         mark_upstream(routes, request_id, "-")
-        return http.Response.text(503, "no healthy upstream")
+        return h3_reply(http.Response.text(503, "no healthy upstream"))
     }
     mark_upstream(routes, request_id, hit.backend.address)
     if t12_response(routes, hit, clone_bag(bag), client, path, query) is .Some(blocked) {
-        return with_pairs(move blocked, hit.security_headers)
+        return h3_reply(with_pairs(move blocked, hit.security_headers))
     }
     if edge_block_reason(routes, hit, client, host) is .Some(reason) {
-        return with_pairs(too_many(reason), hit.security_headers)
+        return h3_reply(with_pairs(too_many(reason), hit.security_headers))
     }
     if !edge_auth_ok(hit, clone_bag(bag), host, path, query) {
         bump_auth_fail(routes)
-        return with_pairs(unauthorized(hit), hit.security_headers)
+        return h3_reply(with_pairs(unauthorized(hit), hit.security_headers))
     }
     if bp.upstream.file_root(hit.backend.address) is .Some(root) {
-        return with_pairs(serve_file(root, path, method), hit.security_headers)
+        return h3_reply(with_pairs(serve_file(root, path, method), hit.security_headers))
     }
     if is_websocket_bag(bag) {
-        return with_pairs(http.Response.text(501, "websocket over http/3 is not available"), hit.security_headers)
+        return h3_reply(with_pairs(http.Response.text(501, "websocket over http/3 is not available"), hit.security_headers))
     }
     let grpc_cfg: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.omni_grpc, live.grpc_timeout_ms) }
     let class: GrpcClass = classify_grpc(bag, method_name(method), path, host, grpc_cfg.0)
     if class.grpc {
         if validate_grpc(method_name(method), false, class) is .Some(reason) {
-            return with_pairs(grpc_error_response(class, reason), hit.security_headers)
+            return h3_reply(with_pairs(grpc_error_response(class, reason), hit.security_headers))
         }
     }
+    if is_sse_h3(class, method_name(method), path, bag) {
+        if hit.backend.use_tls {
+            return h3_reply(with_pairs(http.Response.text(501, "streaming over http/3 is not available"), hit.security_headers))
+        }
+        begin_edge(routes, request_id, client, host, hit, .None)
+        return .Stream { job: H3StreamJob {
+            request_id,
+            origin_host: hit.backend.host.clone(),
+            origin_port: hit.backend.port,
+            wire: build_h3_stream_wire(method, host, path, query, bag, hit),
+            extra_headers: stream_extra_headers(hit),
+        } }
+    }
     if is_long_lived(class, method_name(method), path, bag) {
-        return with_pairs(http.Response.text(501, "streaming over http/3 is not available"), hit.security_headers)
+        return h3_reply(with_pairs(http.Response.text(501, "streaming over http/3 is not available"), hit.security_headers))
     }
     let globals: bp.config.EdgeGlobals = table.globals
     if method == http.Method.Get && hit.auth.is_none() && bp.edge.cache_enabled(globals, hit.cache) {
@@ -128,7 +205,7 @@ priv fn dispatch_h3_inner(
         }
         if cached is .Some(entry) {
             Shared.with_mutex(routes) { mut live => live.metrics.cache_hits_total += 1 }
-            return with_pairs(cached_response(entry), hit.security_headers)
+            return h3_reply(with_pairs(cached_response(entry), hit.security_headers))
         }
         Shared.with_mutex(routes) { mut live => live.metrics.cache_misses_total += 1 }
         begin_edge(routes, request_id, client, host, hit, .Some(key))
@@ -137,12 +214,96 @@ priv fn dispatch_h3_inner(
     }
     let built: http.ClientRequest = build_upstream_h3(method, host, path, query, bag, body, hit) catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
-            return http.Response.text(400, "invalid header")
+            return h3_reply(http.Response.text(400, "invalid header"))
         },
     }
     let fetched: http.Response = fetch_origin(built)
     let edged: http.Response = apply_buffered_edge(routes, request_id, hit, move fetched)
-    edged
+    h3_reply(edged)
+}
+
+priv fn h3_reply(move response: http.Response) -> H3Plan {
+    .Reply { response: move response }
+}
+
+priv fn is_sse_h3(class: GrpcClass, method: str, path: str, bag: HeaderBag) -> bool {
+    if class.grpc || class.connect { return false }
+    is_long_lived(class, method, path, bag)
+}
+
+priv fn stream_extra_headers(hit: bp.router.Hit) -> Vec<bp.config.HeaderPair> {
+    let out: Vec<bp.config.HeaderPair> = []
+    for pair in hit.security_headers {
+        out.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    for pair in hit.response_headers {
+        out.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    out
+}
+
+priv fn clone_header_pairs(pairs: Vec<bp.config.HeaderPair>) -> Vec<bp.config.HeaderPair> {
+    let out: Vec<bp.config.HeaderPair> = []
+    for pair in pairs {
+        out.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    out
+}
+
+priv fn build_h3_stream_wire(
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    hit: bp.router.Hit,
+) -> Vec<u8> {
+    let fwd_path: str = upstream_path(hit, path)
+    let target: str = path_and_query(fwd_path, query)
+    let origin_host: str = if hit.backend.host.contains(":") && !hit.backend.host.starts_with("[") {
+        "[${hit.backend.host}]:${hit.backend.port}"
+    } else {
+        "${hit.backend.host}:${hit.backend.port}"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("${method_name(method)} $target HTTP/1.1\r\n")
+    out.push_str("Host: $origin_host\r\n")
+    let nominated: Vec<str> = connection_tokens_bag(bag)
+    for pair in bag.pairs {
+        if skip_header_value(pair.name, pair.value, nominated) { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "cookie") { continue }
+        if std.text.eq_ignore_ascii_case(pair.name, "accept-encoding") { continue }
+        if header_has_break(pair.name) || header_has_break(pair.value) { continue }
+        out.push_str("${pair.name}: ${pair.value}\r\n")
+    }
+    if merged_cookie(bag) is .Some(cookie) {
+        if !header_has_break(cookie) {
+            out.push_str("Cookie: $cookie\r\n")
+        }
+    }
+    for pair in hit.request_headers {
+        if header_has_break(pair.name) || header_has_break(pair.value) { continue }
+        out.push_str("${pair.name}: ${pair.value}\r\n")
+    }
+    if !host.is_empty() && !header_has_break(host) {
+        out.push_str("X-Forwarded-Host: $host\r\n")
+    }
+    out.push_str("X-Forwarded-Proto: https\r\n")
+    if hit.forward_client_ip {
+        if bag.get("X-Forwarded-For") is .Some(existing) {
+            if !existing.trim().is_empty() && !header_has_break(existing) {
+                out.push_str("X-Forwarded-For: $existing\r\n")
+            }
+        }
+    }
+    out.push_str("Accept-Encoding: identity\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn header_has_break(value: str) -> bool {
+    value.contains("\r") || value.contains("\n")
 }
 
 priv fn begin_obs_h3(routes: Shared<Mutex<LiveState>>, request_id: u64, method: http.Method, host: str, path: str, client: str, bytes_in: u64) needs { std.sys.Clock } {

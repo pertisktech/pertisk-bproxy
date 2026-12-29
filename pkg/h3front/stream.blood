@@ -1,0 +1,565 @@
+namespace bp.h3front
+
+priv const HEADER_LIMIT: u64 = 65_536
+priv const BODY_LIMIT: u64 = 1_048_576
+priv const HEADER_WAIT_NS: u64 = 30_000_000_000
+priv const MAX_H3_STREAMS: u64 = 64
+
+/// One origin HTTP/1.1 SSE hop owned by the H3 reactor.
+pub struct LivePump {
+    pub conn_id: u64 = 0,
+    pub stream_raw: u64 = 0,
+    pub origin_raw: i32 = -1,
+    pub request_id: u64 = 0,
+    pub started_ns: u64 = 0,
+    pub head: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub headers_done: bool = false,
+    pub streaming: bool = false,
+    pub sent_headers: bool = false,
+    pub status: u16 = 0,
+    pub extra: Vec<bp.config.HeaderPair> = [],
+    pub origin_headers: Vec<bp.config.HeaderPair> = [],
+    pub content_type: str = "",
+    pub chunked: bool = false,
+    pub remain: Option<u64> = .None,
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub chunk_phase: u8 = 0,
+    pub chunk_need: u64 = 0,
+    pub chunk_got: u64 = 0,
+    pub size_line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub bytes_out: u64 = 0,
+}
+
+/// Connect the origin and queue a nonblocking SSE pump.
+pub fn start_h3_stream(
+    mut pumps: Map<u64, LivePump>,
+    job: bp.proxy.H3StreamJob,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+) -> Option<http.Response> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if pumps.len() >= MAX_H3_STREAMS {
+        return .Some(http.Response.text(503, "too many live connections"))
+    }
+    let addr: std.sys.SocketAddr = origin_addr(job.origin_host, job.origin_port) catch {
+        std.sys.IoError { .. } => return .Some(http.Response.text(502, "bad gateway")),
+    }
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 10, nsec: 0 }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { .. } => return .Some(http.Response.text(502, "bad gateway")),
+    }
+    let sent: bool = (try std.sys.Net.send(fd, job.wire.view_of())) is .Ok(())
+    if !sent {
+        std.sys.Net.close_quiet(move fd)
+        return .Some(http.Response.text(502, "bad gateway"))
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("h3 stream nonblocking failed on $path: $kind"),
+    }
+    let key: u64 = stream_key(conn_id, stream_id)
+    pumps.insert(key, LivePump {
+        conn_id,
+        stream_raw: stream_id.raw(),
+        origin_raw: std.os.into_raw(move fd),
+        request_id: job.request_id,
+        started_ns: std.sys.Clock.now(),
+        extra: clone_pairs(job.extra_headers),
+    })
+    .None
+}
+
+/// Drain ready origin bytes onto open H3 streams without blocking UDP.
+pub fn pump_h3_streams(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut pumps: Map<u64, LivePump>,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let keys: Vec<u64> = []
+    for key in pumps.keys_view() {
+        keys.push(key)
+    }
+    for key in keys {
+        let .Some(pump) = pumps.shift_remove(key) else { continue }
+        let kept: Option<LivePump> = pump_one(mut server, routes, move pump)
+        if kept is .Some(live) {
+            pumps.insert(key, move live)
+        }
+    }
+}
+
+/// Close every origin hop when a QUIC connection ends.
+pub fn drop_conn_pumps(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut pumps: Map<u64, LivePump>,
+    conn_id: u64,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let keys: Vec<u64> = []
+    for key in pumps.keys_view() {
+        if (key >> 32) == conn_id { keys.push(key) }
+    }
+    for key in keys {
+        if pumps.shift_remove(key) is .Some(pump) {
+            close_pump(mut server, routes, move pump, false)
+        }
+    }
+}
+
+/// Close one origin hop after a stream reset.
+pub fn drop_stream_pump(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut pumps: Map<u64, LivePump>,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let key: u64 = stream_key(conn_id, stream_id)
+    if pumps.shift_remove(key) is .Some(pump) {
+        close_pump(mut server, routes, move pump, false)
+    }
+}
+
+/// Close leftover origin hops when the H3 listener stops.
+pub fn close_all_pumps(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    mut pumps: Map<u64, LivePump>,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let keys: Vec<u64> = []
+    for key in pumps.keys_view() {
+        keys.push(key)
+    }
+    for key in keys {
+        if pumps.shift_remove(key) is .Some(pump) {
+            close_pump(mut server, routes, move pump, false)
+        }
+    }
+}
+
+priv fn pump_one(
+    mut server: http.h3.Server,
+    routes: Shared<Mutex<bp.proxy.LiveState>>,
+    move pump: LivePump,
+) -> Option<LivePump> needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if !pump.headers_done && std.sys.Clock.now() - pump.started_ns > HEADER_WAIT_NS {
+        fail_pump(mut server, routes, move pump, 504, "gateway timeout")
+        return .None
+    }
+    let chunk: (Vec<u8>, bool, bool) = read_origin(pump.origin_raw)
+    if chunk.2 {
+        return .Some(move pump)
+    }
+    if chunk.0.len() == 0 && !chunk.1 {
+        return .Some(move pump)
+    }
+    if !pump.headers_done {
+        pump.head.push_bytes(chunk.0.view_of())
+        if pump.head.len() > HEADER_LIMIT {
+            fail_pump(mut server, routes, move pump, 502, "bad gateway")
+            return .None
+        }
+        let .Some(at) = find_head_end(pump.head.view_of()) else {
+            if chunk.1 {
+                fail_pump(mut server, routes, move pump, 502, "bad gateway")
+                return .None
+            }
+            return .Some(move pump)
+        }
+        if !parse_origin_head(mut pump, at) {
+            fail_pump(mut server, routes, move pump, 502, "bad gateway")
+            return .None
+        }
+        let rest: Vec<u8> = slice_after(pump.head.view_of(), at + 4)
+        pump.head.clear()
+        pump.headers_done = true
+        pump.streaming = pump.status == 200 && is_event_stream(pump.content_type)
+        if pump.streaming {
+            if !send_stream_headers(mut server, pump) {
+                close_pump(mut server, routes, move pump, false)
+                return .None
+            }
+            pump.sent_headers = true
+            if rest.len() > 0 {
+                if !push_stream_bytes(mut server, mut pump, rest.view_of()) {
+                    close_pump(mut server, routes, move pump, false)
+                    return .None
+                }
+            }
+            if chunk.1 || stream_complete(pump) {
+                end_stream(mut server, routes, move pump)
+                return .None
+            }
+            return .Some(move pump)
+        }
+        pump.body.push_bytes(rest.view_of())
+        if chunk.1 || buffered_complete(pump) {
+            reply_buffered(mut server, routes, move pump)
+            return .None
+        }
+        return .Some(move pump)
+    }
+    if pump.streaming {
+        if chunk.0.len() > 0 {
+            if !push_stream_bytes(mut server, mut pump, chunk.0.view_of()) {
+                close_pump(mut server, routes, move pump, false)
+                return .None
+            }
+        }
+        if chunk.1 || stream_complete(pump) {
+            end_stream(mut server, routes, move pump)
+            return .None
+        }
+        return .Some(move pump)
+    }
+    pump.body.push_bytes(chunk.0.view_of())
+    if pump.body.len() > BODY_LIMIT {
+        fail_pump(mut server, routes, move pump, 502, "bad gateway")
+        return .None
+    }
+    if chunk.1 || buffered_complete(pump) {
+        reply_buffered(mut server, routes, move pump)
+        return .None
+    }
+    .Some(move pump)
+}
+
+priv fn parse_origin_head(mut pump: LivePump, at: u64) -> bool {
+    let text: str = std.text.from_utf8_slice(pump.head.view_of()[0..at]) ?? return false
+    let lines: Vec<str> = text.split("\r\n")
+    if lines.len() == 0 { return false }
+    let status_line: str = lines.get_cloned(0) ?? return false
+    let parts: Vec<str> = status_line.split(" ")
+    if parts.len() < 2 { return false }
+    let code: str = parts.get_cloned(1) ?? return false
+    let status_n: u64 = std.num.parse_u64(code) ?? return false
+    if status_n < 100 || status_n > 599 { return false }
+    pump.status = status_n.to_u16()
+    let i: u64 = 1
+    while i < lines.len() {
+        let line: str = lines.get_cloned(i) ?? ""
+        i += 1
+        if line.trim().is_empty() { continue }
+        match (try line.find(":")) {
+            .Err(std.NotFound { .. }) => {},
+            .Ok(colon) => {
+                let name: str = std.text.ascii_lower_str(line[0..colon].trim())
+                let value: str = if colon + 1 < line.len() { line[colon + 1..line.len()].trim().clone() } else { "" }
+                if name == "content-type" { pump.content_type = value.clone() }
+                if name == "transfer-encoding" && std.text.ascii_lower_str(value).contains("chunked") {
+                    pump.chunked = true
+                }
+                if name == "content-length" && !pump.chunked {
+                    pump.remain = .Some(std.num.parse_u64(value) ?? 0)
+                }
+                if keep_origin_header(name) {
+                    pump.origin_headers.push(bp.config.HeaderPair { name: name.clone(), value: value.clone() })
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn send_stream_headers(mut server: http.h3.Server, pump: LivePump) -> bool needs { quic.Native, std.sys.Stdio } {
+    let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
+        err => {
+            std.sys.Stdio.eprintln("h3 stream id: $err")
+            return false
+        },
+    }
+    let headers: Vec<http.h3.Header> = [http.h3.Header.new(":status", "${pump.status}")]
+    if !pump.content_type.is_empty() {
+        headers.push(http.h3.Header.new("content-type", pump.content_type))
+    }
+    for pair in pump.origin_headers {
+        if pair.name == "content-type" { continue }
+        push_h3_header(mut headers, pair.name, pair.value)
+    }
+    for pair in pump.extra {
+        push_h3_header(mut headers, pair.name, pair.value)
+    }
+    server.send_headers(pump.conn_id, stream_id, headers, false) catch {
+        err => {
+            std.sys.Stdio.eprintln("h3 stream headers: $err")
+            return false
+        },
+    }
+    true
+}
+
+priv fn push_stream_bytes(mut server: http.h3.Server, mut pump: LivePump, data: [u8]) -> bool needs { quic.Native, std.sys.Stdio } {
+    let decoded: (Vec<u8>, bool) = if pump.chunked { decode_chunked(mut pump, data) } else { take_plain(mut pump, data) }
+    if decoded.0.len() > 0 {
+        let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
+            err => {
+                std.sys.Stdio.eprintln("h3 stream id: $err")
+                return false
+            },
+        }
+        server.send_data(pump.conn_id, stream_id, decoded.0.view_of(), false) catch {
+            err => {
+                std.sys.Stdio.eprintln("h3 stream data: $err")
+                return false
+            },
+        }
+        pump.bytes_out += decoded.0.len()
+    }
+    true
+}
+
+priv fn take_plain(mut pump: LivePump, data: [u8]) -> (Vec<u8>, bool) {
+    if pump.remain is .Some(left) {
+        let take: u64 = if data.len() < left { data.len() } else { left }
+        let out: Vec<u8> = slice_prefix(data, take)
+        pump.remain = .Some(left - take)
+        return (out, left - take == 0)
+    }
+    (bytes_to_owned(data), false)
+}
+
+priv fn decode_chunked(mut pump: LivePump, data: [u8]) -> (Vec<u8>, bool) {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if pump.chunk_phase == 3 { break }
+        if pump.chunk_phase == 0 {
+            let b: u8 = data[i]
+            i += 1
+            if b == 10 {
+                let line: str = std.text.from_utf8_slice(pump.size_line.view_of()) ?? ""
+                pump.size_line.clear()
+                let hex: str = line.split(";").get_cloned(0) ?? line
+                pump.chunk_need = parse_hex(hex.trim()) ?? 0
+                pump.chunk_got = 0
+                pump.chunk_phase = if pump.chunk_need == 0 { 3 } else { 1 }
+            } else if b != 13 {
+                pump.size_line.push_byte(b)
+            }
+            continue
+        }
+        if pump.chunk_phase == 1 {
+            let left: u64 = pump.chunk_need - pump.chunk_got
+            let avail: u64 = data.len() - i
+            let take: u64 = if avail < left { avail } else { left }
+            let piece: Vec<u8> = slice_range(data, i, take)
+            for b in piece { out.push(b) }
+            pump.chunk_got += take
+            i += take
+            if pump.chunk_got >= pump.chunk_need { pump.chunk_phase = 2 }
+            continue
+        }
+        let b: u8 = data[i]
+        i += 1
+        if b == 10 { pump.chunk_phase = 0 }
+    }
+    (out, pump.chunk_phase == 3)
+}
+
+priv fn stream_complete(pump: LivePump) -> bool {
+    if pump.chunked { return pump.chunk_phase == 3 }
+    if pump.remain is .Some(left) { return left == 0 }
+    false
+}
+
+priv fn buffered_complete(pump: LivePump) -> bool {
+    if pump.chunked { return pump.chunk_phase == 3 }
+    if pump.remain is .Some(left) { return pump.body.len() >= left }
+    false
+}
+
+priv fn reply_buffered(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
+        err => {
+            std.sys.Stdio.eprintln("h3 stream id: $err")
+            close_pump(mut server, routes, move pump, false)
+            return
+        },
+    }
+    let payload: Vec<u8> = if pump.chunked {
+        let decoded: (Vec<u8>, bool) = decode_chunked(mut pump, pump.body.view_of())
+        decoded.0
+    } else {
+        std.bytes.Bytes.into_vec(clone_bytes_buf(pump.body))
+    }
+    let headers: Vec<http.h3.Header> = []
+    if !pump.content_type.is_empty() {
+        headers.push(http.h3.Header.new("content-type", pump.content_type))
+    }
+    for pair in pump.origin_headers {
+        if pair.name == "content-type" { continue }
+        push_h3_header(mut headers, pair.name, pair.value)
+    }
+    for pair in pump.extra {
+        push_h3_header(mut headers, pair.name, pair.value)
+    }
+    server.send_response(pump.conn_id, stream_id, http.h3.Response { status: pump.status, headers, body: std.bytes.Bytes.from_vec(payload) }) catch {
+        err => std.sys.Stdio.eprintln("h3 send: $err"),
+    }
+    bp.proxy.close_raw(pump.origin_raw)
+    bp.proxy.finish_h3_stream(routes, pump.request_id, pump.status, pump.body.len())
+}
+
+priv fn end_stream(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
+        err => {
+            std.sys.Stdio.eprintln("h3 stream id: $err")
+            close_pump(mut server, routes, move pump, false)
+            return
+        },
+    }
+    server.send_data(pump.conn_id, stream_id, [], true) catch {
+        err => std.sys.Stdio.eprintln("h3 stream end: $err"),
+    }
+    bp.proxy.close_raw(pump.origin_raw)
+    bp.proxy.finish_h3_stream(routes, pump.request_id, pump.status, pump.bytes_out)
+}
+
+priv fn fail_pump(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, status: u16, body: str) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if pump.sent_headers {
+        end_stream(mut server, routes, move pump)
+        return
+    }
+    let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
+        err => {
+            std.sys.Stdio.eprintln("h3 stream id: $err")
+            close_pump(mut server, routes, move pump, false)
+            return
+        },
+    }
+    server.send_response_bytes(pump.conn_id, stream_id, status, [http.h3.Header.new("content-type", "text/plain")], std.bytes.of_str(body).view_of()) catch {
+        err => std.sys.Stdio.eprintln("h3 send: $err"),
+    }
+    bp.proxy.close_raw(pump.origin_raw)
+    bp.proxy.finish_h3_stream(routes, pump.request_id, status, body.len())
+}
+
+priv fn close_pump(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, send_end: bool) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if send_end && pump.sent_headers {
+        let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
+            err => {
+                std.sys.Stdio.eprintln("h3 stream id: $err")
+                bp.proxy.close_raw(pump.origin_raw)
+                bp.proxy.finish_h3_stream(routes, pump.request_id, pump.status, pump.bytes_out)
+                return
+            },
+        }
+        server.send_data(pump.conn_id, stream_id, [], true) catch {
+            err => std.sys.Stdio.eprintln("h3 stream close: $err"),
+        }
+    }
+    bp.proxy.close_raw(pump.origin_raw)
+    let status: u16 = if pump.status == 0 { 499 } else { pump.status }
+    bp.proxy.finish_h3_stream(routes, pump.request_id, status, pump.bytes_out)
+}
+
+priv fn read_origin(raw: i32) -> (Vec<u8>, bool, bool) needs { std.sys.Net } {
+    if raw < 0 { return ([], true, false) }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, 16_384)
+    let _: i32 = std.os.into_raw(move fd)
+    match got {
+        .Err(err) => {
+            if err.kind == std.sys.IoKind.WouldBlock { return ([], false, true) }
+            ([], true, false)
+        },
+        .Ok(0) => ([], true, false),
+        .Ok(_) => (std.bytes.Bytes.into_vec(move buf), false, false),
+    }
+}
+
+priv fn origin_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.sys.IoError } {
+    std.sys.SocketAddr.parse_ip(host, port) catch {
+        std.Malformed { .. } => {
+            let raw: str = if host.contains(":") && !host.starts_with("[") { "[$host]:$port" } else { "$host:$port" }
+            std.sys.SocketAddr.parse(raw) catch {
+                std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, host),
+            }
+        },
+    }
+}
+
+priv fn find_head_end(buf: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < buf.len() {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_event_stream(content_type: str) -> bool {
+    std.text.ascii_lower_str(content_type.trim()).starts_with("text/event-stream")
+}
+
+priv fn keep_origin_header(name: str) -> bool {
+    if name.is_empty() { return false }
+    if bp.proxy.is_hop_by_hop(name) { return false }
+    if name == "alt-svc" { return false }
+    true
+}
+
+priv fn push_h3_header(mut headers: Vec<http.h3.Header>, name: str, value: str) {
+    let lower: str = std.text.ascii_lower_str(name.trim())
+    if lower.is_empty() || lower.starts_with(":") { return }
+    if bp.proxy.is_hop_by_hop(lower) { return }
+    headers.push(http.h3.Header.new(lower, value))
+}
+
+priv fn parse_hex(raw: str) -> Option<u64> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let n: u64 = 0
+    for c in s.chars() {
+        let d: Option<u64> = hex_digit(c)
+        let .Some(v) = d else { return .None }
+        n = n * 16 + v
+    }
+    .Some(n)
+}
+
+priv fn hex_digit(c: u32) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u64()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u64()) }
+    .None
+}
+
+priv fn slice_after(buf: [u8], start: u64) -> Vec<u8> {
+    if start >= buf.len() { return [] }
+    slice_range(buf, start, buf.len() - start)
+}
+
+priv fn slice_prefix(buf: [u8], take: u64) -> Vec<u8> {
+    slice_range(buf, 0, take)
+}
+
+priv fn slice_range(buf: [u8], start: u64, take: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let end: u64 = if start + take < buf.len() { start + take } else { buf.len() }
+    let i: u64 = start
+    while i < end {
+        out.push(buf[i])
+        i += 1
+    }
+    out
+}
+
+priv fn bytes_to_owned(buf: [u8]) -> Vec<u8> {
+    slice_range(buf, 0, buf.len())
+}
+
+priv fn clone_bytes_buf(buf: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(buf.view_of())
+    out
+}
+
+priv fn clone_pairs(pairs: Vec<bp.config.HeaderPair>) -> Vec<bp.config.HeaderPair> {
+    let out: Vec<bp.config.HeaderPair> = []
+    for pair in pairs {
+        out.push(bp.config.HeaderPair { name: pair.name.clone(), value: pair.value.clone() })
+    }
+    out
+}

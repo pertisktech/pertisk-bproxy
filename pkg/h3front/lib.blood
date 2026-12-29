@@ -43,6 +43,7 @@ pub fn serve_once(
     }
     let pending: Map<u64, PendingReq> = Map.new()
     let clients: Map<u64, str> = Map.new()
+    let pumps: Map<u64, LivePump> = Map.new()
     let running: bool = true
     while running {
         let snap: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.stop, live.tls_generation) }
@@ -58,12 +59,14 @@ pub fn serve_once(
             .Ok(()) => {},
         }
         while bound.next_event() is .Some(ev) {
-            handle_event(mut bound, routes, mut pending, mut clients, default_deny, move ev)
+            handle_event(mut bound, routes, mut pending, mut clients, mut pumps, default_deny, move ev)
         }
+        pump_h3_streams(mut bound, routes, mut pumps)
         bound.flush_all() catch {
             err => std.sys.Stdio.eprintln("h3 flush: $err"),
         }
     }
+    close_all_pumps(mut bound, routes, mut pumps)
     bound.close()
     Shared.release_mutex(move routes)
     0
@@ -74,6 +77,7 @@ priv fn handle_event(
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pending: Map<u64, PendingReq>,
     mut clients: Map<u64, str>,
+    mut pumps: Map<u64, LivePump>,
     default_deny: bool,
     move ev: http.h3.ServerEvent,
 ) needs { quic.Native, http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
@@ -84,7 +88,7 @@ priv fn handle_event(
         .Headers { conn_id, stream_id, headers, fin } => {
             let key: u64 = stream_key(conn_id, stream_id)
             if fin {
-                reply_request(mut server, routes, clients, default_deny, conn_id, stream_id, headers, std.bytes.Bytes.new())
+                reply_request(mut server, routes, clients, mut pumps, default_deny, conn_id, stream_id, headers, std.bytes.Bytes.new())
             } else {
                 pending.insert(key, PendingReq { headers: move headers, body: std.bytes.Bytes.new() })
             }
@@ -101,7 +105,7 @@ priv fn handle_event(
                 pending.shift_remove(key)
                 send_simple(mut server, conn_id, stream_id, 413, "payload too large")
             } else if fin {
-                reply_request(mut server, routes, clients, default_deny, conn_id, stream_id, req.headers, move req.body)
+                reply_request(mut server, routes, clients, mut pumps, default_deny, conn_id, stream_id, req.headers, move req.body)
             } else {
                 pending.insert(key, move req)
             }
@@ -109,14 +113,18 @@ priv fn handle_event(
         .Finished { conn_id, stream_id } => {
             let key: u64 = stream_key(conn_id, stream_id)
             if pending.remove(key) is .Some(req) {
-                reply_request(mut server, routes, clients, default_deny, conn_id, stream_id, req.headers, move req.body)
+                reply_request(mut server, routes, clients, mut pumps, default_deny, conn_id, stream_id, req.headers, move req.body)
             }
         },
         .PeerClosed { conn_id, .. } => {
             clients.shift_remove(conn_id)
             drop_conn_pending(mut pending, conn_id)
+            drop_conn_pumps(mut server, routes, mut pumps, conn_id)
         },
-        .Trailers { .. } | .StreamReset { .. } | .GoAway { .. } | .Datagram { .. } | .SettingsReceived { .. } => {},
+        .StreamReset { conn_id, stream_id, error_code: _ } => {
+            drop_stream_pump(mut server, routes, mut pumps, conn_id, stream_id)
+        },
+        .Trailers { .. } | .GoAway { .. } | .Datagram { .. } | .SettingsReceived { .. } => {},
     }
 }
 
@@ -124,6 +132,7 @@ priv fn reply_request(
     mut server: http.h3.Server,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     clients: Map<u64, str>,
+    mut pumps: Map<u64, LivePump>,
     default_deny: bool,
     conn_id: u64,
     stream_id: quic.StreamId,
@@ -142,8 +151,15 @@ priv fn reply_request(
     let peer: str = clients.lookup(conn_id) ?? "-"
     let client: str = client_from(bag, peer)
     let payload: Vec<u8> = bytes_to_vec(move body)
-    let res: http.Response = bp.proxy.dispatch_h3(routes, default_deny, method, host, path, query, bag, payload, client)
-    send_http_response(mut server, conn_id, stream_id, method, move res)
+    match bp.proxy.plan_h3(routes, default_deny, method, host, path, query, bag, payload, client) {
+        .Reply { response } => send_http_response(mut server, conn_id, stream_id, method, move response),
+        .Stream { job } => {
+            if start_h3_stream(mut pumps, job, conn_id, stream_id) is .Some(failed) {
+                bp.proxy.finish_h3_stream(routes, job.request_id, failed.status, 0)
+                send_http_response(mut server, conn_id, stream_id, method, move failed)
+            }
+        },
+    }
 }
 
 priv fn send_http_response(mut server: http.h3.Server, conn_id: u64, stream_id: quic.StreamId, method: http.Method, move res: http.Response) needs { quic.Native, std.sys.Stdio } {

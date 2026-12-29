@@ -57,6 +57,11 @@ fi
 chown -R pertisk-bproxy:pertisk-bproxy %{_sharedstatedir}/pertisk-bproxy %{_localstatedir}/log/pertisk-bproxy
 chmod 0750 %{_sharedstatedir}/pertisk-bproxy %{_localstatedir}/log/pertisk-bproxy
 if [ -f %{_sysconfdir}/pertisk-bproxy/pertisk-bproxy.conf ]; then
+  if grep -q '^PERTISK_VERSION=' %{_sysconfdir}/pertisk-bproxy/pertisk-bproxy.conf; then
+    sed -i "s/^PERTISK_VERSION=.*/PERTISK_VERSION=%{version}/" %{_sysconfdir}/pertisk-bproxy/pertisk-bproxy.conf
+  else
+    printf '\nPERTISK_VERSION=%s\n' '%{version}' >> %{_sysconfdir}/pertisk-bproxy/pertisk-bproxy.conf
+  fi
   chown root:pertisk-bproxy %{_sysconfdir}/pertisk-bproxy/pertisk-bproxy.conf
 fi
 
