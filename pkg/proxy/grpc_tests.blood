@@ -37,6 +37,17 @@ test "connect json is not grpc" {
     assert is_long_lived(class, "POST", "/api/omni.resources.ResourceService/Watch", bag)
 }
 
+test "sse live path is long lived" {
+    let bag: HeaderBag = HeaderBag { method: "GET", pairs: [] }
+    let class: GrpcClass = classify_grpc(bag, "GET", "/api/live", "admin.blood.pertisk.com", true)
+    assert is_long_lived(class, "GET", "/api/live", bag)
+    let sse: HeaderBag = HeaderBag {
+        method: "GET",
+        pairs: [bp.config.HeaderPair { name: "accept", value: "text/event-stream" }],
+    }
+    assert is_long_lived(class, "GET", "/events", sse)
+}
+
 test "omni ui forces grpc-web on /api native content type" {
     let bag: HeaderBag = bag_ct("POST", "application/grpc")
     let class: GrpcClass = classify_grpc(bag, "POST", "/api/omni.resources.ResourceService/Get", "omni.pertisk.com", true)

@@ -34,6 +34,14 @@ mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$RELEASE_DIR"
 install -m 0755 "$BIN_SRC" "$TOPDIR/SOURCES/pertisk-bproxy"
 install -m 0644 build/rpm/pertisk-bproxy.service "$TOPDIR/SOURCES/pertisk-bproxy.service"
 install -m 0644 build/rpm/pertisk-bproxy.conf "$TOPDIR/SOURCES/pertisk-bproxy.conf"
+# Stamp the RPM version into the unit. The conf file is noreplace, so the unit is
+# what the UI reads after an upgrade.
+sed -i "s/^Environment=PERTISK_VERSION=.*/Environment=PERTISK_VERSION=${VERSION}/" "$TOPDIR/SOURCES/pertisk-bproxy.service"
+if grep -q '^PERTISK_VERSION=' "$TOPDIR/SOURCES/pertisk-bproxy.conf"; then
+  sed -i "s/^PERTISK_VERSION=.*/PERTISK_VERSION=${VERSION}/" "$TOPDIR/SOURCES/pertisk-bproxy.conf"
+else
+  printf '\nPERTISK_VERSION=%s\n' "$VERSION" >> "$TOPDIR/SOURCES/pertisk-bproxy.conf"
+fi
 cp -a admin/dist "$TOPDIR/SOURCES/admin-dist"
 install -m 0644 build/rpm/pertisk-bproxy.spec "$TOPDIR/SPECS/pertisk-bproxy.spec"
 
@@ -43,5 +51,6 @@ rpmbuild -bb \
   --define "_arch $(uname -m)" \
   "$TOPDIR/SPECS/pertisk-bproxy.spec"
 
-find "$TOPDIR/RPMS" -name 'pertisk-bproxy-*.rpm' -exec cp -f {} "$RELEASE_DIR/" \;
-ls -l "$RELEASE_DIR"/pertisk-bproxy-*.rpm
+find "$RELEASE_DIR" -name 'pertisk-bproxy-*.rpm' -delete
+find "$TOPDIR/RPMS" -name "pertisk-bproxy-${VERSION}-*.rpm" -exec cp -f {} "$RELEASE_DIR/" \;
+ls -l "$RELEASE_DIR"/pertisk-bproxy-"${VERSION}"-*.rpm

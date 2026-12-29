@@ -69,6 +69,19 @@ test "rewrite and strip prefix" {
         algorithm: "round-robin",
     }
     assert upstream_path(hit, "/api/x") == "/v1"
+    let identity: bp.router.Hit = bp.router.Hit {
+        route_path: "/",
+        backend: hit.backend.clone(),
+        rewrite: .Some("/"),
+        strip_prefix: .None,
+        forward_client_ip: true,
+        members: [],
+        pool: "",
+        health_path: .None,
+        health_interval_secs: 0,
+        algorithm: "round-robin",
+    }
+    assert upstream_path(identity, "/assets/index.css") == "/assets/index.css"
     let stripped: bp.router.Hit = bp.router.Hit {
         route_path: "/api",
         backend: hit.backend,

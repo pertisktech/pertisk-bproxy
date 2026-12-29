@@ -59,6 +59,10 @@ pub fn metrics_response_sites(c: bp.metrics.Counters, site_h3: Map<str, u64>, si
 /// Apply rewrite or strip-prefix, then keep a leading slash.
 pub fn upstream_path(hit: bp.router.Hit, request_path: str) -> str {
     if hit.rewrite is .Some(rw) {
+        if rw == "/" {
+            if request_path.is_empty() { return "/" }
+            return request_path.clone()
+        }
         if rw.starts_with("/") { return rw.clone() }
         return "/$rw"
     }
@@ -159,7 +163,7 @@ pub layer Engine(
     auto_https: bool,
     https_port: u16,
     downstream_https: bool,
-): http.Exchange needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
+): http.Exchange needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_all_methods(mut b, "/*rest", 1)?
         b.add_with_plan(http.Method.Get, "/healthz", 2, http.BodyPlan.Discard)?
@@ -191,12 +195,6 @@ pub layer Engine(
         }
         if http01_response(routes, req.method(), path) is .Some(chall) {
             return reply_obs(routes, meta.request_id, move chall)
-        }
-        if path == "/metrics" {
-            let snap: (bp.metrics.Counters, Map<str, u64>, Map<str, u64>) = Shared.with_mutex(routes) { mut live =>
-                (clone_counters(live.metrics), clone_u64_map(live.site_h3_requests_total), clone_u64_map(live.site_h2_requests_total))
-            }
-            return reply_obs(routes, meta.request_id, metrics_response_sites(snap.0, snap.1, snap.2))
         }
         let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
         if default_deny && !table.has_host(host) {
@@ -231,7 +229,8 @@ pub layer Engine(
             return reply_obs(routes, meta.request_id, with_pairs(serve_file(root, path, req.method()), hit.security_headers))
         }
         let bag: HeaderBag = bag_from_request(req)
-        let class: GrpcClass = classify_grpc(bag, method_name(req.method()), path, host, omni_enabled())
+        let grpc_cfg: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.omni_grpc, live.grpc_timeout_ms) }
+        let class: GrpcClass = classify_grpc(bag, method_name(req.method()), path, host, grpc_cfg.0)
         if class.grpc {
             mark_obs_grpc(routes, meta.request_id)
             if validate_grpc(method_name(req.method()), false, class) is .Some(reason) {
@@ -266,7 +265,7 @@ pub layer Engine(
             },
         }
         let timed: http.ClientRequest = if is_long_lived(class, method_name(req.method()), path, bag) {
-            built.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: grpc_timeout_ms(), total_ms: 0, idle_ms: 0 })
+            built.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: grpc_cfg.1, total_ms: 0, idle_ms: 0 })
         } else {
             built
         }
@@ -498,7 +497,7 @@ priv fn reply_obs(routes: Shared<Mutex<LiveState>>, request_id: u64, move res: h
 }
 
 priv fn begin_obs(routes: Shared<Mutex<LiveState>>, meta: http.RequestMeta, req: http.Request, host: str, path: str, https: bool) needs { std.sys.Clock } {
-    let probe: bool = is_health_probe(req.method(), path) || path == "/metrics"
+    let probe: bool = is_health_probe(req.method(), path)
     let obs: bp.metrics.Observation = bp.metrics.Observation {
         host: host.clone(),
         path: path.clone(),

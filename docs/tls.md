@@ -22,9 +22,9 @@ Lab certs in `pkg/tlsfront/testdata/` include RSA-2048 leaves (`CA:FALSE`, `serv
 
 ## ACME
 
-Blood 0.0.26 has no ACME package. `bp.acme` talks to the directory with `http.Client` and ES256 JOSE. Staging is the default (`PERTISK_ACME_STAGING` unset or truthy). Override the directory with `PERTISK_ACME_DIRECTORY`. Production Let's Encrypt needs `PERTISK_ACME_STAGING=0` after T20.
+Blood 0.0.26 has no ACME package. `bp.acme` talks to the directory with `http.Client` and ES256 JOSE. Staging is the default (`PERTISK_ACME_STAGING` unset or truthy). Override the directory with `PERTISK_ACME_DIRECTORY`. Production Let's Encrypt needs `PERTISK_ACME_STAGING=0`. The lab RPM sets that in `/etc/pertisk-bproxy/pertisk-bproxy.conf`.
 
-Auto-SSL waits 3s after boot, retries at 120s, then runs on config kick or every 12h. Renewal drops ACME rows that expire within 30 days. Account keys live next to the DB at `acme/account.hex`.
+Auto-SSL waits 3s after boot, retries at 120s, then runs on config kick or every 12h. HTTPS stays bound while Auto-SSL checks or skips a still-valid cert. A new or renewed PEM bumps `tls_generation` and reloads identities. Switching to production reissues when the stored leaf is a staging CA. Renewal drops ACME rows that expire within 30 days. Staging account keys live at `acme/account.hex`. Production uses `acme/account-prod.hex`.
 
 HTTP-01 is the default challenge. Wildcards need DNS-01. DNS providers: Cloudflare, DigitalOcean, Route53, GoDaddy, Linode, Hetzner, DuckDNS, Namecheap, OVH, Google Cloud DNS, Azure, Gandi.
 

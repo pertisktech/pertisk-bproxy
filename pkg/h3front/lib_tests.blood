@@ -19,3 +19,9 @@ test "parses h3 methods" {
     assert bp.proxy.parse_method("NOPE") is .None
 }
 
+test "h3 treats live sse as a long lived stream" {
+    let bag: bp.proxy.HeaderBag = bp.proxy.HeaderBag { method: "GET", pairs: [] }
+    let class: bp.proxy.GrpcClass = bp.proxy.classify_grpc(bag, "GET", "/api/live", "admin.blood.pertisk.com", true)
+    assert bp.proxy.is_long_lived(class, "GET", "/api/live", bag)
+}
+

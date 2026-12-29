@@ -159,7 +159,7 @@ fn acme_due(stage: u64, boot: u64, last: u64, kick: u64, seen: u64, now_ms: u64)
     kick != seen || (now_ms >= last && now_ms - last >= 43_200_000)
 }
 
-fn maybe_auto_ssl(db_path: str, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+fn maybe_auto_ssl(db_path: str, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let now_ms: u64 = std.sys.Clock.now() / 1_000_000
     let snap: (u64, u64, u64, u64, u64) = Shared.with_mutex(routes) { mut live =>
         (live.acme_stage, live.acme_boot_ms, live.acme_last_ms, live.acme_kick, live.acme_seen_kick)
@@ -378,7 +378,7 @@ priv fn serve_http_exchange(
     auto_https: bool,
     https: u16,
     drain: u64,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, http.PipeLane } {
+) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, http.PipeLane } {
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("http nonblocking failed on $path: $kind")
@@ -528,7 +528,7 @@ priv fn serve_management(
     let (bound, handle) = http.BoundServer.from_listener(
         move listener,
         http.BoundAddr.Tcp { addr: 0, port },
-        http.ServerConfig { port, drain_ms: drain },
+        http.ServerConfig { port, tick_ms: .Some(500), drain_ms: drain },
     )
     let watcher: std.sys.SignalWatcher = open_stop_signals() catch {
         std.sys.IoError { path, kind } => {
@@ -539,13 +539,14 @@ priv fn serve_management(
             return 1
         },
     }
+    let live: Shared<Mutex<bp.admin.LiveHub>> = Shared.new_mutex(bp.admin.LiveHub {})
     let served: u8 = 0
     try {
         provide {
-            bp.admin.Front(move routes, state),
-            http.Exchange.FromApp,
-            http.Ticker.None,
-            http.SseHub.None,
+            bp.admin.Front(routes.share(), state.cloned()),
+            bp.admin.LiveFront(routes.share(), state.cloned(), live.share()),
+            bp.admin.LiveTicker(routes.share(), state, live.share()),
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([112u8, 101u8, 114u8, 116u8, 105u8, 115u8, 107u8, 45u8, 98u8, 112u8, 114u8, 111u8, 120u8, 121u8, 45u8, 108u8]), http.SseHubConfig {}),
             http.WorkerLane.None,
             http.PipeLane.None,
         } {
@@ -563,6 +564,8 @@ priv fn serve_management(
     }
     close_signals(move watcher)
     http.ServerHandle.release(move handle)
+    Shared.release_mutex(move routes)
+    Shared.release_mutex(move live)
     served
 }
 
@@ -852,6 +855,7 @@ priv fn serve_https_reload(
                         deny,
                         https,
                         drain,
+                        db_path,
                         move tls_server,
                     )
                     if code != 0 { served = code }
@@ -878,8 +882,9 @@ priv fn serve_https_once(
     deny: bool,
     https: u16,
     drain: u64,
+    db_path: str,
     move tls_server: tls.TlsServer,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, http.PipeLane } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client } {
     let https_listen: str = listen_https_addr()
     let https_fd: std.os.Fd = bind_listen(https_listen) catch {
         std.sys.IoError { path, kind } => {
@@ -928,7 +933,7 @@ priv fn serve_https_once(
     let served: u8 = 0
     scope {
         let watcher = fork {
-            watch_https_generation(watch_routes.share(), watch_handle.share(), seen)
+            watch_https_generation(watch_routes.share(), watch_handle.share(), db_path.clone(), seen)
         }
         try {
             provide {
@@ -966,14 +971,12 @@ priv fn serve_https_once(
     served
 }
 
-priv fn watch_https_generation(move routes: Shared<Mutex<bp.proxy.LiveState>>, move handle: http.ServerHandle, seen: u64) -> u8 needs { std.sys.Clock } {
+priv fn watch_https_generation(move routes: Shared<Mutex<bp.proxy.LiveState>>, move handle: http.ServerHandle, db_path: str, seen: u64) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let running: bool = true
     while running {
-        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
-        let snap: (bool, u64, u64, u64, u64, u64, u64) = Shared.with_mutex(routes) { mut live =>
-            (live.stop, live.tls_generation, live.acme_stage, live.acme_boot_ms, live.acme_last_ms, live.acme_kick, live.acme_seen_kick)
-        }
-        if snap.0 || snap.1 != seen || acme_due(snap.2, snap.3, snap.4, snap.5, snap.6, now_ms) {
+        maybe_auto_ssl(db_path, routes.share())
+        let snap: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.stop, live.tls_generation) }
+        if snap.0 || snap.1 != seen {
             http.ServerHandle.shutdown(handle)
             Shared.release_mutex(move routes)
             http.ServerHandle.release(move handle)
@@ -994,7 +997,10 @@ pub fn main() -> u8 {
             let watch: bool = env_flag("ROUTES_WATCH", true)
             let live: bp.proxy.LiveState = load_live(path, watch)?
             live.security = bp.security.Runtime.load()
+            live.omni_grpc = bp.proxy.omni_enabled()
+            live.grpc_timeout_ms = bp.proxy.grpc_timeout_ms()
             live.acme_boot_ms = std.sys.Clock.now() / 1_000_000
+            live.acme_directory = bp.acme.directory_url()
             let store_path: str = db_path()
             boot_store(store_path, mut live)
             let listen: str = env_or("LISTEN_HTTP", env_or("PERTISK_HTTP_ADDR", "0.0.0.0:8080"))

@@ -81,12 +81,6 @@ priv fn dispatch_h3_inner(
     if http01_response(routes, method, path) is .Some(chall) {
         return chall
     }
-    if path == "/metrics" {
-        let snap: (bp.metrics.Counters, Map<str, u64>, Map<str, u64>) = Shared.with_mutex(routes) { mut live =>
-            (clone_counters(live.metrics), clone_u64_map(live.site_h3_requests_total), clone_u64_map(live.site_h2_requests_total))
-        }
-        return metrics_response_sites(snap.0, snap.1, snap.2)
-    }
     let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
     if default_deny && !table.has_host(host) {
         return http.Response.text(404, "not found")
@@ -116,6 +110,16 @@ priv fn dispatch_h3_inner(
     if is_websocket_bag(bag) {
         return with_pairs(http.Response.text(501, "websocket over http/3 is not available"), hit.security_headers)
     }
+    let grpc_cfg: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.omni_grpc, live.grpc_timeout_ms) }
+    let class: GrpcClass = classify_grpc(bag, method_name(method), path, host, grpc_cfg.0)
+    if class.grpc {
+        if validate_grpc(method_name(method), false, class) is .Some(reason) {
+            return with_pairs(grpc_error_response(class, reason), hit.security_headers)
+        }
+    }
+    if is_long_lived(class, method_name(method), path, bag) {
+        return with_pairs(http.Response.text(501, "streaming over http/3 is not available"), hit.security_headers)
+    }
     let globals: bp.config.EdgeGlobals = table.globals
     if method == http.Method.Get && hit.auth.is_none() && bp.edge.cache_enabled(globals, hit.cache) {
         let key: str = bp.edge.cache_key(host, path_and_query(path, query))
@@ -142,7 +146,7 @@ priv fn dispatch_h3_inner(
 }
 
 priv fn begin_obs_h3(routes: Shared<Mutex<LiveState>>, request_id: u64, method: http.Method, host: str, path: str, client: str, bytes_in: u64) needs { std.sys.Clock } {
-    let probe: bool = is_health_probe(method, path) || path == "/metrics"
+    let probe: bool = is_health_probe(method, path)
     let obs: bp.metrics.Observation = bp.metrics.Observation {
         host: host.clone(),
         path: path.clone(),
@@ -203,7 +207,7 @@ priv fn build_upstream_h3(
     if body.len() > 0 {
         creq = creq.with_bytes_body(clone_bytes(body))
     }
-    creq.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 0, idle_ms: 0 })
+    creq.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 })
 }
 
 priv fn inject_forwarded_h3(mut creq: http.ClientRequest, host: str, forward_client_ip: bool, bag: HeaderBag) fails { http.InvalidHeader } {

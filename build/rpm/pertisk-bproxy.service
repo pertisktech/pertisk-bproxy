@@ -9,6 +9,7 @@ Type=simple
 User=pertisk-bproxy
 Group=pertisk-bproxy
 WorkingDirectory=/var/lib/pertisk-bproxy
+Environment=PERTISK_VERSION=0.1.0
 EnvironmentFile=-/etc/pertisk-bproxy/pertisk-bproxy.conf
 ExecStart=/usr/bin/pertisk-bproxy
 Restart=always

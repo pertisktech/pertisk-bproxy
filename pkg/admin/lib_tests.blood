@@ -41,6 +41,12 @@ test "login admin/admin then authorized GET /api/config" {
             assert check.status == 200
             let checked: AuthCheckBody = check.json()?
             assert checked.authenticated
+            let mgmt: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/management").with_bearer(body.token)?)?
+            assert mgmt.status == 200
+            let info: str = mgmt.text()?
+            assert info.contains("\"hostname\":")
+            assert info.contains("\"cpu_count\":")
+            assert info.contains("\"ipv4_addrs\":")
         }
     }
 }
@@ -80,6 +86,50 @@ test "PUT /api/config changes a live route" {
     }
 }
 
+test "stamped version is reported by /api/version" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-version")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        let state: State = State { db_path: path, version: "0.2.27" }
+        provide { Front(routes.share(), state), http.Call.Loopback } {
+            let version: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/version"))?
+            assert version.status == 200
+            assert version.text()?.contains("\"version\":\"0.2.27\"")
+        }
+    }
+}
+
+test "GET /api/config fills tls expires_at from the certificate row" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-expiry")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            defer bp.store.Store.close(move store)
+            let _ = store.add_certificate_expiring(["*.example.com"], "CERT", "KEY", "acme", .Some("2027-03-03T03:16:14Z"))?
+            let saved: str = "{\"sites\":[{\"host\":\"admin.example.com\",\"backend\":\"origin\"}],\"backends\":[{\"name\":\"origin\",\"upstreams\":[\"127.0.0.1:9\"]}],\"tls\":[{\"hosts\":[\"*.example.com\"],\"source\":{\"type\":\"acme\",\"challenge\":\"dns01\"}}]}"
+            store.save_current_config(saved)?
+        }
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false, config_json: "{\"sites\":[{\"host\":\"admin.example.com\",\"backend\":\"origin\"}],\"backends\":[{\"name\":\"origin\",\"upstreams\":[\"127.0.0.1:9\"]}],\"tls\":[{\"hosts\":[\"*.example.com\"],\"source\":{\"type\":\"acme\",\"challenge\":\"dns01\"}}]}" }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        provide { Front(routes.share(), State.lab(path)), http.Call.Loopback } {
+            let login: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin\"}"))?
+            assert login.status == 200
+            let session: LoginOk = login.json()?
+            let cfg: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/config").with_bearer(session.token)?)?
+            assert cfg.status == 200
+            let text: str = cfg.text()?
+            assert text.contains("\"expires_at\":\"2027-03-03T03:16:14Z\"")
+        }
+    }
+}
+
 test "ui_config_json converts legacy YAML routes into sites" {
     let json: str = ui_config_json("routes:\n  - host: app.example.com\n    path: /\n    path_type: prefix\n    upstream: http://127.0.0.1:18081\n")
     assert json.contains("\"sites\"")
@@ -113,6 +163,9 @@ test "SPA serves dist files and falls back to index.html" {
             let spa: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/sites"))?
             assert spa.status == 200
             assert spa.text()?.contains("admin")
+            let metrics_page: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/metrics"))?
+            assert metrics_page.status == 200
+            assert metrics_page.text()?.contains("admin")
             let icon: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/favicon.ico"))?
             assert icon.status == 200
             assert icon.bytes().len() == 4
@@ -174,6 +227,39 @@ jwt_secret: global-secret
     }
 }
 
+test "GET /api/live accepts the session query token" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-live")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("proxy.sqlite")?
+        {
+            let store: bp.store.Store = bp.store.Store.open(path)?
+            bp.store.Store.close(move store)
+        }
+        let live: bp.proxy.LiveState = bp.proxy.LiveState { table: bp.router.RouteTable {}, path: "", watch: false }
+        let routes: Shared<Mutex<bp.proxy.LiveState>> = Shared.new_mutex(move live)
+        defer Shared.release_mutex(move routes)
+        provide { Front(routes.share(), State.lab(path)), http.Call.Loopback } {
+            let denied: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/live?channels=config"))?
+            assert denied.status == 401
+            let login: http.ClientResponse = http.Call.execute(http.ClientRequest.post("http://local/api/auth/login").with_json_body("{\"username\":\"admin\",\"password\":\"admin\"}"))?
+            assert login.status == 200
+            let session: LoginOk = login.json()?
+            let query_only: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/config?token=${session.token}"))?
+            assert query_only.status == 401
+            let live_url: str = "http://local/api/live?token=${session.token}&channels=config%2Cmanagement%2Cmetrics"
+            let feed: http.ClientResponse = http.Call.execute(http.ClientRequest.get(live_url))?
+            assert feed.status == 200
+            let body: str = feed.text()?
+            assert body.contains("\"channel\":\"config\"")
+            assert body.contains("\"channel\":\"management\"")
+            assert body.contains("\"channel\":\"metrics\"")
+            let missing: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/live?token=${session.token}"))?
+            assert missing.status == 400
+        }
+    }
+}
+
 test "public health and CORS preflight" {
     provide { std.sys.Host } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-health")?
@@ -187,6 +273,7 @@ test "public health and CORS preflight" {
             assert health.status == 200
             let version: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/api/version"))?
             assert version.status == 200
+            assert version.text()?.contains("\"version\":\"0.1.0\"")
             let hz: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://local/healthz"))?
             assert hz.status == 200
         }

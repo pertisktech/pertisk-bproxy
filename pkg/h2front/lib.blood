@@ -12,7 +12,7 @@ pub fn serve_once(
     move tls_server: tls.TlsServer,
     default_deny: bool,
     seen_generation: u64,
-) -> u8 needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let https_fd: std.os.Fd = bind_listen(listen) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("https bind failed on $path: $kind")
@@ -36,11 +36,8 @@ pub fn serve_once(
     }
     let running: bool = true
     while running {
-        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
-        let snap: (bool, u64, u64, u64, u64, u64, u64) = Shared.with_mutex(routes) { mut live =>
-            (live.stop, live.tls_generation, live.acme_stage, live.acme_boot_ms, live.acme_last_ms, live.acme_kick, live.acme_seen_kick)
-        }
-        if snap.0 || snap.1 != seen_generation || acme_due(snap.2, snap.3, snap.4, snap.5, snap.6, now_ms) {
+        let snap: (bool, u64) = Shared.with_mutex(routes) { mut live => (live.stop, live.tls_generation) }
+        if snap.0 || snap.1 != seen_generation {
             running = false
             continue
         }
@@ -59,22 +56,12 @@ pub fn serve_once(
     0
 }
 
-priv fn acme_due(stage: u64, boot: u64, last: u64, kick: u64, seen: u64, now_ms: u64) -> bool {
-    if stage == 0 {
-        return now_ms >= boot && now_ms - boot >= 3_000
-    }
-    if stage == 1 {
-        return now_ms >= last && now_ms - last >= 120_000
-    }
-    kick != seen || (now_ms >= last && now_ms - last >= 43_200_000)
-}
-
 priv fn handle_conn(
     move fd: std.os.Fd,
     server: tls.TlsServer,
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     default_deny: bool,
-) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), 10_000)
     let accepted: Result<http.Negotiated, http.FetchError> = try http.accept_tls(move fd, server, http.H2Config.streaming(), deadline)
     match accepted {
@@ -90,16 +77,18 @@ priv fn handle_conn(
     }
 }
 
-priv fn serve_h1(move peer: http.H1Server, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+priv fn serve_h1(move peer: http.H1Server, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let handler: HttpsH1 = HttpsH1 { routes: routes.share(), deny: default_deny }
     http.H1Server.serve(move peer, mut handler, http.Config { max_body: 33_554_432, max_headers: 128, idle_ms: 3_600_000, write_ms: 300_000 }) catch {
-        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {},
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+            std.sys.Stdio.eprintln("https http/1.1 serve failed")
+        },
     }
     Shared.release_mutex(move handler.routes)
     Shared.release_mutex(move routes)
 }
 
-priv fn serve_h2(move peer: http.H2Socket, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+priv fn serve_h2(move peer: http.H2Socket, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let pending: Map<u32, PendingH2> = Map.new()
     let running: bool = true
     while running {
@@ -135,7 +124,7 @@ priv fn handle_h2_event(
     mut pending: Map<u32, PendingH2>,
     default_deny: bool,
     move ev: http.H2StreamEvent,
-) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     match move ev {
         .Headers { stream, headers, end_stream } => {
             if end_stream {
@@ -148,7 +137,7 @@ priv fn handle_h2_event(
             let req: PendingH2 = pending.shift_remove(stream) ?? PendingH2 {}
             for b in bytes { req.body.push(b) }
             peer.release_stream_capacity(stream, bytes.len()) catch {
-                http.H2Error { .. } => {},
+                http.H2Error { .. } => std.sys.Stdio.eprintln("https http/2 stream capacity release failed"),
             }
             if req.body.len() > 33_554_432 {
                 send_h2_simple(mut peer, stream, 413, "payload too large")
@@ -178,7 +167,7 @@ priv fn reply_h2(
     headers: Vec<http.H2Field>,
     body: Vec<u8>,
     trailers: Vec<bp.config.HeaderPair>,
-) needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let method_name: str = find_h2(headers, ":method") ?? "GET"
     let .Some(method) = bp.proxy.parse_method(method_name) else {
         send_h2_simple(mut peer, stream, 501, "unsupported method")

@@ -245,6 +245,30 @@ backends:
     assert hit.security.waf.use_builtin_rules
 }
 
+test "ui default rewrite slash keeps request paths" {
+    let yaml: str = """
+sites:
+  - host: admin.example.com
+    backend: admin
+    routes:
+      - path: /
+        path_type: Prefix
+        rewrite: /
+backends:
+  - name: admin
+    upstreams:
+      - addr: "127.0.0.1:9080"
+"""
+    let doc: bp.config.Document = bp.config.load_from_str(yaml)?
+    let table: RouteTable = from_document(doc)?
+    let hit: Hit = table.match_hit("admin.example.com", "/assets/app.css") ?? Hit {
+        route_path: "",
+        backend: sample_backend("x"),
+    }
+    assert hit.rewrite.is_none()
+    assert hit.strip_prefix.is_none()
+}
+
 test "unknown host is denied by has_host" {
     let table: RouteTable = table_one("app.example.com", "/", .Prefix, "up:80")
     assert table.has_host("app.example.com")

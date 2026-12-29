@@ -320,9 +320,11 @@ priv fn make_pool_route(
     let strip: Option<str> = .None
     let stored_rewrite: Option<str> = rewrite.clone()
     if rewrite is .Some(rw) {
-        if rw == "/" && path != "/" {
-            strip = .Some(trim_trailing_slash(path))
+        if rw == "/" {
             stored_rewrite = .None
+            if path != "/" {
+                strip = .Some(trim_trailing_slash(path))
+            }
         }
     }
     Route {

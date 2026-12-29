@@ -23,10 +23,11 @@ pub fn dispatch_front(
     client: str,
     https: bool,
     h2: bool,
-) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
     begin_obs_front(routes, request_id, method, host, path, client, body.len(), https, h2)
-    let class: GrpcClass = classify_grpc(bag, method_name(method), path, host, omni_enabled())
+    let omni: bool = Shared.with_mutex(routes) { mut live => live.omni_grpc }
+    let class: GrpcClass = classify_grpc(bag, method_name(method), path, host, omni)
     if class.grpc { mark_obs_grpc(routes, request_id) }
     let answered: FrontReply = dispatch_front_inner(routes, default_deny, request_id, method, host, path, query, bag, body, trailers, client, https, h2, class)
     let with_alt: FrontReply = with_alt_svc_front(routes, request_id, move answered)
@@ -80,7 +81,7 @@ priv fn dispatch_front_inner(
     https: bool,
     h2: bool,
     class: GrpcClass,
-) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if looks_unmatched_front(path) {
         let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
         if table.match_hit(host, path) is .Some(matched) {
@@ -95,12 +96,6 @@ priv fn dispatch_front_inner(
     }
     if http01_response(routes, method, path) is .Some(chall) {
         return reply_from_response(move chall)
-    }
-    if path == "/metrics" {
-        let snap: (bp.metrics.Counters, Map<str, u64>, Map<str, u64>) = Shared.with_mutex(routes) { mut live =>
-            (clone_counters(live.metrics), clone_u64_map(live.site_h3_requests_total), clone_u64_map(live.site_h2_requests_total))
-        }
-        return reply_from_response(metrics_response_sites(snap.0, snap.1, snap.2))
     }
     let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
     if default_deny && !table.has_host(host) {
@@ -152,9 +147,9 @@ priv fn dispatch_front_inner(
         begin_edge(routes, request_id, client, host, hit, .None)
     }
     let fetched: FrontReply = if uses_h2_upstream(class) || is_h2c_only_upstream(hit.backend.host, hit.backend.port) {
-        fetch_h2_origin(method, host, path, query, bag, body, trailers, hit, https, class)
+        fetch_h2_origin(routes, method, host, path, query, bag, body, trailers, hit, https, class)
     } else {
-        let built: http.ClientRequest = build_upstream_front(method, host, path, query, bag, body, hit, https, class) catch {
+        let built: http.ClientRequest = build_upstream_front(routes, method, host, path, query, bag, body, hit, https, class) catch {
             http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
                 return reply_from_response(http.Response.text(400, "invalid header"))
             },
@@ -165,7 +160,7 @@ priv fn dispatch_front_inner(
 }
 
 priv fn begin_obs_front(routes: Shared<Mutex<LiveState>>, request_id: u64, method: http.Method, host: str, path: str, client: str, bytes_in: u64, https: bool, h2: bool) needs { std.sys.Clock } {
-    let probe: bool = is_health_probe(method, path) || path == "/metrics"
+    let probe: bool = is_health_probe(method, path)
     let obs: bp.metrics.Observation = bp.metrics.Observation {
         host: host.clone(),
         path: path.clone(),
@@ -205,6 +200,7 @@ priv fn clone_bag_front(bag: HeaderBag) -> HeaderBag {
 }
 
 priv fn build_upstream_front(
+    routes: Shared<Mutex<LiveState>>,
     method: http.Method,
     host: str,
     path: str,
@@ -214,7 +210,7 @@ priv fn build_upstream_front(
     hit: bp.router.Hit,
     https: bool,
     class: GrpcClass,
-) -> http.ClientRequest needs { std.sys.Env } fails { http.InvalidHeader } {
+) -> http.ClientRequest fails { http.InvalidHeader } {
     let fwd_path: str = upstream_path(hit, path)
     let url: str = origin_url(hit.backend, fwd_path, query)
     let creq: http.ClientRequest = http.ClientRequest.new(method, url)
@@ -229,7 +225,8 @@ priv fn build_upstream_front(
     if body.len() > 0 {
         creq = creq.with_bytes_body(clone_bytes(body))
     }
-    let timeout_ms: u64 = if is_long_lived(class, method_name(method), path, bag) { grpc_timeout_ms() } else { 30_000 }
+    let grpc_ms: u64 = Shared.with_mutex(routes) { mut live => live.grpc_timeout_ms }
+    let timeout_ms: u64 = if is_long_lived(class, method_name(method), path, bag) { grpc_ms } else { 30_000 }
     creq.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: timeout_ms, total_ms: 0, idle_ms: 0 })
 }
 
@@ -275,6 +272,7 @@ priv fn fetch_origin_front(req: http.ClientRequest) -> http.Response needs { htt
 }
 
 priv fn fetch_h2_origin(
+    routes: Shared<Mutex<LiveState>>,
     method: http.Method,
     host: str,
     path: str,
@@ -285,14 +283,14 @@ priv fn fetch_h2_origin(
     hit: bp.router.Hit,
     https: bool,
     class: GrpcClass,
-) -> FrontReply needs { http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> FrontReply needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let native: bool = uses_h2_upstream(class)
     let fwd: str = native_upstream_path(upstream_path(hit, path), native)
     let url_text: str = origin_url(hit.backend, fwd, query)
     let url: http.Url = http.parse_url(url_text) catch {
         http.BadUrl { .. } => return reply_from_response(http.Response.text(502, "bad gateway")),
     }
-    let timeout_ms: u64 = grpc_timeout_ms()
+    let timeout_ms: u64 = Shared.with_mutex(routes) { mut live => live.grpc_timeout_ms }
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
     let roots: tls.TrustStore = if hit.backend.use_tls {
         tls.TrustStore.system() catch {

@@ -1,0 +1,171 @@
+namespace bp.admin
+
+priv const MAX_LIVE_CONNECTIONS: u64 = 64
+priv const LIVE_HEARTBEAT_MS: u64 = 15_000
+priv const LIVE_TOPIC: str = "admin-live"
+
+/// In-memory registry of open `/api/live` EventSource connections.
+pub struct LiveHub {
+    pub conns: Map<u64, LiveConn> = Map.new(),
+}
+
+/// One live SSE subscriber and the channels it asked for.
+pub struct LiveConn {
+    pub slot: u32,
+    pub gen: u32,
+    pub channels: Vec<str>,
+    pub last_payload: Map<str, str> = Map.new(),
+    pub last_sent_ms: Map<str, u64> = Map.new(),
+}
+
+/// Management Exchange that streams `/api/live` and lifts the rest through [[http.App]].
+pub layer LiveFront(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, move live: Shared<Mutex<LiveHub>>): http.Exchange needs { http.App, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(unmatched) {
+            let path: str = req_path(req)
+            if path == "/api/live" && req.method() == http.Method.Get {
+                return live_exchange(routes, state, live, meta, req)
+            }
+            if path == "/api" || path.starts_with("/api/") {
+                return http.Outcome.Reply(with_live_cors(json_error(404, "API route not found: $path")))
+            }
+            return http.Outcome.Reply(move unmatched)
+        }
+        let path: str = req_path(req)
+        if path == "/api/live" && req.method() == http.Method.Get {
+            return live_exchange(routes, state, live, meta, req)
+        }
+        http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        drop_live(live, meta.conn_id)
+    }
+}
+
+/// Pushes live channel snapshots to open EventSource connections.
+pub layer LiveTicker(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, move live: Shared<Mutex<LiveHub>>): http.Ticker needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        publish_due(routes, state, live, now_ms)
+        http.TickAction.Continue
+    }
+}
+
+priv fn live_exchange(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if no_conn(meta.conn_id) || !http.SseHub.is_active() {
+        return http.Outcome.Reply(with_live_cors(handle_live_reply(routes, state, req)))
+    }
+    if live_session(state, req) is .None {
+        return http.Outcome.Reply(with_live_cors(json_error(401, "unauthorized")))
+    }
+    let channels: Vec<str> = live_channels(req)
+    if channels.is_empty() {
+        return http.Outcome.Reply(with_live_cors(json_error(400, "channels required")))
+    }
+    let count: u64 = Shared.with_mutex(live) { mut hub => hub.conns.len() }
+    if count >= MAX_LIVE_CONNECTIONS {
+        return http.Outcome.Reply(with_live_cors(json_error(503, "too many live connections")))
+    }
+    let conn: http.ConnId = meta.conn_id
+    let subscribed: bool = http.SseHub.subscribe(conn, LIVE_TOPIC)
+    if !subscribed {
+        return http.Outcome.Reply(with_live_cors(json_error(503, "too many live connections")))
+    }
+    Shared.with_mutex(live) { mut hub =>
+        hub.conns.insert(conn.raw(), LiveConn { slot: conn.slot, gen: conn.gen, channels: clone_strs(channels) })
+    }
+    push_live_snapshots(routes, state, live, conn, 0, true)
+    http.Outcome.Sse { head: sse_head(), config: http.SseConfig { heartbeat_ms: LIVE_HEARTBEAT_MS } }
+}
+
+priv fn sse_head() -> http.ResponseHead {
+    http.ResponseHead.sse()
+}
+
+priv fn with_live_cors(move res: http.Response) -> http.Response {
+    res.with_header("Access-Control-Allow-Origin", "*")
+}
+
+priv fn drop_live(live: Shared<Mutex<LiveHub>>, conn: http.ConnId) {
+    if no_conn(conn) { return }
+    Shared.with_mutex(live) { mut hub =>
+        let _ = hub.conns.remove(conn.raw())
+    }
+}
+
+priv fn publish_due(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, now_ms: u64) needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let keys: Vec<u64> = Shared.with_mutex(live) { mut hub => live_keys(hub) }
+    for key in keys {
+        let conn: Option<http.ConnId> = Shared.with_mutex(live) { mut hub => live_conn_id(hub, key) }
+        if conn is .Some(id) {
+            push_live_snapshots(routes, state, live, id, now_ms, false)
+        }
+    }
+}
+
+priv fn no_conn(conn: http.ConnId) -> bool {
+    conn.slot == 0 && conn.gen == 0
+}
+
+priv fn live_keys(hub: LiveHub) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for key in hub.conns.keys_view() {
+        keys.push(key)
+    }
+    keys
+}
+
+priv fn live_conn_id(hub: LiveHub, key: u64) -> Option<http.ConnId> {
+    if hub.conns.lookup(key) is .Some(row) {
+        return .Some(http.ConnId { slot: row.slot, gen: row.gen })
+    }
+    .None
+}
+
+priv fn push_live_snapshots(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, live: Shared<Mutex<LiveHub>>, conn: http.ConnId, now_ms: u64, force: bool) needs { http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let channels: Vec<str> = Shared.with_mutex(live) { mut hub => live_channels_of(hub, conn.raw()) }
+    for channel in channels {
+        let name: str = channel.clone()
+        let due: bool = force || Shared.with_mutex(live) { mut hub => live_channel_due(hub, conn.raw(), name, now_ms) }
+        if !due { continue }
+        let payload: str = live_event_data(name, live_channel_json(routes, state, name))
+        let changed: bool = force || Shared.with_mutex(live) { mut hub => live_payload_changed(hub, conn.raw(), name, payload) }
+        if changed {
+            let _ = http.SseHub.push_to(conn, http.SseFrame.data(payload.clone()))
+        }
+        Shared.with_mutex(live) { mut hub =>
+            remember_live(mut hub, conn.raw(), name.clone(), payload.clone(), now_ms)
+        }
+    }
+}
+
+priv fn live_channels_of(hub: LiveHub, key: u64) -> Vec<str> {
+    if hub.conns.lookup(key) is .Some(row) {
+        return clone_strs(row.channels)
+    }
+    []
+}
+
+priv fn live_channel_due(hub: LiveHub, key: u64, channel: str, now_ms: u64) -> bool {
+    let .Some(row) = hub.conns.lookup(key) else { return false }
+    let .Some(sent) = row.last_sent_ms.lookup(channel) else { return true }
+    now_ms >= sent && now_ms - sent >= live_channel_interval_ms(channel)
+}
+
+priv fn live_payload_changed(hub: LiveHub, key: u64, channel: str, payload: str) -> bool {
+    let .Some(row) = hub.conns.lookup(key) else { return false }
+    let .Some(prev) = row.last_payload.lookup(channel) else { return true }
+    prev != payload
+}
+
+priv fn remember_live(mut hub: LiveHub, key: u64, move channel: str, move payload: str, now_ms: u64) {
+    if hub.conns.get_view(key) is .None { return }
+    let .Some(row) = hub.conns.remove(key) else { return }
+    row.last_payload.insert(channel.clone(), move payload)
+    row.last_sent_ms.insert(move channel, now_ms)
+    hub.conns.insert(key, row)
+}

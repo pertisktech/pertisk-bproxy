@@ -1,7 +1,7 @@
 namespace bp.acme
 
 /// Run one Auto-SSL obtain/renew sweep against the live config and SQLite store.
-pub fn auto_ssl_pass(db_path: str, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn auto_ssl_pass(db_path: str, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let json: str = Shared.with_mutex(routes) { mut live => live_config(live) }
     if json.trim().is_empty() {
         std.sys.Stdio.eprintln("Auto-SSL: no live config; certificate was not generated")
@@ -41,7 +41,7 @@ priv fn live_config(live: bp.proxy.LiveState) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn sweep(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn sweep(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let rows: Vec<bp.store.CertificateRow> = store.list_certificates() catch {
         bp.store.Error { message } => {
             std.sys.Stdio.eprintln("Auto-SSL: list certificates failed: $message; certificate was not generated")
@@ -79,7 +79,7 @@ priv fn sweep(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, 
     Shared.release_mutex(move routes)
 }
 
-priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, entry: bp.config.TlsEntry, rows: Vec<bp.store.CertificateRow>, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Document, entry: bp.config.TlsEntry, rows: Vec<bp.store.CertificateRow>, move routes: Shared<Mutex<bp.proxy.LiveState>>) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let hosts: Vec<str> = trim_hosts(entry.hosts)
     if hosts.is_empty() {
         std.sys.Stdio.eprintln("Auto-SSL: TLS entry has no hosts; certificate was not generated")
@@ -93,13 +93,13 @@ priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Doc
         Shared.release_mutex(move routes)
         return
     }
-    if valid_acme(rows, order) {
+    let directory: str = Shared.with_mutex(routes) { mut live => live.acme_directory.clone() }
+    if valid_acme(rows, order, directory) {
         std.sys.Stdio.eprintln("Auto-SSL: valid certificate already present for ${join_hosts(order)}")
-        Shared.with_mutex(routes) { mut live => bp.proxy.bump_tls(mut live) }
         Shared.release_mutex(move routes)
         return
     }
-    drop_stale(mut store, rows, order, routes)
+    drop_stale(mut store, rows, order, directory, routes)
     let email: str = entry_email(entry, doc)
     if email.is_empty() {
         std.sys.Stdio.eprintln("Auto-SSL: ACME email missing for ${join_hosts(order)}; certificate was not generated")
@@ -107,7 +107,7 @@ priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Doc
         return
     }
     std.sys.Stdio.eprintln("Auto-SSL: obtaining certificate for ${join_hosts(order)} challenge=${entry.challenge}")
-    let account_path: str = account_key_path(db_path)
+    let account_path: str = account_key_for(db_path, directory)
     let account: [u8; 32] = load_account_key(account_path) catch {
         Error { message } => {
             std.sys.Stdio.eprintln("Auto-SSL: account key: $message; certificate was not generated")
@@ -130,7 +130,7 @@ priv fn obtain_entry(mut store: bp.store.Store, db_path: str, doc: bp.config.Doc
             hosts: order.clone(),
             email,
             challenge,
-            directory: directory_url(),
+            directory: Shared.with_mutex(routes) { mut live => live.acme_directory.clone() },
         },
         account,
         cert_key,
@@ -172,11 +172,11 @@ priv fn drop_uploaded(mut store: bp.store.Store, rows: Vec<bp.store.CertificateR
     }
 }
 
-priv fn drop_stale(mut store: bp.store.Store, rows: Vec<bp.store.CertificateRow>, order: Vec<str>, routes: Shared<Mutex<bp.proxy.LiveState>>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn drop_stale(mut store: bp.store.Store, rows: Vec<bp.store.CertificateRow>, order: Vec<str>, directory: str, routes: Shared<Mutex<bp.proxy.LiveState>>) needs { std.sys.Fs, std.sys.Clock } {
     for row in rows {
         if !eq_ignore(row.source_type, "acme") { continue }
         if !covers_all(row.hosts, order) { continue }
-        if acme_valid_row(row, order) { continue }
+        if acme_valid_row(row, order, directory) { continue }
         let _ = store.delete_certificate(row.id) catch {
             bp.store.Error { .. } => false,
         }
@@ -184,20 +184,26 @@ priv fn drop_stale(mut store: bp.store.Store, rows: Vec<bp.store.CertificateRow>
     }
 }
 
-priv fn valid_acme(rows: Vec<bp.store.CertificateRow>, order: Vec<str>) -> bool needs { std.sys.Clock } {
+priv fn valid_acme(rows: Vec<bp.store.CertificateRow>, order: Vec<str>, directory: str) -> bool needs { std.sys.Clock } {
     for row in rows {
-        if acme_valid_row(row, order) { return true }
+        if acme_valid_row(row, order, directory) { return true }
     }
     false
 }
 
-priv fn acme_valid_row(row: bp.store.CertificateRow, order: Vec<str>) -> bool needs { std.sys.Clock } {
+priv fn acme_valid_row(row: bp.store.CertificateRow, order: Vec<str>, directory: str) -> bool needs { std.sys.Clock } {
     if !eq_ignore(row.source_type, "acme") { return false }
     let .Some(exp) = row.expires_at else { return false }
     let expiry: str = exp.clone()
     if expiry.trim().is_empty() { return false }
     if expires_within_days(.Some(expiry), 0) { return false }
+    if directory_wants_public_trust(directory) && cert_is_staging(row.cert_pem) { return false }
     covers_all(row.hosts, order)
+}
+
+priv fn directory_wants_public_trust(directory: str) -> bool {
+    let url: str = directory.trim().clone()
+    url.contains("acme-v02.api.letsencrypt.org") && !url.contains("acme-staging")
 }
 
 priv fn tls_intersects(entries: Vec<bp.config.TlsEntry>, hosts: Vec<str>) -> bool {
@@ -336,9 +342,16 @@ priv fn clone_map(src: Map<str, str>) -> Map<str, str> {
     out
 }
 
-/// Account key path next to the SQLite file.
+/// Staging account key path next to the SQLite file.
 pub fn account_key_path(db_path: str) -> str {
     std.path.join(bp.store.data_dir(db_path), "acme/account.hex")
+}
+
+priv fn account_key_for(db_path: str, directory: str) -> str {
+    if directory_wants_public_trust(directory) {
+        return std.path.join(bp.store.data_dir(db_path), "acme/account-prod.hex")
+    }
+    account_key_path(db_path)
 }
 
 priv fn trim_hosts(hosts: Vec<str>) -> Vec<str> {

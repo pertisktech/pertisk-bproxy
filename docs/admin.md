@@ -4,7 +4,7 @@ Blood toolchain 0.0.26. `pkg/admin` serves the React admin HTTP API on `PERTISK_
 
 ## Auth
 
-The current admin stores a Bearer token in `localStorage` (`pertisk_token`). Login is `POST /api/auth/login` with `{username,password}` and returns `{token,username,expires_in}`. Protected routes expect `Authorization: Bearer <token>`.
+The current admin stores a Bearer token in `localStorage` (`pertisk_token`). Login is `POST /api/auth/login` with `{username,password}` and returns `{token,username,expires_in}`. Protected routes expect `Authorization: Bearer <token>`. `GET /api/live` also accepts `?token=` because EventSource cannot set headers.
 
 Blood 0.0.26 has no bcrypt package. Verify and hash go through the system `htpasswd` (`-vb` / `-nbBC 12`). Fresh databases still seed `admin` / `admin` with the Rust `$2y$12$` hash.
 
@@ -16,7 +16,9 @@ Sessions live in SQLite. TTL is `PERTISK_SESSION_TTL_SECS` (default 86400).
 
 `PUT /api/config` saves JSON under `proxy_config.current` and swaps the live route table. File watching stops after an admin PUT so the data plane keeps the new routes.
 
-`GET /api/config` returns the React `sites` / `backends` / `tls` document. Legacy YAML `routes:` files are converted so the Sites page can list them.
+`GET /api/config` returns the React `sites` / `backends` / `tls` document. Legacy YAML `routes:` files are converted so the Sites page can list them. TLS rows include `expires_at` from the matching certificate so the UI can show Online instead of Pending.
+
+`GET /api/version` and `/api/management` report `PERTISK_VERSION` when set, otherwise `0.1.0`. The RPM unit stamps that env from the package `VERSION`. `/api/management` also reports hostname, OS, CPU, memory, disk, PID, and host addresses for the dashboard Host system panel.
 
 Database path: `PERTISK_DB_PATH`, default `./data/proxy.sqlite`.
 
@@ -36,7 +38,7 @@ Vite stays on `:5173` and proxies `/api`, `/live`, `/ready`, `/healthz`, and `/r
 
 ## Later APIs
 
-`/api/access-lists` and `/api/waf-policies` persist named GeoIP and WAF policies in the stored config JSON. `/api/dns-providers` stores DNS-01 credentials for ACME. `PUT /api/config` kicks Auto-SSL. Tunnel status is offline with no tunnels. Backup, SMTP, S3, `/api/live`, and `/api/ws` return `501` `{ "error": "not available" }`. Those pages stay usable until T17 and T19. GeoIP, WAF, bot, and captcha notes: [security.md](security.md). ACME notes: [tls.md](tls.md).
+`/api/access-lists` and `/api/waf-policies` persist named GeoIP and WAF policies in the stored config JSON. `/api/dns-providers` stores DNS-01 credentials for ACME. `PUT /api/config` kicks Auto-SSL. Tunnel status is offline with no tunnels. `GET /api/live` streams `text/event-stream` snapshots for `channels=config,management,metrics,...` and keeps the connection open with a 15s heartbeat. Backup, SMTP, S3, and `/api/ws` return `501` `{ "error": "not available" }`. Those pages stay usable until T17 and T19. GeoIP, WAF, bot, and captcha notes: [security.md](security.md). ACME notes: [tls.md](tls.md).
 
 ## Lab bcrypt
 

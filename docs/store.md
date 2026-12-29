@@ -10,7 +10,7 @@ Blood 0.0.26 has no bcrypt package. The store keeps bcrypt hashes so existing ad
 
 - Database: `PERTISK_DB_PATH`, default `./data/proxy.sqlite`.
 - Certificates: `{db_dir}/certs/{id}.pem` and `{id}.key`.
-- ACME account key: `{db_dir}/acme/account.hex`.
+- ACME account key: `{db_dir}/acme/account.hex` (staging) and `{db_dir}/acme/account-prod.hex` (production).
 - Config JSON lives in `proxy_config` under key `current`.
 - Runtime env overrides live under key `runtime_env`.
 

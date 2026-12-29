@@ -210,6 +210,27 @@ pub fn cert_not_after(pem: str) -> Option<str> {
     not_after_from_der(der.view_of())
 }
 
+/// True when the leaf issuer is a Let's Encrypt staging CA (`(STAGING)` in the DER).
+pub fn cert_is_staging(pem: str) -> bool {
+    let .Some(der) = first_cert_der(pem) else { return false }
+    der_contains(der.view_of(), std.bytes.of_str("(STAGING)"))
+}
+
+priv fn der_contains(der: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 || der.len() < needle.len() { return needle.len() == 0 }
+    for i in 0..=(der.len() - needle.len()) {
+        if der_eq_at(der, i, needle) { return true }
+    }
+    false
+}
+
+priv fn der_eq_at(der: [u8], at: u64, needle: [u8]) -> bool {
+    for j in 0..needle.len() {
+        if der[at + j] != needle[j] { return false }
+    }
+    true
+}
+
 priv fn first_cert_der(pem: str) -> Option<Vec<u8>> {
     let begin: str = "-----BEGIN CERTIFICATE-----"
     let end: str = "-----END CERTIFICATE-----"

@@ -15,6 +15,7 @@ pub struct State {
     pub dev_origin: str = "",
     pub admin_dist: str = "admin/dist",
     pub env_values: Map<str, str> = Map.new(),
+    pub version: str = VERSION,
 }
 
 /// Management API and admin static files.
@@ -30,6 +31,24 @@ pub fn default_db_path() -> str {
 /// Lab state pointing at `db_path`.
 pub fn State.lab(db_path: str) -> State {
     State { db_path: db_path.clone() }
+}
+
+/// Copy listen and store settings for a second management layer.
+pub fn State.cloned(state: State) -> State {
+    State {
+        db_path: state.db_path.clone(),
+        management_addr: state.management_addr.clone(),
+        http_listen: state.http_listen.clone(),
+        https_listen: state.https_listen.clone(),
+        metrics_addr: state.metrics_addr.clone(),
+        routes_path: state.routes_path.clone(),
+        started_ns: state.started_ns,
+        session_ttl_secs: state.session_ttl_secs,
+        dev_origin: state.dev_origin.clone(),
+        admin_dist: state.admin_dist.clone(),
+        env_values: clone_str_map(state.env_values),
+        version: state.version.clone(),
+    }
 }
 
 /// Snapshot process env so the management worker does not need `std.sys.Env`.
@@ -56,7 +75,13 @@ pub fn State.from_env(db_path: str, management_addr: str, http_listen: str, http
         dev_origin: std.sys.Env.var("PERTISK_ADMIN_UI_DEV_ORIGIN") ?? "",
         admin_dist: std.sys.Env.var("PERTISK_ADMIN_DIST") ?? "admin/dist",
         env_values: values,
+        version: reported_version(),
     }
+}
+
+priv fn reported_version() -> str needs { std.sys.Env } {
+    let raw: str = (std.sys.Env.var("PERTISK_VERSION") ?? VERSION).trim()
+    if raw.is_empty() { VERSION } else { raw }
 }
 
 @derive(std.Json)
@@ -268,6 +293,17 @@ pub struct ManagementBody {
     pub listeners: ListenerBody,
     pub http3: Http3Body,
     pub process_pid: u64 = 0,
+    pub hostname: Option<str> = .None,
+    pub os: Option<str> = .None,
+    pub cpu_count: Option<u64> = .None,
+    pub cpu_usage_percent: Option<f64> = .None,
+    pub memory_total_bytes: Option<u64> = .None,
+    pub memory_used_bytes: Option<u64> = .None,
+    pub disk_total_bytes: Option<u64> = .None,
+    pub disk_used_bytes: Option<u64> = .None,
+    pub disk_mount_point: Option<str> = .None,
+    pub ipv4_addrs: Vec<str> = [],
+    pub ipv6_addrs: Vec<str> = [],
     pub geoip: GeoIpStatusBody = GeoIpStatusBody {},
 }
 
@@ -322,6 +358,7 @@ pub layer Front(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: State): h
         add_get(mut b, "/api/dns-providers/{id}", 46)?
         b.add(http.Method.Put, "/api/dns-providers/{id}", 47)?
         b.add(http.Method.Delete, "/api/dns-providers/{id}", 48)?
+        add_get(mut b, "/api/live", 49)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -363,6 +400,9 @@ priv fn dispatch(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, mut re
     if !(path == "/api" || path.starts_with("/api/")) {
         return spa_fallback(state, path, method)
     }
+    if path == "/api/live" && method == http.Method.Get {
+        return handle_live_reply(routes, state, req)
+    }
     let .Some(username) = session_user(state, req) else {
         return json_error(401, "unauthorized")
     }
@@ -377,7 +417,7 @@ priv fn handle_public(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, m
         return bp.proxy.health_response(path, method)
     }
     if path == "/api/version" {
-        return json_ok(200, VersionBody { version: VERSION, binary: "pertisk-bproxy" })
+        return json_ok(200, VersionBody { version: state.version.clone(), binary: "pertisk-bproxy" })
     }
     if path == "/api/auth/config" {
         return json_ok(200, AuthConfigBody { mode: "local", supports_local: true, auth_required: true, can_change_password: true })
@@ -425,7 +465,7 @@ priv fn handle_protected(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State
     if path == "/api/tunnel/status" && method == http.Method.Get {
         return json_raw(200, "{\"online\":false,\"tunnels\":[]}")
     }
-    if path.starts_with("/api/backup") || path.starts_with("/api/notifications") || path == "/api/live" || path == "/api/ws" {
+    if path.starts_with("/api/backup") || path.starts_with("/api/notifications") || path == "/api/ws" {
         return json_error(501, "not available")
     }
     json_error(404, "API route not found: $path")
@@ -490,7 +530,7 @@ priv fn handle_jwt(routes: Shared<Mutex<bp.proxy.LiveState>>, req: http.Request)
 priv fn handle_get_config(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let live_json: str = Shared.with_mutex(routes) { mut live => live.config_json.clone() }
     if !live_json.trim().is_empty() {
-        return json_raw(200, ui_config_json(live_json))
+        return json_raw(200, with_tls_expiries(state, ui_config_json(live_json)))
     }
     let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
     let stored: Option<str> = match (try store.get_current_config()) {
@@ -502,15 +542,15 @@ priv fn handle_get_config(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
     }
     bp.store.Store.close(move store)
     if stored is .Some(json) {
-        return json_raw(200, ui_config_json(json))
+        return json_raw(200, with_tls_expiries(state, ui_config_json(json)))
     }
     if (try std.sys.Fs.exists(state.routes_path)).ok() ?? false {
         let text: str = (try std.sys.Fs.read_text(state.routes_path)).ok() ?? ""
         if !text.trim().is_empty() {
-            return json_raw(200, ui_config_json(text))
+            return json_raw(200, with_tls_expiries(state, ui_config_json(text)))
         }
     }
-    json_raw(200, empty_ui_config())
+    json_raw(200, with_tls_expiries(state, empty_ui_config()))
 }
 
 priv fn handle_put_config(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
@@ -608,7 +648,7 @@ priv fn handle_tls(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> h
     json_raw(200, out)
 }
 
-priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock } {
+priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let snap: MgmtSnap = Shared.with_mutex(routes) { mut live => MgmtSnap {
         route_count: live.table.route_count(),
         site_count: count_json_array(ui_config_json(live.config_json), "sites"),
@@ -617,9 +657,10 @@ priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
         log_entries: live.logs.entries.len(),
     } }
     let geo: bp.security.GeoStatus = Shared.with_mutex(routes) { mut live => bp.security.Runtime.geo_status(live.security) }
+    let host: HostInfo = host_info(routes, state.db_path)
     json_ok(200, ManagementBody {
         mode: "proxy",
-        version: VERSION,
+        version: state.version.clone(),
         uptime_secs: uptime_secs(state.started_ns),
         db_path: state.db_path.clone(),
         management_addr: state.management_addr.clone(),
@@ -631,6 +672,18 @@ priv fn handle_management(routes: Shared<Mutex<bp.proxy.LiveState>>, state: Stat
         enable_h3: Shared.with_mutex(routes) { mut live => live.enable_h3 },
         listeners: ListenerBody { http: state.http_listen.clone(), https: state.https_listen.clone(), h3_udp: Shared.with_mutex(routes) { mut live => live.h3_udp.clone() } },
         http3: Http3Body {},
+        process_pid: host.process_pid,
+        hostname: host.hostname,
+        os: host.os,
+        cpu_count: host.cpu_count,
+        cpu_usage_percent: host.cpu_usage_percent,
+        memory_total_bytes: host.memory_total_bytes,
+        memory_used_bytes: host.memory_used_bytes,
+        disk_total_bytes: host.disk_total_bytes,
+        disk_used_bytes: host.disk_used_bytes,
+        disk_mount_point: host.disk_mount_point,
+        ipv4_addrs: host.ipv4_addrs,
+        ipv6_addrs: host.ipv6_addrs,
         geoip: GeoIpStatusBody {
             country_db_loaded: geo.country_db_loaded,
             asn_db_loaded: geo.asn_db_loaded,
@@ -1053,6 +1106,95 @@ priv fn empty_ui_config() -> str {
     "{\"sites\":[],\"backends\":[],\"tls\":[]}"
 }
 
+priv fn with_tls_expiries(state: State, json: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let store: bp.store.Store = open_store(state.db_path) ?? return json.clone()
+    let rows: Vec<bp.store.CertificateRow> = match (try store.list_certificates()) {
+        .Ok(found) => found,
+        .Err(_) => {
+            bp.store.Store.close(move store)
+            return json.clone()
+        },
+    }
+    bp.store.Store.close(move store)
+    enrich_tls_expiries(json, rows)
+}
+
+priv fn enrich_tls_expiries(json: str, rows: Vec<bp.store.CertificateRow>) -> str {
+    let root: std.json.Value = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return json.clone(),
+    }
+    let .Some(list) = root.get_view("tls") else { return json.clone() }
+    if !list.is_array() || list.len() == 0 { return json.clone() }
+    let old_tls: str = list.encode()
+    let new_tls: str = "["
+    let i: u64 = 0
+    while i < list.len() {
+        if i > 0 { new_tls.push(",") }
+        if list.at_view(i) is .Some(item) {
+            new_tls.push(tls_entry_with_expiry(item, rows))
+        } else {
+            new_tls.push("null")
+        }
+        i += 1
+    }
+    new_tls.push("]")
+    if json.contains(old_tls) { return json.replace(old_tls, new_tls) }
+    json.clone()
+}
+
+priv fn tls_entry_with_expiry(item: view std.json.Value, rows: Vec<bp.store.CertificateRow>) -> str {
+    let encoded: str = item.encode()
+    if !item.is_object() { return encoded }
+    let .Some(expiry) = expiry_for_hosts(json_hosts(item, "hosts"), rows) else { return encoded }
+    if !encoded.ends_with("}") { return encoded }
+    let body: str = encoded[0..encoded.len() - 1].clone()
+    "$body,\"expires_at\":${std.json.encode(expiry)}}"
+}
+
+priv fn expiry_for_hosts(hosts: Vec<str>, rows: Vec<bp.store.CertificateRow>) -> Option<str> {
+    for row in rows {
+        if !cert_covers_hosts(row.hosts, hosts) { continue }
+        if row.expires_at is .Some(exp) {
+            if !exp.trim().is_empty() { return .Some(exp.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn cert_covers_hosts(have: Vec<str>, want: Vec<str>) -> bool {
+    if want.is_empty() { return false }
+    for host in want {
+        if !cert_covers_host(have, host) { return false }
+    }
+    true
+}
+
+priv fn cert_covers_host(have: Vec<str>, host: str) -> bool {
+    let name: str = host.trim()
+    if name.is_empty() { return false }
+    for item in have {
+        let pattern: str = item.trim()
+        if pattern == name { return true }
+        if pattern.starts_with("*.") && name.ends_with(pattern[1..pattern.len()].clone()) {
+            let rest: str = name[0..name.len() - (pattern.len() - 1)].clone()
+            if !rest.contains(".") && !rest.is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn json_hosts(obj: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = obj.get_view(key) else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(host) { out.push(host) }
+        }
+    }
+    out
+}
+
 /// Present stored YAML/JSON routes as the React admin `sites`/`backends`/`tls` document.
 pub fn ui_config_json(raw: str) -> str {
     if raw.trim().is_empty() { return empty_ui_config() }
@@ -1216,12 +1358,29 @@ priv fn is_public(path: str) -> bool {
 
 priv fn session_user(state: State, req: http.Request) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let .Some(token) = req.bearer() else { return .None }
+    session_user_token(state, token)
+}
+
+priv fn session_user_token(state: State, token: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if token.trim().is_empty() { return .None }
     let store: bp.store.Store = open_store(state.db_path) ?? return .None
     let row: Option<bp.store.SessionRow> = (try store.get_session(token)).ok() ?? .None
     bp.store.Store.close(move store)
     let .Some(session) = row else { return .None }
     .Some(session.username)
+}
+
+priv fn live_token(req: http.Request) -> Option<str> {
+    if req.bearer() is .Some(token) {
+        if !token.trim().is_empty() { return .Some(token.trim()) }
+    }
+    let .Some(token) = query_str(req, "token") else { return .None }
+    if token.trim().is_empty() { .None } else { .Some(token.trim()) }
+}
+
+priv fn live_session(state: State, req: http.Request) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(token) = live_token(req) else { return .None }
+    session_user_token(state, token)
 }
 
 priv fn open_store(path: str) -> Option<bp.store.Store> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
@@ -1323,6 +1482,16 @@ priv fn apply_live(routes: Shared<Mutex<bp.proxy.LiveState>>, json: str) -> Resu
     }
 }
 
+priv fn clone_str_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for key in src.keys_view() {
+        if src.lookup(key) is .Some(v) {
+            out.insert(key.clone(), v.clone())
+        }
+    }
+    out
+}
+
 priv fn clone_u64_map(src: Map<str, u64>) -> Map<str, u64> {
     let out: Map<str, u64> = Map.new()
     for key in src.keys_view() {
@@ -1358,17 +1527,110 @@ priv fn logging_body(row: bp.store.LoggingRow) -> LoggingBody {
 }
 
 priv fn query_u64(req: http.Request, key: str) -> Option<u64> {
+    let .Some(raw) = query_str(req, key) else { return .None }
+    let parsed: u64 = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(parsed)
+}
+
+priv fn query_str(req: http.Request, key: str) -> Option<str> {
     let raw: str = std.text.from_utf8_slice(req.query()) ?? ""
     for pair in raw.split("&") {
-        let parts: Vec<str> = pair.split("=")
-        if parts.len() >= 2 && parts[0] == key {
-            let parsed: u64 = std.num.parse_u64(parts[1].clone()) catch {
-                std.Malformed { .. } | std.Overflow { .. } => return .None,
-            }
-            return .Some(parsed)
+        let (name, value) = split_query_pair(pair)
+        if name == key {
+            return .Some(decode_query_value(value))
         }
     }
     .None
+}
+
+priv fn split_query_pair(pair: str) -> (str, str) {
+    let at: u64 = pair.find("=") catch {
+        std.NotFound { .. } => return (pair.clone(), ""),
+    }
+    (pair[0..at].clone(), pair[at + 1..pair.len()].clone())
+}
+
+priv fn decode_query_value(raw: str) -> str {
+    let plus: str = raw.replace("+", " ")
+    let out: str = ""
+    std.url.decode_component(plus, mut out) catch {
+        std.Malformed { .. } => return plus,
+    }
+    out
+}
+
+priv fn response_text(move res: http.Response) -> str {
+    match res.body {
+        .Text(text) => text.clone(),
+        .Bytes(bytes) => (std.text.from_utf8_slice(bytes.view_of()) ?? "").clone(),
+        .Empty | .SizedEmpty(_) => "",
+    }
+}
+
+priv fn live_channels(req: http.Request) -> Vec<str> {
+    let raw: str = query_str(req, "channels") ?? ""
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let name: str = part.trim()
+        if live_channel_ok(name) && !out.contains(name) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn live_channel_ok(name: str) -> bool {
+    name == "management"
+        || name == "metrics"
+        || name == "logs"
+        || name == "config"
+        || name == "certificates"
+        || name == "routes"
+        || name == "tunnel"
+        || name == "pods"
+}
+
+priv fn live_channel_interval_ms(name: str) -> u64 {
+    if name == "management" || name == "metrics" || name == "logs" { return 3_000 }
+    if name == "config" || name == "certificates" || name == "routes" { return 5_000 }
+    10_000
+}
+
+priv fn live_channel_json(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, channel: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if channel == "management" { return response_text(move handle_management(routes, state)) }
+    if channel == "metrics" { return response_text(move handle_metrics(routes, state)) }
+    if channel == "logs" {
+        return Shared.with_mutex(routes) { mut live => bp.proxy.logs_json(live, 200) }
+    }
+    if channel == "config" { return response_text(move handle_get_config(routes, state)) }
+    if channel == "certificates" { return response_text(move handle_cert_list(state)) }
+    if channel == "routes" { return response_text(move handle_routes(routes)) }
+    if channel == "tunnel" { return "{\"online\":false,\"tunnels\":[]}" }
+    if channel == "pods" { return "[]" }
+    "{}"
+}
+
+priv fn live_event_data(channel: str, data: str) -> str {
+    "{\"channel\":${std.json.encode(channel)},\"data\":$data}"
+}
+
+priv fn handle_live_reply(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if live_session(state, req) is .None {
+        return json_error(401, "unauthorized")
+    }
+    let channels: Vec<str> = live_channels(req)
+    if channels.is_empty() {
+        return json_error(400, "channels required")
+    }
+    let body: str = ""
+    for channel in channels {
+        body.push(http.format_sse_event(.None, .None, live_event_data(channel, live_channel_json(routes, state, channel)), .None))
+    }
+    http.Response.text(200, move body)
+        .with_content_type("text/event-stream")
+        .with_header("Cache-Control", "no-cache")
 }
 
 priv fn parse_override_object(root: std.json.Value) -> Map<str, str> {
