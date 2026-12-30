@@ -77,9 +77,23 @@ build_rpm_on() {
 export PATH=\"\$HOME/.blood/bin:\$PATH\"
 cd '$REMOTE_DIR'
 chmod +x scripts/build-rpm.sh
-command -v blood >/dev/null
-command -v rpmbuild >/dev/null
-test -f admin/dist/index.html
+if ! command -v blood >/dev/null; then
+  echo 'blood is required on the deploy host to build the RPM (expected in PATH or \$HOME/.blood/bin)' >&2
+  echo 'install with: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26' >&2
+  exit 1
+fi
+if ! command -v rpmbuild >/dev/null; then
+  echo 'rpmbuild is required on the deploy host' >&2
+  exit 1
+fi
+if [ ! -f admin/dist/index.html ]; then
+  echo 'admin/dist missing on the deploy host; build admin locally and redeploy' >&2
+  exit 1
+fi
+if [ ! -f /usr/local/include/ngtcp2/ngtcp2.h ]; then
+  echo 'ngtcp2 headers missing under /usr/local; run scripts/install-h3-libs.sh on the deploy host' >&2
+  exit 1
+fi
 blood build bproxy.main --release --opt 3 -o ./bproxy-linux
 BIN_SRC=./bproxy-linux VERSION='$VERSION' ./scripts/build-rpm.sh
 "
