@@ -22,7 +22,6 @@ pub fn http3_tune(overrides: Map<str, str>, env_values: Map<str, str>, cpu_count
     let idle_secs: u64 = clamp_u64(parse_u64_or(keyed("PERTISK_HTTP3_IDLE_TIMEOUT_SECS", overrides, env_values), 300), 0, 3_600)
     let keepalive_secs: u64 = clamp_u64(parse_u64_or(keyed("PERTISK_HTTP3_KEEPALIVE_SECS", overrides, env_values), 30), 0, 600)
     let cc: str = congestion_name(keyed("PERTISK_HTTP3_CC_ALGORITHM", overrides, env_values), mode)
-    let pumps: u64 = if max_streams < 256 { max_streams } else { 256 }
     Http3Tune {
         max_streams_bidi: max_streams,
         stream_receive_window: stream_window,
@@ -31,7 +30,7 @@ pub fn http3_tune(overrides: Map<str, str>, env_values: Map<str, str>, cpu_count
         keep_alive_ms: keepalive_secs * 1_000,
         congestion_control: cc,
         listeners: listener_count(overrides, env_values, cpu_count),
-        live_pump_cap: if pumps < 16 { 16 } else { pumps },
+        live_pump_cap: max_streams,
     }
 }
 

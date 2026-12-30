@@ -9,7 +9,7 @@ test "http3 tune uses performance defaults" {
     assert tune.keep_alive_ms == 30_000
     assert tune.congestion_control == "cubic"
     assert tune.listeners == 4
-    assert tune.live_pump_cap == 256
+    assert tune.live_pump_cap == 1_024
 }
 
 test "http3 tune prefers store overrides" {
@@ -26,7 +26,7 @@ test "http3 tune prefers store overrides" {
     assert tune.congestion_control == "bbr"
     assert tune.stream_receive_window == 1_048_576
     assert tune.max_idle_timeout_ms == 60_000
-    assert tune.live_pump_cap == 256
+    assert tune.live_pump_cap == 512
 }
 
 test "performance mode defaults to bbr" {

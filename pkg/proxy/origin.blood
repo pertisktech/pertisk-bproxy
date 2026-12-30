@@ -544,6 +544,22 @@ priv fn tls_origin_socket(move fd: std.os.Fd, host: str, timeout_ms: u64) -> htt
     }
 }
 
+/// Resolve an origin host to a socket address, including DNS names.
+pub fn origin_addr_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.sys.IoError } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) {
+        return addr
+    }
+    let ips: Vec<str> = std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => {
+            fail std.sys.io_of(std.os.EINVAL, host)
+        },
+    }
+    let .Some(ip) = ips.get_cloned(0) else { fail std.sys.io_of(std.os.EINVAL, host) }
+    std.sys.SocketAddr.parse_ip(ip, port) catch {
+        std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, host),
+    }
+}
+
 priv fn resolve_origin(backend: bp.router.Backend) -> std.sys.SocketAddr needs { std.sys.Dns } fails { OriginError } {
     if (try std.sys.SocketAddr.parse_ip(backend.host, backend.port)) is .Ok(addr) {
         return addr

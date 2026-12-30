@@ -434,7 +434,7 @@ priv fn plan_front_ready_obs(
             request_id,
             origin_host: hit.backend.host.clone(),
             origin_port: hit.backend.port,
-            wire: build_h3_stream_wire(method, host, path, query, bag, hit, peer),
+            wire: build_h3_stream_wire(method, host, path, query, bag, [], hit, peer),
             extra_headers: extra,
         } }
     }

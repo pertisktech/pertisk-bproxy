@@ -28,19 +28,20 @@ pub fn split_target(target: str) -> (str, str) {
     }
 }
 
-/// HTTP/3 work: a buffered reply, or an origin SSE stream to pump on the reactor.
+/// HTTP/3 work: a buffered reply, or an origin hop to pump on the reactor.
 pub enum H3Plan {
     Reply { response: http.Response },
     Stream { job: H3StreamJob },
 }
 
-/// Origin HTTP/1.1 request for a long-lived H3 SSE stream.
+/// Origin HTTP/1.1 request pumped on the H3 reactor.
 pub struct H3StreamJob {
     pub request_id: u64 = 0,
     pub origin_host: str = "",
     pub origin_port: u16 = 80,
     pub wire: Vec<u8> = [],
     pub extra_headers: Vec<bp.config.HeaderPair> = [],
+    pub head: bool = false,
 }
 
 /// Head-only HTTP/3 decision used to stream an inbound body after routing.
@@ -50,7 +51,7 @@ pub enum H3Ready {
     Fetch { hop: FrontFetch },
 }
 
-/// Plan an HTTP/3 request: buffer ordinary replies, stream GET SSE origins.
+/// Plan an HTTP/3 request: buffer cache/TLS replies, stream cleartext origins.
 pub fn plan_h3(
     routes: Shared<Mutex<LiveState>>,
     default_deny: bool,
@@ -89,6 +90,7 @@ pub fn plan_h3(
                 origin_port: job.origin_port,
                 wire: clone_bytes(job.wire),
                 extra_headers: extra,
+                head: job.head,
             } }
         },
     }
@@ -138,6 +140,7 @@ pub fn plan_h3_ready(
                 origin_port: job.origin_port,
                 wire: clone_bytes(job.wire),
                 extra_headers: extra,
+                head: job.head,
             } }
         },
         .Fetch { hop } => .Fetch { hop },
@@ -189,6 +192,13 @@ pub fn count_h1_probe(routes: Shared<Mutex<LiveState>>, bytes_out: u64) {
 
 /// Finish observation for an H3 stream after the origin or client closes.
 pub fn finish_h3_stream(routes: Shared<Mutex<LiveState>>, request_id: u64, status: u16, bytes_out: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    Shared.with_mutex(routes) { mut live =>
+        if live.pending_edge.get_view(request_id) is .Some(pending) {
+            if status >= 400 && status < 500 && pending.x4xx_limit > 0 {
+                bp.edge.note_4xx(mut live.rates, pending.client, pending.host, bp.edge.unix_second())
+            }
+        }
+    }
     set_obs_status(routes, request_id, status)
     Shared.with_mutex(routes) { mut live =>
         if live.pending_obs.get_view(request_id) is .Some(obs) {
@@ -289,19 +299,14 @@ priv fn dispatch_h3_inner(
             return h3_reply(with_pairs(http.Response.text(501, "streaming over http/3 is not available"), hit.security_headers))
         }
         begin_edge(routes, request_id, client, host, hit, .None)
-        return .Stream { job: H3StreamJob {
-            request_id,
-            origin_host: hit.backend.host.clone(),
-            origin_port: hit.backend.port,
-            wire: build_h3_stream_wire(method, host, path, query, bag, hit, peer),
-            extra_headers: stream_extra_headers(hit),
-        } }
+        return .Stream { job: h3_stream_job(request_id, method, host, path, query, bag, [], hit, peer) }
     }
     if is_long_lived(class, method_name(method), path, bag) {
         return h3_reply(with_pairs(http.Response.text(501, "streaming over http/3 is not available"), hit.security_headers))
     }
     let globals: bp.config.EdgeGlobals = table.globals
-    if method == http.Method.Get && hit.auth.is_none() && bp.edge.cache_enabled(globals, hit.cache) {
+    let cache_collect: bool = method == http.Method.Get && hit.auth.is_none() && bp.edge.cache_enabled(globals, hit.cache)
+    if cache_collect {
         let key: str = bp.edge.cache_key(host, path_and_query(path, query))
         let cached: Option<bp.edge.CachedResponse> = Shared.with_mutex(routes) { mut live =>
             bp.edge.cache_get(mut live.cache, key.clone(), std.sys.Clock.now())
@@ -314,6 +319,9 @@ priv fn dispatch_h3_inner(
         begin_edge(routes, request_id, client, host, hit, .Some(key))
     } else {
         begin_edge(routes, request_id, client, host, hit, .None)
+    }
+    if !hit.backend.use_tls && !cache_collect {
+        return .Stream { job: h3_stream_job(request_id, method, host, path, query, bag, body, hit, peer) }
     }
     let fetched: http.Response = fetch_origin_h1(method, host, path, query, bag, body, hit, true, peer, 30_000)
     let edged: http.Response = apply_buffered_edge(routes, request_id, hit, move fetched)
@@ -388,13 +396,7 @@ priv fn plan_h3_ready_inner(
             return .Reply { response: with_pairs(http.Response.text(501, "streaming over http/3 is not available"), hit.security_headers) }
         }
         begin_edge(routes, request_id, client, host, clone_front_hit(hit), .None)
-        return .Stream { job: H3StreamJob {
-            request_id,
-            origin_host: hit.backend.host.clone(),
-            origin_port: hit.backend.port,
-            wire: build_h3_stream_wire(method, host, path, query, bag, hit, peer),
-            extra_headers: stream_extra_headers(hit),
-        } }
+        return .Stream { job: h3_stream_job(request_id, method, host, path, query, bag, [], hit, peer) }
     }
     if is_long_lived(class, method_name(method), path, bag) {
         return .Reply { response: with_pairs(http.Response.text(501, "streaming over http/3 is not available"), hit.security_headers) }
@@ -445,12 +447,34 @@ priv fn clone_header_pairs(pairs: Vec<bp.config.HeaderPair>) -> Vec<bp.config.He
     out
 }
 
+priv fn h3_stream_job(
+    request_id: u64,
+    method: http.Method,
+    host: str,
+    path: str,
+    query: str,
+    bag: HeaderBag,
+    body: Vec<u8>,
+    hit: bp.router.Hit,
+    peer: str,
+) -> H3StreamJob {
+    H3StreamJob {
+        request_id,
+        origin_host: hit.backend.host.clone(),
+        origin_port: hit.backend.port,
+        wire: build_h3_stream_wire(method, host, path, query, bag, body, hit, peer),
+        extra_headers: stream_extra_headers(hit),
+        head: method == http.Method.Head,
+    }
+}
+
 priv fn build_h3_stream_wire(
     method: http.Method,
     host: str,
     path: str,
     query: str,
     bag: HeaderBag,
+    body: Vec<u8>,
     hit: bp.router.Hit,
     peer: str,
 ) -> Vec<u8> {
@@ -493,7 +517,13 @@ priv fn build_h3_stream_wire(
     }
     out.push_str("Accept-Encoding: identity\r\n")
     out.push_str("Connection: close\r\n")
+    if body.len() > 0 {
+        out.push_str("Content-Length: ${body.len()}\r\n")
+    }
     out.push_str("\r\n")
+    if body.len() > 0 {
+        out.push_bytes(body.view_of())
+    }
     std.bytes.Bytes.into_vec(move out)
 }
 

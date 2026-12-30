@@ -1,7 +1,7 @@
 namespace bp.h3front
 
 priv const HEADER_LIMIT: u64 = 65_536
-priv const BODY_LIMIT: u64 = 1_048_576
+priv const BODY_LIMIT: u64 = 33_554_432
 priv const HEADER_WAIT_NS: u64 = 30_000_000_000
 priv const MAX_H3_STREAMS: u64 = 256
 
@@ -28,6 +28,7 @@ pub struct LivePump {
     pub chunk_got: u64 = 0,
     pub size_line: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub bytes_out: u64 = 0,
+    pub head_only: bool = false,
 }
 
 /// Connect the origin and queue a nonblocking SSE pump.
@@ -37,12 +38,12 @@ pub fn start_h3_stream(
     conn_id: u64,
     stream_id: quic.StreamId,
     live_pump_cap: u64,
-) -> Option<http.Response> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) -> Option<http.Response> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Dns } {
     let cap: u64 = if live_pump_cap == 0 { MAX_H3_STREAMS } else { live_pump_cap }
     if pumps.len() >= cap {
         return .Some(http.Response.text(503, "too many live connections"))
     }
-    let addr: std.sys.SocketAddr = origin_addr(job.origin_host, job.origin_port) catch {
+    let addr: std.sys.SocketAddr = bp.proxy.origin_addr_of(job.origin_host, job.origin_port) catch {
         std.sys.IoError { .. } => return .Some(http.Response.text(502, "bad gateway")),
     }
     let timeout: std.os.Timespec = std.os.Timespec { sec: 10, nsec: 0 }
@@ -57,14 +58,34 @@ pub fn start_h3_stream(
     std.sys.Net.set_nonblocking(fd, true) catch {
         std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("h3 stream nonblocking failed on $path: $kind"),
     }
+    start_h3_pump_fd(mut pumps, std.os.into_raw(move fd), job.request_id, job.extra_headers, conn_id, stream_id, cap, job.head)
+}
+
+/// Queue a connected origin fd as a nonblocking H3 pump.
+pub fn start_h3_pump_fd(
+    mut pumps: Map<u64, LivePump>,
+    origin_raw: i32,
+    request_id: u64,
+    extra: Vec<bp.config.HeaderPair>,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    live_pump_cap: u64,
+    head_only: bool,
+) -> Option<http.Response> needs { std.sys.Net, std.sys.Clock } {
+    let cap: u64 = if live_pump_cap == 0 { MAX_H3_STREAMS } else { live_pump_cap }
+    if pumps.len() >= cap {
+        bp.proxy.close_raw(origin_raw)
+        return .Some(http.Response.text(503, "too many live connections"))
+    }
     let key: u64 = stream_key(conn_id, stream_id)
     pumps.insert(key, LivePump {
         conn_id,
         stream_raw: stream_id.raw(),
-        origin_raw: std.os.into_raw(move fd),
-        request_id: job.request_id,
+        origin_raw,
+        request_id,
         started_ns: std.sys.Clock.now(),
-        extra: clone_pairs(job.extra_headers),
+        extra: clone_pairs(extra),
+        head_only,
     })
     .None
 }
@@ -173,38 +194,30 @@ priv fn pump_one(
         let rest: Vec<u8> = slice_after(pump.head.view_of(), at + 4)
         pump.head.clear()
         pump.headers_done = true
-        pump.streaming = pump.status == 200 && is_event_stream(pump.content_type)
-        if pump.streaming {
-            if !send_stream_headers(mut server, pump) {
+        pump.streaming = true
+        if pump.head_only || no_body_status(pump.status) {
+            if !send_stream_headers(mut server, pump, true) {
                 close_pump(mut server, routes, move pump, false)
                 return .None
             }
             pump.sent_headers = true
-            if rest.len() > 0 {
-                if !push_stream_bytes(mut server, mut pump, rest.view_of()) {
-                    close_pump(mut server, routes, move pump, false)
-                    return .None
-                }
-            }
-            if chunk.1 || stream_complete(pump) {
-                end_stream(mut server, routes, move pump)
-                return .None
-            }
-            return .Some(move pump)
-        }
-        pump.body.push_bytes(rest.view_of())
-        if chunk.1 || buffered_complete(pump) {
-            reply_buffered(mut server, routes, move pump)
+            end_headers_only(routes, move pump)
             return .None
         }
-        return .Some(move pump)
-    }
-    if pump.streaming {
-        if chunk.0.len() > 0 {
-            if !push_stream_bytes(mut server, mut pump, chunk.0.view_of()) {
+        if !send_stream_headers(mut server, pump, false) {
+            close_pump(mut server, routes, move pump, false)
+            return .None
+        }
+        pump.sent_headers = true
+        if rest.len() > 0 {
+            if !push_stream_bytes(mut server, mut pump, rest.view_of()) {
                 close_pump(mut server, routes, move pump, false)
                 return .None
             }
+        }
+        if pump.bytes_out > BODY_LIMIT {
+            fail_pump(mut server, routes, move pump, 502, "bad gateway")
+            return .None
         }
         if chunk.1 || stream_complete(pump) {
             end_stream(mut server, routes, move pump)
@@ -212,13 +225,18 @@ priv fn pump_one(
         }
         return .Some(move pump)
     }
-    pump.body.push_bytes(chunk.0.view_of())
-    if pump.body.len() > BODY_LIMIT {
+    if chunk.0.len() > 0 {
+        if !push_stream_bytes(mut server, mut pump, chunk.0.view_of()) {
+            close_pump(mut server, routes, move pump, false)
+            return .None
+        }
+    }
+    if pump.bytes_out > BODY_LIMIT {
         fail_pump(mut server, routes, move pump, 502, "bad gateway")
         return .None
     }
-    if chunk.1 || buffered_complete(pump) {
-        reply_buffered(mut server, routes, move pump)
+    if chunk.1 || stream_complete(pump) {
+        end_stream(mut server, routes, move pump)
         return .None
     }
     .Some(move pump)
@@ -261,7 +279,7 @@ priv fn parse_origin_head(mut pump: LivePump, at: u64) -> bool {
     true
 }
 
-priv fn send_stream_headers(mut server: http.h3.Server, pump: LivePump) -> bool needs { quic.Native, std.sys.Stdio } {
+priv fn send_stream_headers(mut server: http.h3.Server, pump: LivePump, end_stream: bool) -> bool needs { quic.Native, std.sys.Stdio } {
     let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
         err => {
             std.sys.Stdio.eprintln("h3 stream id: $err")
@@ -279,7 +297,7 @@ priv fn send_stream_headers(mut server: http.h3.Server, pump: LivePump) -> bool 
     for pair in pump.extra {
         push_h3_header(mut headers, pair.name, pair.value)
     }
-    server.send_headers(pump.conn_id, stream_id, headers, false) catch {
+    server.send_headers(pump.conn_id, stream_id, headers, end_stream) catch {
         err => {
             std.sys.Stdio.eprintln("h3 stream headers: $err")
             return false
@@ -360,6 +378,15 @@ priv fn stream_complete(pump: LivePump) -> bool {
     if pump.chunked { return pump.chunk_phase == 3 }
     if pump.remain is .Some(left) { return left == 0 }
     false
+}
+
+priv fn no_body_status(status: u16) -> bool {
+    status == 204 || status == 304
+}
+
+priv fn end_headers_only(routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    bp.proxy.close_raw(pump.origin_raw)
+    bp.proxy.finish_h3_stream(routes, pump.request_id, pump.status, 0)
 }
 
 priv fn buffered_complete(pump: LivePump) -> bool {
