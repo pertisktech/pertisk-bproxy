@@ -5,11 +5,11 @@
 /// `Connection.write_packets_batch` to minimize FFI crossings and avoid per-packet allocations.
 namespace quic
 
-priv const UDP_SOCK_BUF_BYTES: u32 = 4_194_304u32
+priv const UDP_SOCK_BUF_BYTES: u32 = 7_340_032u32
 priv const TX_INIT_PACKETS: u64 = 8u64
 priv const TX_BATCH_PACKETS: u64 = 64u64
 priv const RX_INIT_PACKETS: u64 = 8u64
-priv const RX_BATCH_PACKETS: u64 = 32u64
+priv const RX_BATCH_PACKETS: u64 = 64u64
 priv const RX_BATCH_STRIDE: u64 = 2048u64
 priv const RX_DATAGRAM_MAX: u64 = 65_536u64
 priv const SERVER_SCID_LEN: u64 = 16u64

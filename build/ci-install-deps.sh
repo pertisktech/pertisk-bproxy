@@ -4,7 +4,7 @@
 # Blood pkg/quic compiles quic_shim.c against ngtcp2 and OpenSSL in /usr/local.
 set -euo pipefail
 
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.29}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.30}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 have_blood() {

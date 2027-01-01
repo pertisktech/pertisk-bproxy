@@ -17,7 +17,7 @@ Zero bespoke cryptography and zero `std.Unsafe` in Blood code: TLS 1.3 handshake
    - Unreliable datagrams (RFC 9221): `send_datagram`, `recv_datagram`, `max_datagram_size`.
 3. **Live UDP endpoints (`endpoint.blood`, `needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll }`):**
    - Linear `Client` (`Client.connect`, `stream_write_all`, `stream_read_to_end`, `drive_once`, `flush`, `close`) and multi-connection `Server` (`Server.bind`, DCID demultiplexing across IPv4/IPv6, automatic `< 1200B` Initial filtering, automatic Version Negotiation, `drive_once`, `flush_all`, `close`).
-   - Uses batched UDP syscalls (`sendmsg_x` / `recvmsg_x` on macOS, `sendmmsg` / `recvmmsg` on Linux) when backed by `std.sys.Net.Live` with standard MTU (`<= 2048B`), falling back transparently to `std.sys.Net.send_to` / `recv_from` on non-native layers or jumbo payloads.
+   - Uses batched UDP syscalls (`sendmsg_x` / `recvmsg_x` on macOS, `sendmmsg` plus Linux UDP GSO/GRO on Linux) when backed by `std.sys.Net.Live` with standard MTU (`<= 2048B`), falling back transparently to `std.sys.Net.send_to` / `recv_from` on non-native layers or jumbo payloads. ACKs are immediate (`ack_thresh=1`, `max_ack_delay=1ms`).
 
 ## Building HTTP/3 on top
 

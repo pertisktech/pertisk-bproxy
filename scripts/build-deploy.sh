@@ -79,7 +79,7 @@ cd '$REMOTE_DIR'
 chmod +x scripts/build-rpm.sh
 if ! command -v blood >/dev/null; then
   echo 'blood is required on the deploy host to build the RPM (expected in PATH or \$HOME/.blood/bin)' >&2
-  echo 'install with: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.29' >&2
+  echo 'install with: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30' >&2
   exit 1
 fi
 BLOOD_PIN=\"\$(sed -n 's/.*toolchain: \"\\([0-9.]*\\)\".*/\\1/p' workspace.blood | head -n1)\"
@@ -87,6 +87,7 @@ if [ -z \"\$BLOOD_PIN\" ]; then
   echo 'workspace.blood is missing toolchain pin' >&2
   exit 1
 fi
+export BLOOD_TOOLCHAIN=\"\$BLOOD_PIN\"
 if ! blood toolchain list | grep -Eq \"(^|[[:space:]*])\$BLOOD_PIN([[:space:]]|\$)\"; then
   echo \"==> Installing Blood \$BLOOD_PIN on the deploy host\"
   blood toolchain install \"\$BLOOD_PIN\"

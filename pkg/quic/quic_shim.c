@@ -29,6 +29,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
+#ifdef __linux__
+#include <netinet/udp.h>
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#endif
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -1748,6 +1755,8 @@ static int bq_apply_settings_and_params(
     if (cfg->handshake_timeout_ns > 0) {
         settings->handshake_timeout = cfg->handshake_timeout_ns;
     }
+    /* ACK every ack-eliciting packet so request/response latency is not held for a second packet. */
+    settings->ack_thresh = 1;
     uint64_t max_win = cfg->initial_max_data * 2u;
     if (max_win < 32u * 1024u * 1024u) max_win = 32u * 1024u * 1024u;
     settings->max_window = max_win;
@@ -1765,6 +1774,7 @@ static int bq_apply_settings_and_params(
     params->initial_max_streams_bidi = cfg->initial_max_streams_bidi;
     params->initial_max_streams_uni = cfg->initial_max_streams_uni;
     params->max_udp_payload_size = (uint64_t)max_tx;
+    params->max_ack_delay = 1 * NGTCP2_MILLISECONDS;
     params->active_connection_id_limit = 8;
     params->grease_quic_bit = cfg->grease_quic_bit ? 1u : 0u;
     if (cfg->max_datagram_frame_size > 0) {
@@ -3104,9 +3114,23 @@ int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
     while (sz >= 262144) {
         int r1 = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, (socklen_t)sizeof(sz));
         int r2 = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, (socklen_t)sizeof(sz));
-        if (r1 == 0 && r2 == 0) return BQ_OK;
+        if (r1 == 0 && r2 == 0) break;
         sz /= 2;
     }
+#ifdef __linux__
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+    int gro = 1;
+    (void)setsockopt(fd, SOL_UDP, UDP_GRO, &gro, (socklen_t)sizeof(gro));
+#ifdef SO_BUSY_POLL
+    int busy_us = 50;
+    (void)setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &busy_us, (socklen_t)sizeof(busy_us));
+#endif
+#endif
     return BQ_OK;
 }
 
@@ -3172,6 +3196,58 @@ int32_t blood_quic_udp_send_batch(
     *sent_out = (size_t)n;
     return BQ_OK;
 #elif defined(__linux__)
+    /* Prefer UDP GSO when every datagram except the last shares one size. */
+    if (count >= 2) {
+        uint32_t gso = lens[0];
+        int gso_ok = gso > 0;
+        size_t total = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (lens[i] == 0 || lens[i] > gso) gso_ok = 0;
+            if (i + 1 < count && lens[i] != gso) gso_ok = 0;
+            total += lens[i];
+        }
+        if (gso_ok && total > 0) {
+            struct iovec iov;
+            struct msghdr msg;
+            char ctrl[CMSG_SPACE(sizeof(uint16_t))];
+            memset(&msg, 0, sizeof(msg));
+            memset(ctrl, 0, sizeof(ctrl));
+            iov.iov_base = (void *)buf;
+            iov.iov_len = total;
+            msg.msg_name = msg_name;
+            msg.msg_namelen = slen;
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = ctrl;
+            msg.msg_controllen = sizeof(ctrl);
+            struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+            if (cm) {
+                cm->cmsg_level = SOL_UDP;
+                cm->cmsg_type = UDP_SEGMENT;
+                cm->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+                uint16_t gso16 = (uint16_t)gso;
+                memcpy(CMSG_DATA(cm), &gso16, sizeof(gso16));
+                ssize_t n = sendmsg(fd, &msg, MSG_DONTWAIT);
+                if (n > 0) {
+                    size_t sent = 0;
+                    size_t seen = 0;
+                    while (sent < count && seen + lens[sent] <= (size_t)n) {
+                        seen += lens[sent];
+                        sent++;
+                    }
+                    *sent_out = sent;
+                    return BQ_OK;
+                }
+                if (n < 0 && errno != EINVAL && errno != EIO && errno != ENOPROTOOPT &&
+                    errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS && errno != EINTR) {
+                    return BQ_ERR_INTERNAL;
+                }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR)) {
+                    return BQ_OK;
+                }
+            }
+        }
+    }
     struct iovec iovs[BQ_UDP_BATCH_MAX];
     struct mmsghdr hdrs[BQ_UDP_BATCH_MAX];
     size_t off = 0;
@@ -3231,8 +3307,10 @@ int32_t blood_quic_udp_recv_batch(
     if (max_pkts == 0) return BQ_OK;
     if (max_pkts > BQ_UDP_BATCH_MAX) max_pkts = BQ_UDP_BATCH_MAX;
 
+#if !defined(__linux__)
     struct sockaddr_storage addrs[BQ_UDP_BATCH_MAX];
     struct iovec iovs[BQ_UDP_BATCH_MAX];
+#endif
 
 #ifdef __APPLE__
     struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
@@ -3257,26 +3335,76 @@ int32_t blood_quic_udp_recv_batch(
     *recv_out = (size_t)n;
     return BQ_OK;
 #elif defined(__linux__)
-    struct mmsghdr hdrs[BQ_UDP_BATCH_MAX];
-    for (size_t i = 0; i < max_pkts; i++) {
-        iovs[i].iov_base = buf + i * slot_stride;
-        iovs[i].iov_len = slot_stride;
-        memset(&hdrs[i], 0, sizeof(hdrs[i]));
-        hdrs[i].msg_hdr.msg_name = &addrs[i];
-        hdrs[i].msg_hdr.msg_namelen = (socklen_t)sizeof(addrs[i]);
-        hdrs[i].msg_hdr.msg_iov = &iovs[i];
-        hdrs[i].msg_hdr.msg_iovlen = 1;
+    /* GRO can coalesce up to 64 datagrams into one recvmsg. Split before ngtcp2. */
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+    enum { BQ_GRO_BUF = 65536 };
+    static __thread uint8_t gro_buf[BQ_GRO_BUF];
+    static __thread uint8_t gro_ctrl[128];
+    static __thread size_t gro_len;
+    static __thread size_t gro_off;
+    static __thread int gro_seg;
+    static __thread bq_addr gro_addr;
+    static __thread int gro_pending;
+
+    size_t got = 0;
+    while (got < max_pkts) {
+        if (gro_pending && gro_off < gro_len && gro_seg > 0) {
+            size_t plen = (size_t)gro_seg;
+            if (gro_off + plen > gro_len) plen = gro_len - gro_off;
+            if (plen > slot_stride) plen = slot_stride;
+            memcpy(buf + got * slot_stride, gro_buf + gro_off, plen);
+            lens_out[got] = (uint32_t)plen;
+            addrs_out[got] = gro_addr;
+            gro_off += (size_t)gro_seg;
+            got++;
+            if (gro_off >= gro_len) gro_pending = 0;
+            continue;
+        }
+        gro_pending = 0;
+
+        struct sockaddr_storage peer;
+        struct iovec iov;
+        struct msghdr msg;
+        memset(&peer, 0, sizeof(peer));
+        memset(&msg, 0, sizeof(msg));
+        iov.iov_base = gro_buf;
+        iov.iov_len = BQ_GRO_BUF;
+        msg.msg_name = &peer;
+        msg.msg_namelen = (socklen_t)sizeof(peer);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = gro_ctrl;
+        msg.msg_controllen = sizeof(gro_ctrl);
+        ssize_t nread = recvmsg(fd, &msg, MSG_DONTWAIT);
+        if (nread < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            return BQ_ERR_INTERNAL;
+        }
+        if (nread == 0) break;
+
+        int seg = (int)nread;
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == SOL_UDP && cm->cmsg_type == UDP_GRO) {
+                int gso = 0;
+                if (cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                    memcpy(&gso, CMSG_DATA(cm), sizeof(int));
+                }
+                if (gso > 0) seg = gso;
+            }
+        }
+        gro_len = (size_t)nread;
+        gro_off = 0;
+        gro_seg = seg > 0 ? seg : (int)nread;
+        memset(&gro_addr, 0, sizeof(gro_addr));
+        bq_sockaddr_to_addr((const struct sockaddr *)&peer, msg.msg_namelen, &gro_addr);
+        gro_pending = 1;
     }
-    int n = recvmmsg(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT, NULL);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return BQ_OK;
-        return BQ_ERR_INTERNAL;
-    }
-    for (int i = 0; i < n; i++) {
-        lens_out[i] = (uint32_t)hdrs[i].msg_len;
-        bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], hdrs[i].msg_hdr.msg_namelen, &addrs_out[i]);
-    }
-    *recv_out = (size_t)n;
+    *recv_out = got;
     return BQ_OK;
 #else
     size_t got = 0;

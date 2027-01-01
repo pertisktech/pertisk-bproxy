@@ -182,6 +182,29 @@ pub fn count_h3_probe(routes: Shared<Mutex<LiveState>>, host: str, bytes_out: u6
     }
 }
 
+/// Apply a worker-local HTTP/3 probe batch under one `LiveState` lock.
+pub fn flush_h3_probes(
+    routes: Shared<Mutex<LiveState>>,
+    https: u64,
+    h3: u64,
+    bytes_out: u64,
+    hosts: Map<str, u64>,
+) {
+    if https == 0 && h3 == 0 && bytes_out == 0 && hosts.len() == 0 { return }
+    Shared.with_mutex(routes) { mut live =>
+        live.metrics.https_requests_total += https
+        live.metrics.h3_requests_total += h3
+        live.metrics.bytes_sent_total += bytes_out
+        for host in hosts.keys_view() {
+            let add: u64 = hosts.lookup(host) ?? 0
+            if add == 0 || host.trim().is_empty() { continue }
+            let key: str = bp.router.normalize_host(host)
+            let next: u64 = (live.site_h3_requests_total.lookup(key) ?? 0) + add
+            live.site_h3_requests_total.insert(key, next)
+        }
+    }
+}
+
 /// Count an HTTPS HTTP/2 probe without allocating observation state.
 pub fn count_h2_probe(routes: Shared<Mutex<LiveState>>, host: str, bytes_out: u64) {
     Shared.with_mutex(routes) { mut live =>
