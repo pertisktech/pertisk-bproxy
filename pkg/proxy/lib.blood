@@ -205,7 +205,7 @@ pub layer Engine(
     auto_https: bool,
     https_port: u16,
     downstream_https: bool,
-): http.Exchange needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+): http.Exchange needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_all_methods(mut b, "/*rest", 1)?
         b.add_with_plan(http.Method.Get, "/healthz", 2, http.BodyPlan.Discard)?
@@ -366,7 +366,11 @@ pub layer Engine(
 
     fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let pending: Option<PendingWs> = Shared.with_mutex(routes) { mut live => live.pending.shift_remove(meta.request_id) }
-        let (cfd, cbuf) = http.DetachedConn.into_fd(move detached)
+        let pair: (std.os.Fd, std.bytes.Bytes) = match http.DetachedConn.into_fd(move detached) {
+            .Ok(p) => move p,
+            .Err(left) => return .Some(move left),
+        }
+        let (cfd, cbuf) = move pair
         let .Some(up) = pending else {
             std.sys.Net.close_quiet(move cfd)
             return .None
@@ -450,7 +454,7 @@ priv fn serve_file(root: str, path: str, method: http.Method) -> http.Response n
     http.Response.bytes(200, move bytes).with_content_type(mime)
 }
 
-priv fn upgrade_websocket(routes: Shared<Mutex<LiveState>>, meta: http.RequestMeta, req: http.Request, hit: bp.router.Hit) -> http.Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn upgrade_websocket(routes: Shared<Mutex<LiveState>>, meta: http.RequestMeta, req: http.Request, hit: bp.router.Hit) -> http.Outcome needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let key: str = req.header("Sec-WebSocket-Key") ?? ""
     let accept: str = http.websocket_accept_key(key)
     if accept.is_empty() {

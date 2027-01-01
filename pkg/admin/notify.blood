@@ -52,7 +52,7 @@ priv struct SmtpPreviewOk {
 }
 
 /// Route `/api/notifications*` for SMTP settings and previews.
-priv fn handle_notifications(state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+priv fn handle_notifications(state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     if path == "/api/notifications/smtp" && method == http.Method.Get {
         return handle_smtp_get(state)
     }
@@ -109,7 +109,7 @@ priv fn handle_smtp_put(state: State, req: http.Request) -> http.Response needs 
     json_ok(200, smtp_body(row))
 }
 
-priv fn handle_smtp_test(state: State, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+priv fn handle_smtp_test(state: State, req: http.Request) -> http.Response needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let body: SmtpTestBody = decode_body<SmtpTestBody>(req) ?? SmtpTestBody {}
     let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
     let row: bp.store.SmtpRow = store.get_smtp_settings() catch {
@@ -179,7 +179,7 @@ priv fn smtp_body(row: bp.store.SmtpRow) -> SmtpSettingsBody {
 }
 
 /// Best-effort auth alert. Failures stay on stderr and do not change the API result.
-priv fn notify_auth(state: State, kind: str, username: str, req: http.Request) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
+priv fn notify_auth(state: State, kind: str, username: str, req: http.Request) needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
     let store: bp.store.Store = open_store(state.db_path) ?? return
     let row: bp.store.SmtpRow = store.get_smtp_settings() catch {
         bp.store.Error { .. } => {

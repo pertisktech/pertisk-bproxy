@@ -10,12 +10,12 @@ pub struct Reply {
 }
 
 /// GET a Kubernetes path and return the JSON body.
-pub fn get(cluster: Cluster, path: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+pub fn get(cluster: Cluster, path: str) -> Reply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     request(cluster, "GET", path, .None, "application/json", API_TIMEOUT_MS)?
 }
 
 /// GET that treats 404 as an empty list.
-pub fn get_list(cluster: Cluster, path: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+pub fn get_list(cluster: Cluster, path: str) -> str needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     let reply: Reply = get(cluster, path)?
     if reply.status == 404 { return "{\"items\":[]}" }
     if reply.status < 200 || reply.status >= 300 {
@@ -25,27 +25,27 @@ pub fn get_list(cluster: Cluster, path: str) -> str needs { std.sys.Net, std.sys
 }
 
 /// POST JSON.
-pub fn post(cluster: Cluster, path: str, body: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+pub fn post(cluster: Cluster, path: str, body: str) -> Reply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     request(cluster, "POST", path, .Some(body.clone()), "application/json", API_TIMEOUT_MS)?
 }
 
 /// PUT JSON.
-pub fn put(cluster: Cluster, path: str, body: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+pub fn put(cluster: Cluster, path: str, body: str) -> Reply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     request(cluster, "PUT", path, .Some(body.clone()), "application/json", API_TIMEOUT_MS)?
 }
 
 /// PATCH with merge-patch JSON.
-pub fn patch_merge(cluster: Cluster, path: str, body: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+pub fn patch_merge(cluster: Cluster, path: str, body: str) -> Reply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     request(cluster, "PATCH", path, .Some(body.clone()), "application/merge-patch+json", API_TIMEOUT_MS)?
 }
 
 /// DELETE a namespaced object.
-pub fn delete(cluster: Cluster, path: str) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+pub fn delete(cluster: Cluster, path: str) -> Reply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     request(cluster, "DELETE", path, .None, "application/json", API_TIMEOUT_MS)?
 }
 
 /// Watch a collection until timeout. Returns true when any event arrived.
-pub fn watch_changed(cluster: Cluster, path: str, timeout_secs: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+pub fn watch_changed(cluster: Cluster, path: str, timeout_secs: u64) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let sep: str = if path.contains("?") { "&" } else { "?" }
     let watch_path: str = "$path${sep}watch=1&timeoutSeconds=$timeout_secs"
     let reply: Reply = request(cluster, "GET", watch_path, .None, "application/json", (timeout_secs + 5) * 1_000) catch {
@@ -58,7 +58,7 @@ pub fn watch_changed(cluster: Cluster, path: str, timeout_secs: u64) -> bool nee
     false
 }
 
-priv fn request(cluster: Cluster, method: str, path: str, body: Option<str>, content_type: str, timeout_ms: u64) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+priv fn request(cluster: Cluster, method: str, path: str, body: Option<str>, content_type: str, timeout_ms: u64) -> Reply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     let sock: http.Socket = dial(cluster, timeout_ms)?
     let reply: Reply = exchange(mut sock, cluster, method, path, body, content_type, timeout_ms) catch {
         err => {
@@ -70,14 +70,14 @@ priv fn request(cluster: Cluster, method: str, path: str, body: Option<str>, con
     reply
 }
 
-priv fn dial(cluster: Cluster, timeout_ms: u64) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+priv fn dial(cluster: Cluster, timeout_ms: u64) -> http.Socket needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     let addr: std.sys.SocketAddr = resolve_api(cluster)?
     let timeout: std.os.Timespec = std.os.Timespec { sec: (timeout_ms / 1_000).to_i64(), nsec: 0 }
     let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
         std.sys.IoError { path, kind } => fail Error { message: "connect ${cluster.host}: $kind on $path" },
     }
     let roots: tls.TrustStore = tls.TrustStore.from_pem(std.bytes.of_str(cluster.ca_pem)) catch {
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             std.sys.Net.close_quiet(move fd)
             fail Error { message: "cluster CA is not a valid PEM" }
         },
@@ -102,11 +102,15 @@ priv fn dial(cluster: Cluster, timeout_ms: u64) -> http.Socket needs { std.sys.N
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let now_ms: u64 = std.sys.Clock.now() / 1_000_000
     let cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"], sig_schemes: [] }
-    let hs: tls.io.Handshake = tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, timeout_ms)
+    let hs: tls.io.Handshake = tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, timeout_ms) catch {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
+            fail Error { message: "API TLS handshake failed" }
+        },
+    }
     let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
     http.Socket.handshake(move hs, deadline) catch {
         std.sys.IoError { kind, path: _ } => fail Error { message: "API TLS handshake: $kind" },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             fail Error { message: "API TLS handshake failed" }
         },
     }
@@ -131,7 +135,7 @@ priv fn sni_name(host: str) -> str {
     host.clone()
 }
 
-priv fn exchange(mut sock: http.Socket, cluster: Cluster, method: str, path: str, body: Option<str>, content_type: str, timeout_ms: u64) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+priv fn exchange(mut sock: http.Socket, cluster: Cluster, method: str, path: str, body: Option<str>, content_type: str, timeout_ms: u64) -> Reply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
     let host_hdr: str = host_header(cluster)
     let payload: str = body ?? ""
@@ -143,7 +147,7 @@ priv fn exchange(mut sock: http.Socket, cluster: Cluster, method: str, path: str
     mut_head.push(payload)
     http.Socket.write_all(mut sock, std.bytes.of_str(mut_head), deadline) catch {
         std.sys.IoError { kind, path: _ } => fail Error { message: "API write: $kind" },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail Error { message: "API write TLS failed" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail Error { message: "API write TLS failed" },
     }
     let status_line: str = read_line(mut sock, deadline)?
     let status: u16 = parse_status(status_line)?
@@ -162,10 +166,10 @@ priv fn host_header(cluster: Cluster) -> str {
     "${cluster.host}:${cluster.port}"
 }
 
-priv fn read_line(mut sock: http.Socket, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+priv fn read_line(mut sock: http.Socket, deadline: u64) -> str needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let line: Option<str> = http.Socket.read_line_str(mut sock, 16_384, deadline) catch {
         std.sys.IoError { kind, path: _ } => fail Error { message: "API read: $kind" },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail Error { message: "API read TLS failed" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail Error { message: "API read TLS failed" },
         std.io.TooLong { .. } => fail Error { message: "API header line too long" },
         std.Malformed { .. } => fail Error { message: "API header is not UTF-8" },
     }
@@ -179,7 +183,7 @@ priv fn parse_status(line: str) -> u16 fails { Error } {
     std.num.parse_u16(raw) ?? fail Error { message: "bad API status code" }
 }
 
-priv fn read_headers(mut sock: http.Socket, deadline: u64) -> Map<str, str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+priv fn read_headers(mut sock: http.Socket, deadline: u64) -> Map<str, str> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let headers: Map<str, str> = Map.new()
     loop {
         let line: str = read_line(mut sock, deadline)?
@@ -194,7 +198,7 @@ priv fn read_headers(mut sock: http.Socket, deadline: u64) -> Map<str, str> need
     headers
 }
 
-priv fn read_body(mut sock: http.Socket, headers: Map<str, str>, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+priv fn read_body(mut sock: http.Socket, headers: Map<str, str>, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     if headers.get_cloned("transfer-encoding") is .Some(enc) {
         if std.text.ascii_lower_str(enc).contains("chunked") {
             return read_chunked(mut sock, deadline)?
@@ -207,7 +211,7 @@ priv fn read_body(mut sock: http.Socket, headers: Map<str, str>, deadline: u64) 
     read_until_close(mut sock, deadline)?
 }
 
-priv fn read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+priv fn read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     if n > API_BODY_LIMIT { fail Error { message: "API body too large" } }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     while out.len() < n {
@@ -215,7 +219,7 @@ priv fn read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8> need
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
         let got: u64 = http.Socket.read(mut sock, mut chunk, want, deadline) catch {
             std.sys.IoError { kind, path: _ } => fail Error { message: "API body read: $kind" },
-            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail Error { message: "API body TLS failed" },
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail Error { message: "API body TLS failed" },
         }
         if got == 0 { fail Error { message: "API body truncated" } }
         out.push_bytes(chunk.view_of())
@@ -223,7 +227,7 @@ priv fn read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8> need
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+priv fn read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -232,7 +236,7 @@ priv fn read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs 
                 if out.len() > 0 { break }
                 fail Error { message: "API body read: $kind" }
             },
-            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
                 if out.len() > 0 { break }
                 fail Error { message: "API body TLS failed" }
             },
@@ -244,7 +248,7 @@ priv fn read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs 
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn read_chunked(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+priv fn read_chunked(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let line: str = read_line(mut sock, deadline)?

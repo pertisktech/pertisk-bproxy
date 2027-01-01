@@ -6,8 +6,8 @@ pub struct CertState {
     pub fingerprint: str = "",
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), http.DnsLookup, bp.h2front.PeerLookup } {
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), http.DnsLookup, bp.h2front.PeerLookup } {
         try {
             std.sys.Stdio.write_out("pertisk-bproxy-ingress\n")?
             run_ingress()?
@@ -32,7 +32,7 @@ pub fn main() -> u8 {
     }
 }
 
-fn run_ingress() -> u8 needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, bp.h2front.PeerLookup } fails { std.sys.IoError, std.Malformed, bp.k8s.Error, bp.tlsfront.LoadError } {
+fn run_ingress() -> u8 needs { std.os.Libc,  http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, bp.h2front.PeerLookup } fails { std.sys.IoError, std.Malformed, bp.k8s.Error, bp.tlsfront.LoadError } {
     let cluster: bp.k8s.Cluster = bp.k8s.load_cluster()?
     let settings: bp.k8s.Settings = bp.k8s.settings()
     let listen: str = env_or("LISTEN_HTTP", env_or("PERTISK_HTTP_ADDR", "0.0.0.0:8080"))
@@ -48,7 +48,7 @@ fn run_ingress() -> u8 needs { http.Client, http.HostLookup, std.sys.Env, std.sy
     let jobs: std.sync.Channel<bp.proxy.SpliceJob> = std.sync.Channel.new(0)
     let sink: std.sync.Sink<bp.proxy.SpliceJob> = jobs.sink()
     bp.log.info("starting ingress class=${settings.ingress_class} listen=$listen https=$https_listen")
-    provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(client_cfg()) } {
+    provide { tls.Unaudited, std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(client_cfg()) } {
         scope {
             let splicer = fork { bp.proxy.run_splicer(jobs) }
             let http_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
@@ -106,7 +106,7 @@ fn run_ingress() -> u8 needs { http.Client, http.HostLookup, std.sys.Env, std.sy
     0
 }
 
-priv fn controller_loop(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, cluster: bp.k8s.Cluster, settings: bp.k8s.Settings) needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn controller_loop(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, cluster: bp.k8s.Cluster, settings: bp.k8s.Settings) needs { tls.Tls,  std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let running: bool = true
     while running {
         if (Shared.with_mutex(routes) { mut live => live.stop }) {
@@ -130,7 +130,7 @@ priv fn controller_loop(move routes: Shared<Mutex<bp.proxy.LiveState>>, move cer
     Shared.release_mutex(move certs)
 }
 
-priv fn apply_snap(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, snap: bp.k8s.Snapshot, leader: bool, cluster: bp.k8s.Cluster, settings: bp.k8s.Settings) needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn apply_snap(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, snap: bp.k8s.Snapshot, leader: bool, cluster: bp.k8s.Cluster, settings: bp.k8s.Settings) needs { tls.Tls,  std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let applied: Result<u64, str> = Shared.with_mutex(routes) { mut live =>
         try {
             .Ok(bp.proxy.apply_snapshot(mut live, snap.json.clone())?)
@@ -177,7 +177,7 @@ priv fn apply_snap(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: S
     Shared.release_mutex(move certs)
 }
 
-priv fn serve_http(http_raw: i32, move routes: Shared<Mutex<bp.proxy.LiveState>>, move reload: Shared<Mutex<bp.proxy.LiveState>>, move sink: std.sync.Sink<bp.proxy.SpliceJob>, deny: bool, drain: u64) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.PipeLane, bp.h2front.PeerLookup } {
+priv fn serve_http(http_raw: i32, move routes: Shared<Mutex<bp.proxy.LiveState>>, move reload: Shared<Mutex<bp.proxy.LiveState>>, move sink: std.sync.Sink<bp.proxy.SpliceJob>, deny: bool, drain: u64) -> u8 needs { tls.Tls,  std.os.Libc,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.PipeLane, bp.h2front.PeerLookup } {
     let listener: std.os.Fd = std.os.from_raw(http_raw)
     let internal: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128, v6_only: .None }) catch {
         std.sys.IoError { path, kind } => {
@@ -264,7 +264,7 @@ priv fn serve_http(http_raw: i32, move routes: Shared<Mutex<bp.proxy.LiveState>>
     0
 }
 
-priv fn serve_https(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, listen: str, deny: bool, dummy: bp.tlsfront.PemBundle) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, bp.h2front.PeerLookup } {
+priv fn serve_https(move routes: Shared<Mutex<bp.proxy.LiveState>>, move certs: Shared<Mutex<CertState>>, listen: str, deny: bool, dummy: bp.tlsfront.PemBundle) -> u8 needs { std.os.Libc,  tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, bp.h2front.PeerLookup } {
     let waiting: bool = true
     while waiting {
         if (Shared.with_mutex(routes) { mut live => live.stop }) {
@@ -294,12 +294,12 @@ priv fn serve_https_bound(
     listen: str,
     deny: bool,
     dummy: bp.tlsfront.PemBundle,
-    move server: tls.TlsServer,
-) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, bp.h2front.PeerLookup } {
-    let identities: Shared<Mutex<tls.TlsServer>> = Shared.new_mutex(move server)
+    move server: tls.Server,
+) -> u8 needs { std.os.Libc,  tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, bp.h2front.PeerLookup } {
+    let identities: Shared<Mutex<tls.Server>> = Shared.new_mutex(move server)
     let watch_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let watch_certs: Shared<Mutex<CertState>> = certs.share()
-    let watch_identities: Shared<Mutex<tls.TlsServer>> = identities.share()
+    let watch_identities: Shared<Mutex<tls.Server>> = identities.share()
     let watch_dummy: bp.tlsfront.PemBundle = clone_pem(dummy)
     let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
     let served: u8 = 0
@@ -314,10 +314,10 @@ priv fn serve_https_bound(
         }
     }
     match Shared.try_unwrap_mutex(move identities) {
-        .Ok(server) => tls.TlsServer.close(move server),
-        .Err(left) => Shared.release_mutex_with(move left) { move server => tls.TlsServer.close(move server) },
+        .Ok(server) => tls.Tls.close_server(move server),
+        .Err(left) => Shared.release_mutex_with(move left) { move server => tls.Tls.close_server(move server) },
     }
-    Shared.release_mutex_with(move watch_identities) { move server => tls.TlsServer.close(move server) }
+    Shared.release_mutex_with(move watch_identities) { move server => tls.Tls.close_server(move server) }
     Shared.release_mutex(move watch_certs)
     Shared.release_mutex(move watch_routes)
     Shared.release_mutex(move routes)
@@ -328,10 +328,10 @@ priv fn serve_https_bound(
 priv fn watch_https_certs(
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     move certs: Shared<Mutex<CertState>>,
-    move identities: Shared<Mutex<tls.TlsServer>>,
+    move identities: Shared<Mutex<tls.Server>>,
     dummy: bp.tlsfront.PemBundle,
     seen: u64,
-) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+) -> u8 needs { tls.Tls,  std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let running: bool = true
     let current: u64 = seen
     while running {
@@ -354,13 +354,13 @@ priv fn watch_https_certs(
         }
         std.sys.Clock.sleep(std.time.seconds(1))
     }
-    Shared.release_mutex_with(move identities) { move server => tls.TlsServer.close(move server) }
+    Shared.release_mutex_with(move identities) { move server => tls.Tls.close_server(move server) }
     Shared.release_mutex(move certs)
     Shared.release_mutex(move routes)
     0
 }
 
-priv fn serve_management(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: bp.admin.State, addr: str, drain: u64) -> u8 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+priv fn serve_management(move routes: Shared<Mutex<bp.proxy.LiveState>>, state: bp.admin.State, addr: str, drain: u64) -> u8 needs { tls.Tls,  std.os.Libc,  std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let listener: std.os.Fd = bind_listen(addr) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("management bind failed on $path: $kind")

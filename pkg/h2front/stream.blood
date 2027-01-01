@@ -67,7 +67,7 @@ pub fn pump_h2_streams(
     mut peer: TlsH2,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pumps: Map<u32, LivePump>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let keys: Vec<u32> = []
     for key in pumps.keys_view() {
         keys.push(key)
@@ -87,7 +87,7 @@ pub fn drop_stream_pump(
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pumps: Map<u32, LivePump>,
     stream: u32,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     if pumps.shift_remove(stream) is .Some(pump) {
         close_pump(mut peer, routes, move pump, false)
     }
@@ -98,7 +98,7 @@ pub fn close_all_pumps(
     mut peer: TlsH2,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pumps: Map<u32, LivePump>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let keys: Vec<u32> = []
     for key in pumps.keys_view() {
         keys.push(key)
@@ -114,7 +114,7 @@ priv fn pump_one(
     mut peer: TlsH2,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     move pump: LivePump,
-) -> Option<LivePump> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) -> Option<LivePump> needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     if !pump.headers_done && std.sys.Clock.now() - pump.started_ns > HEADER_WAIT_NS {
         fail_pump(mut peer, routes, move pump, 504, "gateway timeout")
         return .None
@@ -326,7 +326,7 @@ priv fn buffered_complete(pump: LivePump) -> bool {
     false
 }
 
-priv fn reply_buffered(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn reply_buffered(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let payload: Vec<u8> = if pump.chunked {
         let decoded: (Vec<u8>, bool) = decode_chunked(mut pump, pump.body.view_of())
         decoded.0
@@ -363,7 +363,7 @@ priv fn reply_buffered(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>
     bp.proxy.finish_front_stream(routes, pump.request_id, pump.status, payload.len())
 }
 
-priv fn end_stream(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn end_stream(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     peer.send_data(pump.stream, [], true) catch {
         err => std.sys.Stdio.eprintln("h2 stream: $err"),
     }
@@ -371,7 +371,7 @@ priv fn end_stream(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, m
     bp.proxy.finish_front_stream(routes, pump.request_id, pump.status, pump.bytes_out)
 }
 
-priv fn fail_pump(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, status: u16, body: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn fail_pump(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, status: u16, body: str) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     if pump.sent_headers {
         end_stream(mut peer, routes, move pump)
         return
@@ -394,7 +394,7 @@ priv fn fail_pump(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, mo
     bp.proxy.finish_front_stream(routes, pump.request_id, status, body.len())
 }
 
-priv fn close_pump(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, send_end: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn close_pump(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, send_end: bool) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     if send_end && pump.sent_headers {
         peer.send_data(pump.stream, [], true) catch {
             err => std.sys.Stdio.eprintln("h2 stream: $err"),
@@ -405,7 +405,7 @@ priv fn close_pump(mut peer: TlsH2, routes: Shared<Mutex<bp.proxy.LiveState>>, m
     bp.proxy.finish_front_stream(routes, pump.request_id, status, pump.bytes_out)
 }
 
-priv fn read_origin(raw: i32) -> (Vec<u8>, bool, bool) needs { std.sys.Net } {
+priv fn read_origin(raw: i32) -> (Vec<u8>, bool, bool) needs { std.os.Libc,  std.sys.Net } {
     if raw < 0 { return ([], true, false) }
     let fd: std.os.Fd = std.os.from_raw(raw)
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()

@@ -15,7 +15,7 @@ priv struct EmailContent {
 }
 
 /// Send one message with the stored SMTP settings.
-priv fn smtp_send(settings: bp.store.SmtpRow, to: str, subject: str, content: EmailContent, require_enabled: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
+priv fn smtp_send(settings: bp.store.SmtpRow, to: str, subject: str, content: EmailContent, require_enabled: bool) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
     if require_enabled && !settings.enabled { fail SmtpError { message: "SMTP is disabled" } }
     if settings.host.trim().is_empty() { fail SmtpError { message: "SMTP host is not configured" } }
     if settings.from_email.trim().is_empty() { fail SmtpError { message: "From email is not configured" } }
@@ -29,7 +29,7 @@ priv fn smtp_send(settings: bp.store.SmtpRow, to: str, subject: str, content: Em
     smtp_deliver(settings, dest, payload)?
 }
 
-priv fn smtp_deliver(settings: bp.store.SmtpRow, to: str, payload: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
+priv fn smtp_deliver(settings: bp.store.SmtpRow, to: str, payload: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
     let host: str = settings.host.trim().clone()
     let port: u16 = smtp_port(settings.port)?
     let implicit_tls: bool = settings.use_tls && port == 465
@@ -47,7 +47,7 @@ priv fn smtp_deliver(settings: bp.store.SmtpRow, to: str, payload: str) needs { 
     http.Socket.close(move mut_sock)
 }
 
-priv fn smtp_deliver_starttls(settings: bp.store.SmtpRow, host: str, port: u16, to: str, payload: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
+priv fn smtp_deliver_starttls(settings: bp.store.SmtpRow, host: str, port: u16, to: str, payload: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
     let fd: std.os.Fd = smtp_connect_fd(host, port)?
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     smtp_raw_expect(fd, mut buf, 220) catch {
@@ -101,7 +101,7 @@ priv fn smtp_connect_fd(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, 
     }
 }
 
-priv fn smtp_connect(host: str, port: u16, implicit_tls: bool) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
+priv fn smtp_connect(host: str, port: u16, implicit_tls: bool) -> http.Socket needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { SmtpError } {
     let fd: std.os.Fd = smtp_connect_fd(host, port)?
     if implicit_tls {
         return tls_socket(move fd, host, SMTP_TIMEOUT_MS) catch {
@@ -113,13 +113,13 @@ priv fn smtp_connect(host: str, port: u16, implicit_tls: bool) -> http.Socket ne
     }
 }
 
-priv fn smtp_session(mut sock: http.Socket, settings: bp.store.SmtpRow, to: str, payload: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_session(mut sock: http.Socket, settings: bp.store.SmtpRow, to: str, payload: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     smtp_expect(mut sock, 220)?
     smtp_ehlo(mut sock)?
     smtp_session_authed(mut sock, settings, to, payload)?
 }
 
-priv fn smtp_session_authed(mut sock: http.Socket, settings: bp.store.SmtpRow, to: str, payload: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_session_authed(mut sock: http.Socket, settings: bp.store.SmtpRow, to: str, payload: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     if !settings.username.trim().is_empty() {
         smtp_auth_login(mut sock, settings.username.trim(), settings.password)?
     }
@@ -270,29 +270,29 @@ priv fn smtp_raw_write(fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Cl
     }
 }
 
-priv fn smtp_ehlo(mut sock: http.Socket) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_ehlo(mut sock: http.Socket) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     smtp_write(mut sock, "EHLO pertisk-bproxy\r\n")?
     let code: u16 = smtp_read_reply(mut sock)?
     if code != 250 { fail SmtpError { message: "SMTP EHLO failed with $code" } }
 }
 
-priv fn smtp_auth_login(mut sock: http.Socket, username: str, password: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_auth_login(mut sock: http.Socket, username: str, password: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     smtp_cmd(mut sock, "AUTH LOGIN", 334)?
     smtp_cmd(mut sock, std.enc.base64_str(std.bytes.of_str(username), std.enc.Base64.Standard), 334)?
     smtp_cmd(mut sock, std.enc.base64_str(std.bytes.of_str(password), std.enc.Base64.Standard), 235)?
 }
 
-priv fn smtp_cmd(mut sock: http.Socket, line: str, expect: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_cmd(mut sock: http.Socket, line: str, expect: u16) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     smtp_write(mut sock, "$line\r\n")?
     smtp_expect(mut sock, expect)?
 }
 
-priv fn smtp_expect(mut sock: http.Socket, expect: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_expect(mut sock: http.Socket, expect: u16) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     let code: u16 = smtp_read_reply(mut sock)?
     if code != expect { fail SmtpError { message: "SMTP expected $expect, got $code" } }
 }
 
-priv fn smtp_read_reply(mut sock: http.Socket) -> u16 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_read_reply(mut sock: http.Socket) -> u16 needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     let deadline: u64 = std.sys.Clock.now() + SMTP_TIMEOUT_MS * 1_000_000
     let mut_code: u16 = 0
     loop {
@@ -305,21 +305,21 @@ priv fn smtp_read_reply(mut sock: http.Socket) -> u16 needs { std.sys.Net, std.s
     mut_code
 }
 
-priv fn smtp_read_line(mut sock: http.Socket, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_read_line(mut sock: http.Socket, deadline: u64) -> str needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     let line: Option<str> = http.Socket.read_line_str(mut sock, 8_192, deadline) catch {
         std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP read failed: $kind" },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail SmtpError { message: "SMTP TLS read failed" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail SmtpError { message: "SMTP TLS read failed" },
         std.io.TooLong { .. } => fail SmtpError { message: "SMTP reply line too long" },
         std.Malformed { .. } => fail SmtpError { message: "SMTP reply is not UTF-8" },
     }
     line ?? fail SmtpError { message: "SMTP server closed the connection" }
 }
 
-priv fn smtp_write(mut sock: http.Socket, text: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
+priv fn smtp_write(mut sock: http.Socket, text: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SmtpError } {
     let deadline: u64 = std.sys.Clock.now() + SMTP_TIMEOUT_MS * 1_000_000
     http.Socket.write_all(mut sock, std.bytes.of_str(text), deadline) catch {
         std.sys.IoError { kind, path: _ } => fail SmtpError { message: "SMTP write failed: $kind" },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail SmtpError { message: "SMTP TLS write failed" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail SmtpError { message: "SMTP TLS write failed" },
     }
 }
 

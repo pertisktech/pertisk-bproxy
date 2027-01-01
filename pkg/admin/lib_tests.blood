@@ -5,7 +5,7 @@ test "admin package loads" {
 }
 
 test "bcrypt verifies the seeded admin hash" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         assert verify_password("admin", "admin", bp.store.DEFAULT_ADMIN_HASH)
         assert !verify_password("admin", "wrong", bp.store.DEFAULT_ADMIN_HASH)
         let hashed: str = hash_password("admin", "secret1")?
@@ -15,7 +15,7 @@ test "bcrypt verifies the seeded admin hash" {
 }
 
 test "login admin/admin then authorized GET /api/config" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -52,7 +52,7 @@ test "login admin/admin then authorized GET /api/config" {
 }
 
 test "PUT /api/config changes a live route" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-put")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -87,7 +87,7 @@ test "PUT /api/config changes a live route" {
 }
 
 test "stamped version is reported by /api/version" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-version")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -104,7 +104,7 @@ test "stamped version is reported by /api/version" {
 }
 
 test "GET /api/config fills tls expires_at from the certificate row" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-expiry")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -138,7 +138,7 @@ test "ui_config_json converts legacy YAML routes into sites" {
 }
 
 test "SPA serves dist files and falls back to index.html" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-spa")?
         defer std.test.TempDir.close_quiet(move dir)
         let dist: str = dir.join("dist")?
@@ -188,7 +188,7 @@ test "SPA serves dist files and falls back to index.html" {
 }
 
 test "POST /api/jwt mints a token for a matching secret" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-jwt")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -228,7 +228,7 @@ jwt_secret: global-secret
 }
 
 test "GET /api/live accepts the session query token" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-live")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -261,7 +261,7 @@ test "GET /api/live accepts the session query token" {
 }
 
 test "public health and CORS preflight" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-health")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -295,7 +295,7 @@ test "parses tunnel status URLs" {
 }
 
 test "GET /api/tunnel/status requires auth and reports unreachable status" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-tunnel")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -323,7 +323,7 @@ test "GET /api/tunnel/status requires auth and reports unreachable status" {
 }
 
 test "SMTP and S3 settings round-trip with JSON region key" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-smtp")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?
@@ -374,7 +374,7 @@ test "SMTP and S3 settings round-trip with JSON region key" {
 }
 
 test "backup export and restore round-trip config" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir: std.test.TempDir = std.test.TempDir.new_in("/tmp", "bp-admin-backup")?
         defer std.test.TempDir.close_quiet(move dir)
         let path: str = dir.join("proxy.sqlite")?

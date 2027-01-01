@@ -6,25 +6,25 @@ pub fn ready() -> bool {
 }
 
 /// Swap HTTPS identities without closing the listen socket.
-pub fn replace_identities(move identities: Shared<Mutex<tls.TlsServer>>, move next: tls.TlsServer) {
-    let prev: tls.TlsServer = Shared.with_mutex(identities) { mut current =>
+pub fn replace_identities(move identities: Shared<Mutex<tls.Server>>, move next: tls.Server) needs { tls.Tls } {
+    let prev: tls.Server = Shared.with_mutex(identities) { mut current =>
         std.mem.replace(mut current, move next)
     }
-    tls.TlsServer.close(move prev)
-    Shared.release_mutex_with(move identities) { move server => tls.TlsServer.close(move server) }
+    tls.Tls.close_server(move prev)
+    Shared.release_mutex_with(move identities) { move server => tls.Tls.close_server(move server) }
 }
 
 /// Serve TLS on `listen` until `stop`. Identity reloads stay on this socket.
 pub fn serve_once(
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     listen: str,
-    move identities: Shared<Mutex<tls.TlsServer>>,
+    move identities: Shared<Mutex<tls.Server>>,
     default_deny: bool,
-) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, PeerLookup } {
+) -> u8 needs { std.os.Libc, tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, PeerLookup } {
     let https_fd: std.os.Fd = bind_listen(listen) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("https bind failed on $path: $kind")
-            Shared.release_mutex_with(move identities) { move server => tls.TlsServer.close(move server) }
+            Shared.release_mutex_with(move identities) { move server => tls.Tls.close_server(move server) }
             Shared.release_mutex(move routes)
             std.sys.Clock.sleep(std.time.seconds(1))
             return 0
@@ -34,7 +34,7 @@ pub fn serve_once(
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("https nonblocking failed on $path: $kind")
             std.sys.Net.close_quiet(move https_fd)
-            Shared.release_mutex_with(move identities) { move server => tls.TlsServer.close(move server) }
+            Shared.release_mutex_with(move identities) { move server => tls.Tls.close_server(move server) }
             Shared.release_mutex(move routes)
             return 1
         },
@@ -80,8 +80,8 @@ pub fn serve_once(
     }
     std.sys.Net.close_quiet(move https_fd)
     match Shared.try_unwrap_mutex(move identities) {
-        .Ok(server) => tls.TlsServer.close(move server),
-        .Err(left) => Shared.release_mutex_with(move left) { move server => tls.TlsServer.close(move server) },
+        .Ok(server) => tls.Tls.close_server(move server),
+        .Err(left) => Shared.release_mutex_with(move left) { move server => tls.Tls.close_server(move server) },
     }
     Shared.release_mutex(move routes)
     0
@@ -89,17 +89,17 @@ pub fn serve_once(
 
 priv fn handle_conn(
     move fd: std.os.Fd,
-    move identities: Shared<Mutex<tls.TlsServer>>,
+    move identities: Shared<Mutex<tls.Server>>,
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     default_deny: bool,
-) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, PeerLookup } {
+) -> u8 needs { std.os.Libc,  tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, PeerLookup } {
     let peer: str = peer_ip(fd)
     let accepted: Result<http.Socket, http.FetchError> = Shared.with_mutex(identities) { mut server =>
         try handshake_tls(move fd, server, 10_000)
     }
-    Shared.release_mutex_with(move identities) { move server => tls.TlsServer.close(move server) }
+    Shared.release_mutex_with(move identities) { move server => tls.Tls.close_server(move server) }
     match accepted {
-        .Err(http.FetchError.BadUrl { .. }) | .Err(http.FetchError.Insecure { .. }) | .Err(http.FetchError.BadRedirect { .. }) | .Err(http.FetchError.NoAddress { .. }) | .Err(http.FetchError.BadAddress { .. }) | .Err(http.FetchError.UnsupportedAddress { .. }) | .Err(http.FetchError.PrivateAddress { .. }) | .Err(http.FetchError.Timeout {}) | .Err(http.FetchError.Cancelled {}) | .Err(http.FetchError.Network { .. }) | .Err(http.FetchError.Tls { .. }) | .Err(http.FetchError.Reply { .. }) | .Err(http.FetchError.TooLarge { .. }) | .Err(http.FetchError.Short {}) => {
+        .Err(http.FetchError.BadUrl { .. }) | .Err(http.FetchError.Insecure { .. }) | .Err(http.FetchError.BadRedirect { .. }) | .Err(http.FetchError.NoAddress { .. }) | .Err(http.FetchError.BadAddress { .. }) | .Err(http.FetchError.BadAddress { .. }) | .Err(http.FetchError.PrivateAddress { .. }) | .Err(http.FetchError.Timeout {}) | .Err(http.FetchError.Cancelled {}) | .Err(http.FetchError.Network { .. }) | .Err(http.FetchError.Tls { .. }) | .Err(http.FetchError.Reply { .. }) | .Err(http.FetchError.TooLarge { .. }) | .Err(http.FetchError.Short {}) => {
             Shared.release_mutex(move routes)
         },
         .Ok(sock) => {
@@ -113,7 +113,7 @@ priv fn handle_conn(
     0
 }
 
-priv fn serve_h2(move tls_peer: TlsH2, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool, client_peer: str) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+priv fn serve_h2(move tls_peer: TlsH2, move routes: Shared<Mutex<bp.proxy.LiveState>>, default_deny: bool, client_peer: str) needs { std.os.Libc,  tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let peer: TlsH2 = move tls_peer
     let pending: Map<u32, PendingH2> = Map.new()
     let hops: Vec<H2Hop> = Vec.new_linear()
@@ -126,7 +126,7 @@ priv fn serve_h2(move tls_peer: TlsH2, move routes: Shared<Mutex<bp.proxy.LiveSt
         }
         let polled: http.H2Poll = peer.poll_stream(http.read_deadline(std.sys.Clock.now(), 200)) catch {
             http.FetchError.Timeout {} => http.H2Poll.Timeout,
-            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} | http.H2Error { .. } => {
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} | http.H2Error { .. } => {
                 running = false
                 http.H2Poll.Eof
             },
@@ -183,7 +183,7 @@ priv fn handle_h2_event(
     default_deny: bool,
     client_peer: str,
     move ev: http.H2StreamEvent,
-) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { std.os.Libc,  tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     match move ev {
         .Headers { stream, headers, end_stream } => {
             if end_stream {
@@ -240,7 +240,7 @@ priv fn start_h2_pending(
     client_peer: str,
     stream: u32,
     move headers0: Vec<http.H2Field>,
-) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let headers: Vec<http.H2Field> = move headers0
     let method_name: str = find_h2(headers, ":method") ?? "GET"
     let .Some(method) = bp.proxy.parse_method(method_name) else {
@@ -319,7 +319,7 @@ priv fn start_h2_hop(
     move hop: bp.proxy.FrontFetch,
     peer: str,
     body_len: u64,
-) -> Option<bp.proxy.FrontReply> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) -> Option<bp.proxy.FrontReply> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let chunked: bool = body_len == 0 && (method == http.Method.Post || method == http.Method.Put || method == http.Method.Patch)
     let plan: bp.proxy.OriginBodyPlan = if chunked {
         bp.proxy.OriginBodyPlan.Chunked
@@ -354,7 +354,7 @@ priv fn finish_h2_pending(
     client_peer: str,
     stream: u32,
     move req0: PendingH2,
-) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let req: PendingH2 = move req0
     if req.kind == 1 {
         send_h2_reply(mut peer, stream, req.method, move req.reply)
@@ -386,7 +386,7 @@ priv fn write_h2_hop(
     stream: u32,
     data: [u8],
     end_stream: bool,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let at: Option<u64> = .None
     let i: u64 = 0
     while i < hops.len() {
@@ -408,7 +408,7 @@ priv fn write_h2_live(
     data: [u8],
     end_stream: bool,
     move live0: H2Hop,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let live: H2Hop = move live0
     let deadline: u64 = std.sys.Clock.now() + live.hop.timeout_ms * 1_000_000
     if data.len() > 0 {
@@ -464,7 +464,7 @@ priv fn h2_hop_open(mut hops: Vec<H2Hop>, stream: u32) -> bool {
     false
 }
 
-priv fn drop_h2_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, mut hops: Vec<H2Hop>, stream: u32) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn drop_h2_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, mut hops: Vec<H2Hop>, stream: u32) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let at: Option<u64> = .None
     let i: u64 = 0
     while i < hops.len() {
@@ -478,14 +478,14 @@ priv fn drop_h2_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, mut hops: Vec<H2H
     }
 }
 
-priv fn finish_dropped_h2_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, move live0: H2Hop) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn finish_dropped_h2_hop(routes: Shared<Mutex<bp.proxy.LiveState>>, move live0: H2Hop) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let live: H2Hop = move live0
     live.sock.close()
     let reply: bp.proxy.FrontReply = bp.proxy.finish_front_fetch(routes, live.hop.request_id, live.hop.hit, bp.proxy.reply_from_response(http.Response.text(499, "client closed")))
     let _: u16 = reply.status
 }
 
-priv fn close_all_h2_hops(routes: Shared<Mutex<bp.proxy.LiveState>>, move hops: Vec<H2Hop>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn close_all_h2_hops(routes: Shared<Mutex<bp.proxy.LiveState>>, move hops: Vec<H2Hop>) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     Vec.drain_with(move hops) { move live =>
         finish_dropped_h2_hop(routes, move live)
     }
@@ -517,7 +517,7 @@ priv fn reply_h2(
     headers: Vec<http.H2Field>,
     body: Vec<u8>,
     trailers: Vec<bp.config.HeaderPair>,
-) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let method_name: str = find_h2(headers, ":method") ?? "GET"
     let .Some(method) = bp.proxy.parse_method(method_name) else {
         send_h2_simple(mut peer, stream, 501, "unsupported method")
@@ -544,7 +544,7 @@ priv fn reply_h2(
     }
 }
 
-priv fn send_h2_reply(mut peer: TlsH2, stream: u32, method: http.Method, move reply: bp.proxy.FrontReply) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn send_h2_reply(mut peer: TlsH2, stream: u32, method: http.Method, move reply: bp.proxy.FrontReply) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let headers: Vec<http.H2Field> = [http.H2Field.new(":status", "${reply.status}")]
     if !reply.content_type.is_empty() {
         headers.push(http.H2Field.new("content-type", reply.content_type))
@@ -578,7 +578,7 @@ priv fn send_h2_reply(mut peer: TlsH2, stream: u32, method: http.Method, move re
     }
 }
 
-priv fn send_h2_simple(mut peer: TlsH2, stream: u32, status: u16, body: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn send_h2_simple(mut peer: TlsH2, stream: u32, status: u16, body: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     send_h2_reply(mut peer, stream, http.Method.Get, bp.proxy.FrontReply {
         status,
         content_type: "text/plain",

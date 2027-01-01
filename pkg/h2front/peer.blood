@@ -16,7 +16,7 @@ pub fn open_tls_h2(move sock: http.Socket) -> TlsH2 {
     TlsH2 { sock: move sock, conn, input: std.bytes.Bytes.new(), at: 0, output }
 }
 
-pub fn TlsH2.poll_stream(mut peer: TlsH2, deadline: u64) -> http.H2Poll needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError, http.H2Error } {
+pub fn TlsH2.poll_stream(mut peer: TlsH2, deadline: u64) -> http.H2Poll needs { tls.Tls,  std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError, http.H2Error } {
     flush_tls_h2(mut peer, deadline)?
     if peer.at >= peer.input.len() {
         peer.input.clear()
@@ -26,7 +26,7 @@ pub fn TlsH2.poll_stream(mut peer: TlsH2, deadline: u64) -> http.H2Poll needs { 
                 if kind == std.sys.IoKind.TimedOut { return .Timeout }
                 fail http.FetchError.Network { err: std.sys.io_of(std.os.EIO, "h2 tls read") }
             },
-            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
                 fail http.FetchError.Tls { err: tls.Error.Protocol { rule: tls.Rule.NoApplicationProtocol, at: tls.Phase.Connected } }
             },
         }
@@ -55,11 +55,11 @@ pub fn TlsH2.release_stream_capacity(mut peer: TlsH2, id: u32, consumed: u64) fa
     peer.conn.release_stream_capacity(id, consumed, mut peer.output)?
 }
 
-pub fn TlsH2.flush(mut peer: TlsH2, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
+pub fn TlsH2.flush(mut peer: TlsH2, deadline: u64) needs { tls.Tls,  std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
     flush_tls_h2(mut peer, deadline)?
 }
 
-pub fn TlsH2.close(move peer: TlsH2) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn TlsH2.close(move peer: TlsH2) needs { tls.Tls,  std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let TlsH2 { sock, conn, input: _, at: _, output: _ } = move peer
     conn.finish() catch {
         err => std.sys.Stdio.eprintln("h2 finish: $err"),
@@ -67,7 +67,7 @@ pub fn TlsH2.close(move peer: TlsH2) needs { std.sys.Net, std.sys.Poll, std.sys.
     sock.close()
 }
 
-priv fn flush_tls_h2(mut peer: TlsH2, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
+priv fn flush_tls_h2(mut peer: TlsH2, deadline: u64) needs { tls.Tls,  std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
     if peer.output.len() == 0 { return }
     let bytes: Vec<u8> = std.bytes.Bytes.into_vec(clone_out(peer.output))
     peer.output.clear()
@@ -76,7 +76,7 @@ priv fn flush_tls_h2(mut peer: TlsH2, deadline: u64) needs { std.sys.Net, std.sy
             if kind == std.sys.IoKind.TimedOut { fail http.FetchError.Timeout {} }
             fail http.FetchError.Short {}
         },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             fail http.FetchError.Tls { err: tls.Error.Protocol { rule: tls.Rule.NoApplicationProtocol, at: tls.Phase.Connected } }
         },
     }

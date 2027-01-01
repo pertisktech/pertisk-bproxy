@@ -109,7 +109,7 @@ pub fn origin_websocket_handshake(req: http.Request, hit: bp.router.Hit) -> (i32
 }
 
 /// Close a raw origin descriptor stored in the pending map.
-pub fn close_raw(raw: i32) needs { std.sys.Net } {
+pub fn close_raw(raw: i32) needs { std.os.Libc,  std.sys.Net } {
     if raw < 0 { return }
     std.sys.Net.close_quiet(std.os.from_raw(raw))
 }
@@ -118,7 +118,7 @@ pub fn close_raw(raw: i32) needs { std.sys.Net } {
 ///
 /// Blood `fork` cannot take a non-`Shareable` `SpliceJob`, so splices run on this worker.
 /// HTTP origin hops stay on the reactor; a second WebSocket waits in `jobs`.
-pub fn run_splicer(jobs: std.sync.Channel<SpliceJob>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+pub fn run_splicer(jobs: std.sync.Channel<SpliceJob>) needs { tls.Tls,  std.os.Libc,  std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     loop {
         let job: SpliceJob = jobs.recv() catch {
             std.sync.ChannelClosed {} => break,
@@ -127,7 +127,7 @@ pub fn run_splicer(jobs: std.sync.Channel<SpliceJob>) needs { std.sys.Net, std.s
     }
 }
 
-priv fn splice_job(move job: SpliceJob) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn splice_job(move job: SpliceJob) needs { tls.Tls,  std.os.Libc,  std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let client_fd: std.os.Fd = std.os.from_raw(job.client_raw)
     let origin_fd: std.os.Fd = std.os.from_raw(job.origin_raw)
     std.sys.Net.set_nonblocking(client_fd, true) catch {
@@ -143,7 +143,7 @@ priv fn splice_job(move job: SpliceJob) needs { std.sys.Net, std.sys.Poll, std.s
     splice_duplex(move client, move origin)
 }
 
-priv fn splice_duplex(move client0: http.Duplex, move origin0: http.Duplex) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn splice_duplex(move client0: http.Duplex, move origin0: http.Duplex) needs { tls.Tls,  std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => {
             client0.close()
@@ -211,7 +211,7 @@ priv fn splice_duplex(move client0: http.Duplex, move origin0: http.Duplex) need
     origin.close()
 }
 
-priv fn pump_ready(move from: http.Duplex, move to: http.Duplex, hangup: bool) -> (http.Duplex, http.Duplex, bool, bool) needs { std.sys.Net } {
+priv fn pump_ready(move from: http.Duplex, move to: http.Duplex, hangup: bool) -> (http.Duplex, http.Duplex, bool, bool) needs { tls.Tls,  std.sys.Net } {
     let (f2, t2, ok) = pump(move from, move to)
     if !ok { return (move f2, move t2, false, false) }
     if hangup && f2.buffered_len() == 0 {
@@ -220,7 +220,7 @@ priv fn pump_ready(move from: http.Duplex, move to: http.Duplex, hangup: bool) -
     (move f2, move t2, true, true)
 }
 
-priv fn pump(move from: http.Duplex, move to: http.Duplex) -> (http.Duplex, http.Duplex, bool) needs { std.sys.Net } {
+priv fn pump(move from: http.Duplex, move to: http.Duplex) -> (http.Duplex, http.Duplex, bool) needs { tls.Tls,  std.sys.Net } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let (f1, flow) = from.read(mut buf, 16_384)
     match flow {
@@ -234,7 +234,7 @@ priv fn pump(move from: http.Duplex, move to: http.Duplex) -> (http.Duplex, http
     }
 }
 
-priv fn write_all_duplex(move from: http.Duplex, move to0: http.Duplex, data: [u8]) -> (http.Duplex, http.Duplex, bool) needs { std.sys.Net } {
+priv fn write_all_duplex(move from: http.Duplex, move to0: http.Duplex, data: [u8]) -> (http.Duplex, http.Duplex, bool) needs { tls.Tls,  std.sys.Net } {
     let to: http.Duplex = move to0
     let off: u64 = 0
     while off < data.len() {
@@ -256,7 +256,7 @@ priv fn write_all_duplex(move from: http.Duplex, move to0: http.Duplex, data: [u
     finish_write(move from, move to, true)
 }
 
-priv fn finish_write(move from: http.Duplex, move to: http.Duplex, ok: bool) -> (http.Duplex, http.Duplex, bool) needs { std.sys.Net } {
+priv fn finish_write(move from: http.Duplex, move to: http.Duplex, ok: bool) -> (http.Duplex, http.Duplex, bool) needs { tls.Tls,  std.sys.Net } {
     let (t1, _flushed) = to.flush()
     (move from, move t1, ok)
 }

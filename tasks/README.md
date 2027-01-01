@@ -44,7 +44,7 @@ Do these in order unless a task says it can run in parallel.
 ## Source of truth
 
 - Rust proxy: `/Users/dotnetnat/projects/pertisk-tech/pertisk-proxy`
-- Blood toolchain: `blood 0.0.26`
+- Blood toolchain: `blood 0.0.29`
 - Keep the Rust binary in production until [T20-cutover.md](T20-cutover.md) passes.
 
 ## Conventions

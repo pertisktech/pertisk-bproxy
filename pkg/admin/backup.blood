@@ -65,7 +65,7 @@ priv struct ExportS3Ok {
 }
 
 /// Route `/api/backup*` for the React Backup page.
-priv fn handle_backup(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+priv fn handle_backup(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State, req: http.Request, path: str, method: http.Method) -> http.Response needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     if path == "/api/backup/export" && method == http.Method.Get {
         return handle_backup_export(routes, state)
     }
@@ -352,7 +352,7 @@ priv fn handle_s3_put(state: State, req: http.Request) -> http.Response needs { 
     json_ok(200, s3_body(row))
 }
 
-priv fn handle_s3_test(state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+priv fn handle_s3_test(state: State) -> http.Response needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
     let row: bp.store.S3Row = store.get_s3_settings() catch {
         bp.store.Error { message } => {
@@ -367,7 +367,7 @@ priv fn handle_s3_test(state: State) -> http.Response needs { std.sys.Clock, std
     json_ok(200, OkBody { ok: true })
 }
 
-priv fn handle_backup_export_s3(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+priv fn handle_backup_export_s3(routes: Shared<Mutex<bp.proxy.LiveState>>, state: State) -> http.Response needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
     let store: bp.store.Store = open_store(state.db_path) ?? return json_error(500, "database open failed")
     let row: bp.store.S3Row = store.get_s3_settings() catch {
         bp.store.Error { message } => {

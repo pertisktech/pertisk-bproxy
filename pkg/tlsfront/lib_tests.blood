@@ -28,7 +28,7 @@ test "SNI prefers exact names then the longest wildcard" {
 }
 
 test "loads a matching PEM pair" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let cert: str = testdata("app.example.com.crt")
         let key: str = testdata("app.example.com.key")
         let identity: tls.ServerIdentity = load_identity(cert, key, ["app.example.com"])?
@@ -37,7 +37,7 @@ test "loads a matching PEM pair" {
 }
 
 test "loads a P-256 PKCS8 PEM pair" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let cert: str = testdata("p256.example.com.crt")
         let key: str = testdata("p256.example.com.key")
         let identity: tls.ServerIdentity = load_identity(cert, key, ["app.example.com"])?
@@ -46,7 +46,7 @@ test "loads a P-256 PKCS8 PEM pair" {
 }
 
 test "rejects a mismatched cert and key" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let cert: str = testdata("app.example.com.crt")
         let key: str = testdata("mismatch.example.com.key")
         let failed: bool = match (try load_identity(cert, key, ["app.example.com"])) {
@@ -61,7 +61,7 @@ test "rejects a mismatched cert and key" {
 }
 
 test "rejects an encrypted private key" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let cert: str = testdata("app.example.com.crt")
         let key: str = testdata("app.encrypted.key")
         let failed: bool = match (try load_identity(cert, key, ["app.example.com"])) {
@@ -76,7 +76,7 @@ test "rejects an encrypted private key" {
 }
 
 test "leaf SAN names are read from a PEM cert" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let pem: str = std.sys.Fs.read_text(testdata("wild.example.com.crt"))?
         let names: Vec<str> = leaf_dns_names(pem)
         assert names.contains("*.example.com") || names.contains("example.com")
@@ -84,7 +84,7 @@ test "leaf SAN names are read from a PEM cert" {
 }
 
 test "loads two host identities into a TLS server" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let entries: Vec<bp.config.TlsEntry> = [
             bp.config.TlsEntry {
                 hosts: ["app.example.com"],
@@ -99,13 +99,13 @@ test "loads two host identities into a TLS server" {
                 key: .Some(testdata("other.example.com.key")),
             },
         ]
-        let server: tls.TlsServer = load_server(entries, .None, .None)?
-        tls.TlsServer.close(move server)
+        let server: tls.Server = load_server(entries, .None, .None)?
+        tls.Tls.close_server(move server)
     }
 }
 
 test "loads a database PEM bundle into the TLS server" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let extras: Vec<PemBundle> = [
             PemBundle {
                 hosts: ["app.example.com"],
@@ -113,7 +113,7 @@ test "loads a database PEM bundle into the TLS server" {
                 key_pem: std.sys.Fs.read_text(testdata("app.example.com.key"))?,
             },
         ]
-        let server: tls.TlsServer = load_server_with([], .None, .None, extras)?
-        tls.TlsServer.close(move server)
+        let server: tls.Server = load_server_with([], .None, .None, extras)?
+        tls.Tls.close_server(move server)
     }
 }

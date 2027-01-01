@@ -6,11 +6,11 @@
 
 ## Goal
 
-Turn this empty repo into a Blood workspace that builds, tests, and pins toolchain `0.0.26`.
+Turn this empty repo into a Blood workspace that builds, tests, and pins toolchain `0.0.29`.
 
 ## Work
 
-- [x] Add `workspace.blood` with `toolchain: "0.0.26"` and members `apps/*`, `pkg/*`.
+- [x] Add `workspace.blood` with `toolchain: "0.0.29"` and members `apps/*`, `pkg/*`.
 - [x] Create `apps/proxy` with a hello `main` that prints the binary name.
 - [x] Create empty library packages listed in [02-architecture.md](02-architecture.md) (`config`, `router`, `proxy`, …) with `package.blood` and a passing smoke test.
 - [x] Add `.gitignore` for Blood store dirs, `target/`, admin `node_modules`.
@@ -21,7 +21,7 @@ Turn this empty repo into a Blood workspace that builds, tests, and pins toolcha
 ## Acceptance
 
 - `blood run apps/proxy` (or the member entry) exits 0.
-- Workspace loads on Blood `0.0.26` with no extra global installs beyond the toolchain.
+- Workspace loads on Blood `0.0.29` with no extra global installs beyond the toolchain.
 
 ## Notes
 

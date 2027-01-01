@@ -63,7 +63,7 @@ pub fn plan_h3(
     body: Vec<u8>,
     client: str,
     peer: str,
-) -> H3Plan needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> H3Plan needs { tls.Tls,  http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
     begin_obs_h3(routes, request_id, method, host, path, client, body.len())
     match dispatch_h3_inner(routes, default_deny, request_id, method, host, path, query, bag, body, client, peer) {
@@ -147,6 +147,16 @@ pub fn plan_h3_ready(
     }
 }
 
+/// Response headers copied onto a streamed HTTP/3 origin hop.
+pub fn h3_hop_stream_headers(routes: Shared<Mutex<LiveState>>, request_id: u64, hit: bp.router.Hit) -> Vec<bp.config.HeaderPair> {
+    let extra: Vec<bp.config.HeaderPair> = stream_extra_headers(hit)
+    let marked: http.Response = with_alt_svc(routes, request_id, http.Response.empty(200))
+    if marked.header("Alt-Svc") is .Some(alt) {
+        extra.push(bp.config.HeaderPair { name: "Alt-Svc", value: alt })
+    }
+    extra
+}
+
 /// Finish an HTTP/3 origin hop after a streamed request body.
 pub fn finish_h3_fetch(routes: Shared<Mutex<LiveState>>, hop: FrontFetch, method: http.Method, move reply: http.Response) -> http.Response needs { std.sys.Clock, std.sys.Stdio } {
     let edged: http.Response = apply_buffered_edge(routes, hop.request_id, clone_front_hit(hop.hit), move reply)
@@ -220,7 +230,7 @@ pub fn dispatch_h3(
     body: Vec<u8>,
     client: str,
     peer: str,
-) -> http.Response needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> http.Response needs { tls.Tls,  http.Client, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     match plan_h3(routes, default_deny, method, host, path, query, bag, body, client, peer) {
         .Reply { response } => move response,
         .Stream { job } => {
@@ -242,7 +252,7 @@ priv fn dispatch_h3_inner(
     body: Vec<u8>,
     client: str,
     peer: str,
-) -> H3Plan needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> H3Plan needs { tls.Tls,  http.Client, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if looks_unmatched(path) {
         let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
         if table.match_hit(host, path) is .Some(matched) {

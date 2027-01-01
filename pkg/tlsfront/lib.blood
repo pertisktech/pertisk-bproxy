@@ -80,12 +80,12 @@ pub fn has_file_certs(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, 
 
 /// Load PEM identities into a TLS 1.3 server. Unknown SNI fails when any host-mapped
 /// identity exists; a lone env/default cert is served for every SNI, matching Rust.
-pub fn load_server(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>) -> tls.TlsServer needs { std.sys.Fs, std.sys.Stdio } fails { LoadError } {
+pub fn load_server(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>) -> tls.Server needs { tls.Tls, std.sys.Fs, std.sys.Stdio } fails { LoadError } {
     load_server_with(entries, cert_path, key_path, [])?
 }
 
 /// Load file identities plus PEM bundles from the certificates table.
-pub fn load_server_with(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, extras: Vec<PemBundle>) -> tls.TlsServer needs { std.sys.Fs, std.sys.Stdio } fails { LoadError } {
+pub fn load_server_with(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, extras: Vec<PemBundle>) -> tls.Server needs { tls.Tls, std.sys.Fs, std.sys.Stdio } fails { LoadError } {
     let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
     let store: NameStore = NameStore {}
     let mapped: u64 = 0
@@ -176,7 +176,7 @@ pub fn load_server_with(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>
 }
 
 /// Bind HTTPS with a dummy default identity plus SNI certificates from Secrets.
-pub fn load_ingress_server(dummy: PemBundle, extras: Vec<PemBundle>) -> tls.TlsServer fails { LoadError } {
+pub fn load_ingress_server(dummy: PemBundle, extras: Vec<PemBundle>) -> tls.Server needs { tls.Tls } fails { LoadError } {
     if dummy.cert_pem.trim().is_empty() || dummy.key_pem.trim().is_empty() {
         fail LoadError { message: "ingress dummy certificate is empty" }
     }
@@ -202,7 +202,7 @@ pub fn load_ingress_server(dummy: PemBundle, extras: Vec<PemBundle>) -> tls.TlsS
     finish_server(move identities, .Some(0))?
 }
 
-priv fn finish_server(move identities: Vec<tls.ServerIdentity>, fallback: Option<u64>) -> tls.TlsServer fails { LoadError } {
+priv fn finish_server(move identities: Vec<tls.ServerIdentity>, fallback: Option<u64>) -> tls.Server needs { tls.Tls } fails { LoadError } {
     if identities.len() == 0 {
         wipe_identities(move identities)
         fail LoadError { message: "no TLS certificates loaded" }
@@ -212,8 +212,13 @@ priv fn finish_server(move identities: Vec<tls.ServerIdentity>, fallback: Option
         fallback,
         alpn: ["h2", "http/1.1"],
     }
-    tls.TlsServer.from_config(move cfg) catch {
-        err => fail LoadError { message: config_error_text(err) },
+    tls.Tls.open_server(move cfg) catch {
+        tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.EncryptedKey | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.KeyMismatch | tls.ServerConfigError.BadChain { .. } | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => {
+            fail LoadError { message: "invalid TLS server config" }
+        },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
+            fail LoadError { message: "TLS backend refused the server config" }
+        },
     }
 }
 

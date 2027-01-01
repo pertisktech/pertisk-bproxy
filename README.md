@@ -6,7 +6,7 @@ HTTP/1.1 and HTTP/2 reverse proxy with routes hot reload, `AUTO_HTTPS` redirect,
 
 Current production proxy remains the Rust project at `/Users/dotnetnat/projects/pertisk-tech/pertisk-proxy`.
 
-Blood TLS and cryptography in toolchain 0.0.26 are pre-alpha and unaudited. Use this tree for lab and staging until a later security review.
+Blood TLS and cryptography in toolchain 0.0.29 are pre-alpha and unaudited. Use this tree for lab and staging until a later security review.
 
 ## Run
 

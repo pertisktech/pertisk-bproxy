@@ -22,7 +22,7 @@ pub fn run_admin_ws(
     state: State,
     move live: Shared<Mutex<LiveHub>>,
     move halt: Shared<Mutex<bool>>,
-) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { tls.Tls,  std.os.Libc,  std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
     scope {
         let kids: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
         let running: bool = true
@@ -102,7 +102,7 @@ priv fn serve_admin_ws(
     state: State,
     move live: Shared<Mutex<LiveHub>>,
     move halt: Shared<Mutex<bool>>,
-) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
+) -> u8 needs { tls.Tls,  std.os.Libc,  std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
     Shared.with_mutex(live) { mut hub => hub.ws += 1 }
     let leftover: Vec<u8> = if client_raw >= 0 {
         Shared.with_mutex(live) { mut hub => hub.ws_left.remove(client_raw.to_u64()) ?? [] }
@@ -140,7 +140,7 @@ priv fn pump_admin_ws(
     state: State,
     move live: Shared<Mutex<LiveHub>>,
     move halt: Shared<Mutex<bool>>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
+) needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => {
             duplex0.close()
@@ -214,7 +214,7 @@ priv fn drop_admin_ws(move live: Shared<Mutex<LiveHub>>) {
     Shared.release_mutex(move live)
 }
 
-priv fn read_ws_bytes(move duplex0: http.Duplex, move rx0: std.bytes.Bytes) -> (http.Duplex, std.bytes.Bytes, bool) needs { std.sys.Net } {
+priv fn read_ws_bytes(move duplex0: http.Duplex, move rx0: std.bytes.Bytes) -> (http.Duplex, std.bytes.Bytes, bool) needs { tls.Tls,  std.sys.Net } {
     let duplex: http.Duplex = move duplex0
     let rx: std.bytes.Bytes = move rx0
     loop {
@@ -242,7 +242,7 @@ priv fn handle_ws_frames(
     move frag0: Vec<u8>,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     state: State,
-) -> (http.Duplex, std.bytes.Bytes, WsLive, u8, Vec<u8>, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> (http.Duplex, std.bytes.Bytes, WsLive, u8, Vec<u8>, bool) needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let duplex: http.Duplex = move duplex0
     let rx: std.bytes.Bytes = move rx0
     let session: WsLive = move session0
@@ -308,7 +308,7 @@ priv fn apply_ws_text(
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     state: State,
     text: str,
-) -> (http.Duplex, WsLive, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> (http.Duplex, WsLive, bool) needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let duplex: http.Duplex = move duplex0
     let session: WsLive = move session0
     let root: std.json.Value = std.json.Value.parse(text) catch {
@@ -378,7 +378,7 @@ priv fn push_ws_due(
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     state: State,
     now_ms: u64,
-) -> (http.Duplex, WsLive, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> (http.Duplex, WsLive, bool) needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     push_ws_named(move duplex0, move session0, routes, state, now_ms, false)
 }
 
@@ -389,7 +389,7 @@ priv fn push_ws_named(
     state: State,
     now_ms: u64,
     force: bool,
-) -> (http.Duplex, WsLive, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> (http.Duplex, WsLive, bool) needs { tls.Tls,  std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let duplex: http.Duplex = move duplex0
     let session: WsLive = move session0
     let names: Vec<str> = clone_strs(session.channels)
@@ -419,16 +419,16 @@ priv fn ws_payload_changed(session: WsLive, channel: str, payload: str) -> bool 
     prev != payload
 }
 
-priv fn write_ws_text(move duplex: http.Duplex, text: str) -> (http.Duplex, bool) needs { std.sys.Net } {
+priv fn write_ws_text(move duplex: http.Duplex, text: str) -> (http.Duplex, bool) needs { tls.Tls,  std.sys.Net } {
     write_ws_frame(move duplex, http.WS_OPCODE_TEXT, std.bytes.of_str(text).view_of())
 }
 
-priv fn write_ws_frame(move duplex0: http.Duplex, opcode: u8, payload: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+priv fn write_ws_frame(move duplex0: http.Duplex, opcode: u8, payload: [u8]) -> (http.Duplex, bool) needs { tls.Tls,  std.sys.Net } {
     let frame: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, .None)
     write_ws_bytes(move duplex0, frame.view_of())
 }
 
-priv fn write_ws_bytes(move duplex0: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+priv fn write_ws_bytes(move duplex0: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { tls.Tls,  std.sys.Net } {
     let duplex: http.Duplex = move duplex0
     let off: u64 = 0
     while off < data.len() {
@@ -448,8 +448,12 @@ priv fn write_ws_bytes(move duplex0: http.Duplex, data: [u8]) -> (http.Duplex, b
 }
 
 /// Convert a management upgrade into a worker job.
-pub fn take_admin_ws(jobs: std.sync.Sink<AdminWsJob>, move detached: http.DetachedConn) -> Option<http.DetachedConn> needs { std.sys.Net } {
-    let (cfd, cbuf) = http.DetachedConn.into_fd(move detached)
+pub fn take_admin_ws(jobs: std.sync.Sink<AdminWsJob>, move detached: http.DetachedConn) -> Option<http.DetachedConn> needs { std.os.Libc,  std.sys.Net } {
+    let pair: (std.os.Fd, std.bytes.Bytes) = match http.DetachedConn.into_fd(move detached) {
+        .Ok(p) => move p,
+        .Err(left) => return .Some(move left),
+    }
+    let (cfd, cbuf) = move pair
     let job: AdminWsJob = AdminWsJob { client_raw: std.os.into_raw(move cfd), leftover: bytes_to_vec_admin(move cbuf) }
     match jobs.send(move job) {
         .Ok(()) => .None,

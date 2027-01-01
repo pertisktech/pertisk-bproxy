@@ -1,12 +1,12 @@
 # Management API and React admin
 
-Blood toolchain 0.0.26. `pkg/admin` serves the React admin HTTP API on `PERTISK_MANAGEMENT_ADDR` (default `[::]:9080`).
+Blood toolchain 0.0.29. `pkg/admin` serves the React admin HTTP API on `PERTISK_MANAGEMENT_ADDR` (default `[::]:9080`).
 
 ## Auth
 
 The current admin stores a Bearer token in `localStorage` (`pertisk_token`). Login is `POST /api/auth/login` with `{username,password}` and returns `{token,username,expires_in}`. Protected routes expect `Authorization: Bearer <token>`. `GET /api/live` and `GET /api/ws` also accept `?token=` because EventSource and browser WebSocket cannot set headers.
 
-Blood 0.0.26 has no bcrypt package. Verify and hash go through the system `htpasswd` (`-vb` / `-nbBC 12`). Fresh databases still seed `admin` / `admin` with the Rust `$2y$12$` hash.
+Blood 0.0.29 has no bcrypt package. Verify and hash go through the system `htpasswd` (`-vb` / `-nbBC 12`). Fresh databases still seed `admin` / `admin` with the Rust `$2y$12$` hash.
 
 Sessions live in SQLite. TTL is `PERTISK_SESSION_TTL_SECS` (default 86400).
 

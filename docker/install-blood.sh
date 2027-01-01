@@ -3,7 +3,7 @@
 # QEMU linux/amd64 on Apple Silicon can make GNU tar fail with ENOSYS; retry
 # listing and extract with python3 tarfile when that happens.
 set -eu
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.26}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.29}"
 export HOME="${HOME:-/root}"
 
 shim_dir="$(mktemp -d)"

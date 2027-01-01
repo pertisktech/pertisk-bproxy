@@ -69,7 +69,7 @@ pub fn fetch_origin_h1(
     https: bool,
     peer: str,
     timeout_ms: u64,
-) -> http.Response needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> http.Response needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     match open_origin_h1(method, host, path, query, bag, body, hit, https, peer, timeout_ms) {
         .Fail { status, body: msg } => http.Response.text(status, msg),
         .Ready { reply } => response_from_origin(method, move reply),
@@ -88,7 +88,7 @@ pub fn start_cleartext_pull(
     https: bool,
     peer: str,
     timeout_ms: u64,
-) -> (OriginOpen, PendingPull) needs { std.sys.Net, std.sys.Clock, std.sys.Dns } {
+) -> (OriginOpen, PendingPull) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Dns } {
     let empty: PendingPull = PendingPull {}
     let addr: std.sys.SocketAddr = resolve_origin(hit.backend) catch {
         OriginError { timeout: _ } => return (.Fail { status: 502, body: "bad gateway" }, empty),
@@ -139,7 +139,7 @@ pub fn start_cleartext_pull(
 }
 
 /// Read the next decoded origin body chunk for an HTTP pull.
-pub fn pull_origin_chunk(move pending0: PendingPull, mut out: std.bytes.Bytes) -> (PendingPull, http.PullStep) needs { std.sys.Net } {
+pub fn pull_origin_chunk(move pending0: PendingPull, mut out: std.bytes.Bytes) -> (PendingPull, http.PullStep) needs { std.os.Libc,  std.sys.Net } {
     let pending: PendingPull = move pending0
     if pending.done || pending.origin_raw < 0 {
         close_pull(mut pending)
@@ -197,7 +197,7 @@ pub fn pull_origin_chunk(move pending0: PendingPull, mut out: std.bytes.Bytes) -
 }
 
 /// Close a pull origin socket if it is still open.
-pub fn close_pull(mut pending: PendingPull) needs { std.sys.Net } {
+pub fn close_pull(mut pending: PendingPull) needs { std.os.Libc,  std.sys.Net } {
     if pending.origin_raw >= 0 {
         close_raw(pending.origin_raw)
         pending.origin_raw = -1
@@ -299,7 +299,7 @@ pub fn build_origin_head(
 }
 
 /// Connect to the origin and keep the socket for a streamed request body.
-pub fn start_origin_sock(hit: bp.router.Hit, timeout_ms: u64) -> OriginStart needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+pub fn start_origin_sock(hit: bp.router.Hit, timeout_ms: u64) -> OriginStart needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     let addr: std.sys.SocketAddr = resolve_origin(hit.backend) catch {
         OriginError { timeout: _ } => return .Fail { status: 502, body: "bad gateway" },
     }
@@ -326,15 +326,15 @@ pub fn start_origin_sock(hit: bp.router.Hit, timeout_ms: u64) -> OriginStart nee
 }
 
 /// Write request bytes to a connected origin hop.
-pub fn write_origin_sock(mut sock: http.Socket, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+pub fn write_origin_sock(mut sock: http.Socket, data: [u8], deadline: u64) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     sock.write_all(data, deadline) catch {
-        std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return false,
+        std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => return false,
     }
     true
 }
 
 /// Write one decoded body piece as an HTTP/1.1 chunk.
-pub fn write_origin_chunk(mut sock: http.Socket, data: [u8], deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+pub fn write_origin_chunk(mut sock: http.Socket, data: [u8], deadline: u64) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if data.len() == 0 { return true }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("${hex_len_origin(data.len())}\r\n")
@@ -344,12 +344,12 @@ pub fn write_origin_chunk(mut sock: http.Socket, data: [u8], deadline: u64) -> b
 }
 
 /// Finish a chunked origin request body.
-pub fn write_origin_chunk_end(mut sock: http.Socket, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+pub fn write_origin_chunk_end(mut sock: http.Socket, deadline: u64) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     write_origin_sock(mut sock, b"0\r\n\r\n", deadline)
 }
 
 /// Read the origin response after the request body has been written.
-pub fn finish_origin_sock(move sock0: http.Socket, method: http.Method, timeout_ms: u64) -> OriginOpen needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+pub fn finish_origin_sock(move sock0: http.Socket, method: http.Method, timeout_ms: u64) -> OriginOpen needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let sock: http.Socket = move sock0
     let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -415,7 +415,7 @@ priv fn open_origin_h1(
     https: bool,
     peer: str,
     timeout_ms: u64,
-) -> OriginOpen needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> OriginOpen needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     let addr: std.sys.SocketAddr = resolve_origin(hit.backend) catch {
         OriginError { timeout: _ } => return .Fail { status: 502, body: "bad gateway" },
     }
@@ -436,7 +436,7 @@ priv fn open_origin_h1(
     exchange_origin_sock(move sock, wire, method, timeout_ms)
 }
 
-priv fn open_tls_origin(move fd: std.os.Fd, sni: str, wire: Vec<u8>, method: http.Method, timeout_ms: u64) -> OriginOpen needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn open_tls_origin(move fd: std.os.Fd, sni: str, wire: Vec<u8>, method: http.Method, timeout_ms: u64) -> OriginOpen needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let sock: http.Socket = tls_origin_socket(move fd, sni, timeout_ms) catch {
         OriginError { timeout } => {
             if timeout { return .Fail { status: 504, body: "gateway timeout" } }
@@ -446,7 +446,7 @@ priv fn open_tls_origin(move fd: std.os.Fd, sni: str, wire: Vec<u8>, method: htt
     exchange_origin_sock(move sock, wire, method, timeout_ms)
 }
 
-priv fn exchange_origin_sock(move sock0: http.Socket, wire: Vec<u8>, method: http.Method, timeout_ms: u64) -> OriginOpen needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn exchange_origin_sock(move sock0: http.Socket, wire: Vec<u8>, method: http.Method, timeout_ms: u64) -> OriginOpen needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let sock: http.Socket = move sock0
     let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
     sock.write_all(wire.view_of(), deadline) catch {
@@ -455,7 +455,7 @@ priv fn exchange_origin_sock(move sock0: http.Socket, wire: Vec<u8>, method: htt
             if kind == std.sys.IoKind.TimedOut { return .Fail { status: 504, body: "gateway timeout" } }
             return .Fail { status: 502, body: "bad gateway" }
         },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             sock.close()
             return .Fail { status: 502, body: "bad gateway" }
         },
@@ -509,9 +509,9 @@ priv fn response_from_origin(method: http.Method, move reply: OriginReply) -> ht
     res
 }
 
-priv fn tls_origin_socket(move fd: std.os.Fd, host: str, timeout_ms: u64) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { OriginError } {
+priv fn tls_origin_socket(move fd: std.os.Fd, host: str, timeout_ms: u64) -> http.Socket needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { OriginError } {
     let roots: tls.TrustStore = tls.TrustStore.system() catch {
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             std.sys.Net.close_quiet(move fd)
             fail OriginError {}
         },
@@ -536,11 +536,13 @@ priv fn tls_origin_socket(move fd: std.os.Fd, host: str, timeout_ms: u64) -> htt
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let now_ms: u64 = std.sys.Clock.now() / 1_000_000
     let cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"], sig_schemes: [] }
-    let hs: tls.io.Handshake = tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, timeout_ms)
+    let hs: tls.io.Handshake = tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, timeout_ms) catch {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail OriginError {},
+    }
     let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
     http.Socket.handshake(move hs, deadline) catch {
         std.sys.IoError { kind, .. } => fail OriginError { timeout: kind == std.sys.IoKind.TimedOut },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail OriginError {},
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail OriginError {},
     }
 }
 
@@ -648,25 +650,25 @@ priv fn read_until_head_raw(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u
     true
 }
 
-priv fn read_until_head_sock(mut sock: http.Socket, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn read_until_head_sock(mut sock: http.Socket, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     while find_head_end_origin(buf.view_of()) is .None {
         if buf.len() > ORIGIN_HEAD_LIMIT { return false }
         if std.sys.Clock.now() >= deadline { return false }
         let n: u64 = sock.read(mut buf, 4_096, deadline) catch {
-            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => 0,
+            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => 0,
         }
         if n == 0 { return find_head_end_origin(buf.view_of()) is .Some(_) }
     }
     true
 }
 
-priv fn read_origin_body_sock(mut sock: http.Socket, mut buf: std.bytes.Bytes, head: OriginHead, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn read_origin_body_sock(mut sock: http.Socket, mut buf: std.bytes.Bytes, head: OriginHead, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if head.chunked {
         while scan_chunked_body(buf.view_of(), head.head_end + 4) is .Need {
             if buf.len() > ORIGIN_BODY_LIMIT { break }
             if std.sys.Clock.now() >= deadline { break }
             let n: u64 = sock.read(mut buf, 16_384, deadline) catch {
-                std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => 0,
+                std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => 0,
             }
             if n == 0 { break }
         }
@@ -678,7 +680,7 @@ priv fn read_origin_body_sock(mut sock: http.Socket, mut buf: std.bytes.Bytes, h
             if buf.len() > ORIGIN_BODY_LIMIT { break }
             if std.sys.Clock.now() >= deadline { break }
             let n: u64 = sock.read(mut buf, 16_384, deadline) catch {
-                std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => 0,
+                std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => 0,
             }
             if n == 0 { break }
         }
@@ -687,7 +689,7 @@ priv fn read_origin_body_sock(mut sock: http.Socket, mut buf: std.bytes.Bytes, h
     while buf.len() < ORIGIN_BODY_LIMIT {
         if std.sys.Clock.now() >= deadline { break }
         let n: u64 = sock.read(mut buf, 16_384, deadline) catch {
-            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => 0,
+            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => 0,
         }
         if n == 0 { break }
     }
@@ -751,7 +753,7 @@ priv fn send_all_raw(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
     (try std.sys.Net.send(fd, data)) is .Ok(())
 }
 
-priv fn read_origin_raw(raw: i32) -> (Vec<u8>, bool, bool) needs { std.sys.Net } {
+priv fn read_origin_raw(raw: i32) -> (Vec<u8>, bool, bool) needs { std.os.Libc,  std.sys.Net } {
     if raw < 0 { return ([], true, false) }
     let fd: std.os.Fd = std.os.from_raw(raw)
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()

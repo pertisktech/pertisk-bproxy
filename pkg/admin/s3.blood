@@ -7,7 +7,7 @@ priv struct S3Error {
 }
 
 /// SigV4 PUT of one object.
-priv fn s3_put(settings: bp.store.S3Row, key: str, body: str, content_type: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
+priv fn s3_put(settings: bp.store.S3Row, key: str, body: str, content_type: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
     let reply: WireReply = s3_call(settings, "PUT", key, "", body, content_type)?
     if reply.status < 200 || reply.status >= 300 {
         fail S3Error { message: "S3 PutObject failed: HTTP ${reply.status} ${reply.body}" }
@@ -15,7 +15,7 @@ priv fn s3_put(settings: bp.store.S3Row, key: str, body: str, content_type: str)
 }
 
 /// List up to one object to prove credentials and bucket access.
-priv fn s3_test(settings: bp.store.S3Row) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
+priv fn s3_test(settings: bp.store.S3Row) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
     let prefix: str = normalize_s3_prefix(settings.prefix)
     let mut_query: str = "list-type=2&max-keys=1"
     if !prefix.is_empty() {
@@ -39,7 +39,7 @@ priv fn normalize_s3_prefix(prefix: str) -> str {
     if stripped.ends_with("/") { stripped } else { "$stripped/" }
 }
 
-priv fn s3_call(settings: bp.store.S3Row, method: str, key: str, query: str, body: str, content_type: str) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
+priv fn s3_call(settings: bp.store.S3Row, method: str, key: str, query: str, body: str, content_type: str) -> WireReply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { S3Error } {
     if settings.access_key_id.trim().is_empty() { fail S3Error { message: "S3 access key id is not configured" } }
     if settings.secret_access_key.trim().is_empty() { fail S3Error { message: "S3 secret access key is not configured" } }
     if settings.bucket.trim().is_empty() { fail S3Error { message: "S3 bucket is not configured" } }

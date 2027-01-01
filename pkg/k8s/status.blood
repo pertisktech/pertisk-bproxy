@@ -1,7 +1,7 @@
 namespace bp.k8s
 
 /// Patch Ingress loadBalancer status for objects this controller owns.
-pub fn patch_ingress_status(cluster: Cluster, settings: Settings, list_json: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+pub fn patch_ingress_status(cluster: Cluster, settings: Settings, list_json: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     if settings.status_address.trim().is_empty() { return }
     let root: std.json.Value = std.json.Value.parse(list_json) catch {
         std.json.Bad { .. } => return,
@@ -17,7 +17,7 @@ pub fn patch_ingress_status(cluster: Cluster, settings: Settings, list_json: str
     }
 }
 
-priv fn patch_one(cluster: Cluster, item: view std.json.Value, address: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+priv fn patch_one(cluster: Cluster, item: view std.json.Value, address: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let ns: str = meta_ns(item)
     let name: str = meta_name(item)
     let field: str = if address.contains(".") && !address.contains(":") { "ip" } else { "hostname" }
@@ -34,7 +34,7 @@ priv fn patch_one(cluster: Cluster, item: view std.json.Value, address: str) nee
 }
 
 /// Mark matching GatewayClasses Accepted.
-pub fn patch_gateway_classes(cluster: Cluster, settings: Settings) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+pub fn patch_gateway_classes(cluster: Cluster, settings: Settings) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     if !settings.gateway_api { return }
     let json: str = get_list(cluster, "/apis/gateway.networking.k8s.io/v1/gatewayclasses") catch {
         Error { .. } => return,

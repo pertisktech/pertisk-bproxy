@@ -1,7 +1,7 @@
 namespace bp.k8s
 
 /// JSON body for a management `/api/kubernetes/*` request. Empty string means not handled.
-pub fn admin_handle(method: str, path: str, query: str, body: str) -> Option<(u16, str)> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+pub fn admin_handle(method: str, path: str, query: str, body: str) -> Option<(u16, str)> needs { tls.Tls,  std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     if !path.starts_with("/api/kubernetes/") { return .None }
     let cluster: Cluster = load_cluster_admin() catch {
         Error { .. } => {
@@ -12,7 +12,7 @@ pub fn admin_handle(method: str, path: str, query: str, body: str) -> Option<(u1
     .Some(dispatch_admin(cluster, method, path, query, body))
 }
 
-priv fn dispatch_admin(cluster: Cluster, method: str, path: str, query: str, body: str) -> (u16, str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn dispatch_admin(cluster: Cluster, method: str, path: str, query: str, body: str) -> (u16, str) needs { tls.Tls,  std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let ns: Option<str> = query_ns(query)
     if method == "GET" && path == "/api/kubernetes/namespaces" { return list_namespaces(cluster) }
     if method == "GET" && path == "/api/kubernetes/pods" { return list_pods(cluster, ns) }
@@ -33,31 +33,31 @@ priv fn dispatch_admin(cluster: Cluster, method: str, path: str, query: str, bod
     (404, "{\"error\":\"API route not found\"}")
 }
 
-priv fn list_namespaces(cluster: Cluster) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_namespaces(cluster: Cluster) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, "/api/v1/namespaces", ns_row)
 }
 
-priv fn list_pods(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_pods(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, core_path("pods", ns), pod_row)
 }
 
-priv fn list_deployments(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_deployments(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, apps_path("deployments", ns), deploy_row)
 }
 
-priv fn list_services(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_services(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, core_path("services", ns), service_row)
 }
 
-priv fn list_configmaps(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_configmaps(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, core_path("configmaps", ns), configmap_row)
 }
 
-priv fn list_secrets(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_secrets(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, core_path("secrets", ns), secret_row)
 }
 
-priv fn list_tls_secrets(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_tls_secrets(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let json: str = get_list(cluster, core_path("secrets", ns)) catch {
         Error { message, status: _ } => return (500, "{\"error\":${std.json.encode(message)}}"),
     }
@@ -86,23 +86,23 @@ priv fn list_tls_secrets(cluster: Cluster, ns: Option<str>) -> (u16, str) needs 
     (200, out)
 }
 
-priv fn list_ingresses(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_ingresses(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, list_path("/apis/networking.k8s.io/v1/ingresses", ns), ingress_row)
 }
 
-priv fn list_gateways(cluster: Cluster) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_gateways(cluster: Cluster) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, "/apis/gateway.networking.k8s.io/v1/gateways", gateway_row)
 }
 
-priv fn list_nodes(cluster: Cluster) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_nodes(cluster: Cluster) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, "/api/v1/nodes", node_row)
 }
 
-priv fn list_events(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn list_events(cluster: Cluster, ns: Option<str>) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     map_list(cluster, core_path("events", ns), event_row)
 }
 
-priv fn map_list(cluster: Cluster, path: str, row: (view std.json.Value) -> str) -> (u16, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn map_list(cluster: Cluster, path: str, row: (view std.json.Value) -> str) -> (u16, str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let json: str = get_list(cluster, path) catch {
         Error { message, status: _ } => return (500, "{\"error\":${std.json.encode(message)}}"),
     }
@@ -190,7 +190,7 @@ priv fn ingress_hosts(item: view std.json.Value) -> str {
     out
 }
 
-priv fn create_ingress(cluster: Cluster, body: str) -> (u16, str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn create_ingress(cluster: Cluster, body: str) -> (u16, str) needs { tls.Tls,  std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let root: std.json.Value = std.json.Value.parse(body) catch {
         std.json.Bad { .. } => return (400, "{\"error\":\"invalid ingress body\"}"),
     }
@@ -211,7 +211,7 @@ priv fn create_ingress(cluster: Cluster, body: str) -> (u16, str) needs { std.sy
     (200, "{\"namespace\":${std.json.encode(ns)},\"name\":${std.json.encode(name)}}")
 }
 
-priv fn ingress_item(cluster: Cluster, method: str, path: str, body: str) -> (u16, str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn ingress_item(cluster: Cluster, method: str, path: str, body: str) -> (u16, str) needs { tls.Tls,  std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let rest: str = path[26..path.len()].clone()
     let .Some(slash) = (try rest.find("/")).ok() else { return (404, "{\"error\":\"ingress path\"}") }
     let ns: str = rest[0..slash].clone()

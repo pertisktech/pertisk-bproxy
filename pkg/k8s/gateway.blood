@@ -1,7 +1,7 @@
 namespace bp.k8s
 
 /// Append Gateway API HTTPRoute sites onto an existing ingress snapshot JSON.
-pub fn append_gateway_routes(cluster: Cluster, settings: Settings, mut snap: Snapshot) -> (u64, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+pub fn append_gateway_routes(cluster: Cluster, settings: Settings, mut snap: Snapshot) -> (u64, u64) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     if !settings.gateway_api { return (0, 0) }
     let gw_path: str = list_path("/apis/gateway.networking.k8s.io/v1/gateways", settings.watch_namespace)
     let gw_json: str = get_list(cluster, gw_path) catch {

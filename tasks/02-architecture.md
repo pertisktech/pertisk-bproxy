@@ -28,7 +28,7 @@ pertisk-b-proxy/
   docs/
 ```
 
-Pin `toolchain: "0.0.26"` in `workspace.blood`.
+Pin `toolchain: "0.0.29"` in `workspace.blood`.
 
 ## Process model (proxy mode)
 

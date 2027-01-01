@@ -27,7 +27,7 @@ Open the existing admin SQLite file and read/write the same tables.
 
 ## Password hashing
 
-Keep bcrypt. Blood 0.0.26 has no bcrypt package, so T08 stores and seeds bcrypt hashes (`$2y$12$` for a new `admin` user) and leaves password verify to T09.
+Keep bcrypt. Blood 0.0.29 has no bcrypt package, so T08 stores and seeds bcrypt hashes (`$2y$12$` for a new `admin` user) and leaves password verify to T09.
 
 ## Notes
 

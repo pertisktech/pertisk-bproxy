@@ -62,7 +62,7 @@ priv fn split_wire_host(hostport: str, path: str, https: bool) -> WireUrl fails 
     WireUrl { https, host: hostport.clone(), port: default_port, path: path.clone() }
 }
 
-priv fn wire_request(method: str, url: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { WireError } {
+priv fn wire_request(method: str, url: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> WireReply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { WireError } {
     let parsed: WireUrl = parse_wire_url(url)?
     let sock: http.Socket = dial_wire(parsed, timeout_ms)?
     let reply: WireReply = exchange_wire(mut sock, parsed, method, headers, body, timeout_ms) catch {
@@ -75,7 +75,7 @@ priv fn wire_request(method: str, url: str, headers: Vec<(str, str)>, body: str,
     reply
 }
 
-priv fn dial_wire(url: WireUrl, timeout_ms: u64) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { WireError } {
+priv fn dial_wire(url: WireUrl, timeout_ms: u64) -> http.Socket needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { WireError } {
     let addr: std.sys.SocketAddr = resolve_wire(url.host, url.port)?
     let timeout: std.os.Timespec = std.os.Timespec {
         sec: (timeout_ms / 1_000).to_i64(),
@@ -92,9 +92,9 @@ priv fn dial_wire(url: WireUrl, timeout_ms: u64) -> http.Socket needs { std.sys.
     tls_socket(move fd, url.host, timeout_ms)?
 }
 
-priv fn tls_socket(move fd: std.os.Fd, host: str, timeout_ms: u64) -> http.Socket needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { WireError } {
+priv fn tls_socket(move fd: std.os.Fd, host: str, timeout_ms: u64) -> http.Socket needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { WireError } {
     let roots: tls.TrustStore = tls.TrustStore.system() catch {
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             std.sys.Net.close_quiet(move fd)
             fail WireError { message: "system TLS roots unavailable" }
         },
@@ -119,11 +119,15 @@ priv fn tls_socket(move fd: std.os.Fd, host: str, timeout_ms: u64) -> http.Socke
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let now_ms: u64 = std.sys.Clock.now() / 1_000_000
     let cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"], sig_schemes: [] }
-    let hs: tls.io.Handshake = tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, timeout_ms)
+    let hs: tls.io.Handshake = tls.io.Handshake.client(move cfg, move fd, seed, now, now_ms, timeout_ms) catch {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
+            fail WireError { message: "TLS handshake failed" }
+        },
+    }
     let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
     http.Socket.handshake(move hs, deadline) catch {
         std.sys.IoError { kind, path: _ } => fail WireError { message: "TLS handshake: $kind" },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             fail WireError { message: "TLS handshake failed" }
         },
     }
@@ -145,7 +149,7 @@ priv fn resolve_wire(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys
     }
 }
 
-priv fn exchange_wire(mut sock: http.Socket, url: WireUrl, method: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+priv fn exchange_wire(mut sock: http.Socket, url: WireUrl, method: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> WireReply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
     let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000
     let host_hdr: str = wire_host_header(url)
     let mut_head: str = "$method ${url.path} HTTP/1.1\r\nHost: $host_hdr\r\nConnection: close\r\n"
@@ -159,7 +163,7 @@ priv fn exchange_wire(mut sock: http.Socket, url: WireUrl, method: str, headers:
     mut_head.push(body)
     http.Socket.write_all(mut sock, std.bytes.of_str(mut_head), deadline) catch {
         std.sys.IoError { kind, path: _ } => fail WireError { message: "write failed: $kind" },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail WireError { message: "TLS write failed" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail WireError { message: "TLS write failed" },
     }
     let status_line: str = wire_read_line(mut sock, deadline)?
     let status: u16 = wire_parse_status(status_line)?
@@ -181,10 +185,10 @@ priv fn wire_host_header(url: WireUrl) -> str {
     "${url.host}:${url.port}"
 }
 
-priv fn wire_read_line(mut sock: http.Socket, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+priv fn wire_read_line(mut sock: http.Socket, deadline: u64) -> str needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
     let line: Option<str> = http.Socket.read_line_str(mut sock, 16_384, deadline) catch {
         std.sys.IoError { kind, path: _ } => fail WireError { message: "read failed: $kind" },
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail WireError { message: "TLS read failed" },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail WireError { message: "TLS read failed" },
         std.io.TooLong { .. } => fail WireError { message: "header line too long" },
         std.Malformed { .. } => fail WireError { message: "header is not UTF-8" },
     }
@@ -198,7 +202,7 @@ priv fn wire_parse_status(line: str) -> u16 fails { WireError } {
     std.num.parse_u16(code) ?? fail WireError { message: "bad status code" }
 }
 
-priv fn wire_read_headers(mut sock: http.Socket, deadline: u64) -> Map<str, str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+priv fn wire_read_headers(mut sock: http.Socket, deadline: u64) -> Map<str, str> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
     let headers: Map<str, str> = Map.new()
     loop {
         let line: str = wire_read_line(mut sock, deadline)?
@@ -213,7 +217,7 @@ priv fn wire_read_headers(mut sock: http.Socket, deadline: u64) -> Map<str, str>
     headers
 }
 
-priv fn wire_read_body(mut sock: http.Socket, headers: Map<str, str>, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+priv fn wire_read_body(mut sock: http.Socket, headers: Map<str, str>, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
     if headers.get_cloned("transfer-encoding") is .Some(enc) {
         if std.text.ascii_lower_str(enc).contains("chunked") {
             return wire_read_chunked(mut sock, deadline)?
@@ -226,7 +230,7 @@ priv fn wire_read_body(mut sock: http.Socket, headers: Map<str, str>, deadline: 
     wire_read_until_close(mut sock, deadline)?
 }
 
-priv fn wire_read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+priv fn wire_read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
     if n > WIRE_BODY_LIMIT { fail WireError { message: "response body too large" } }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     while out.len() < n {
@@ -234,7 +238,7 @@ priv fn wire_read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8>
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
         let got: u64 = http.Socket.read(mut sock, mut chunk, want, deadline) catch {
             std.sys.IoError { kind, path: _ } => fail WireError { message: "body read failed: $kind" },
-            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail WireError { message: "TLS body read failed" },
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail WireError { message: "TLS body read failed" },
         }
         if got == 0 { fail WireError { message: "response body truncated" } }
         out.push_bytes(chunk.view_of())
@@ -242,7 +246,7 @@ priv fn wire_read_exact(mut sock: http.Socket, n: u64, deadline: u64) -> Vec<u8>
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn wire_read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+priv fn wire_read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -251,7 +255,7 @@ priv fn wire_read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> n
                 if out.len() > 0 { break }
                 fail WireError { message: "body read failed" }
             },
-            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
                 if out.len() > 0 { break }
                 fail WireError { message: "TLS body read failed" }
             },
@@ -263,7 +267,7 @@ priv fn wire_read_until_close(mut sock: http.Socket, deadline: u64) -> Vec<u8> n
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn wire_read_chunked(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
+priv fn wire_read_chunked(mut sock: http.Socket, deadline: u64) -> Vec<u8> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WireError } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let line: str = wire_read_line(mut sock, deadline)?

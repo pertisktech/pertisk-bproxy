@@ -1,6 +1,6 @@
 # Cutover runbook
 
-Blood toolchain 0.0.26. Blood TLS, QUIC, and crypto are pre-alpha and unaudited. Lab host `10.1.1.78` (`pertisk-blood`) already runs `pertisk-bproxy`. Production cutover of a Rust host stays blocked until Blood TLS risk is accepted in writing for that environment.
+Blood toolchain 0.0.29. Blood TLS, QUIC, and crypto are pre-alpha and unaudited. Lab host `10.1.1.78` (`pertisk-blood`) already runs `pertisk-bproxy`. Production cutover of a Rust host stays blocked until Blood TLS risk is accepted in writing for that environment.
 
 ## Service names
 

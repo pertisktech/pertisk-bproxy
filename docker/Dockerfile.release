@@ -5,7 +5,7 @@
 # Proxy links ngtcp2/OpenSSL. Ingress needs only libc/libm.
 
 ARG UBUNTU_IMAGE=ubuntu:26.04
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.29
 ARG BLOOD_OPT=3
 ARG BLOOD_CPU=
 ARG NGTCP2_VERSION=1.27.1

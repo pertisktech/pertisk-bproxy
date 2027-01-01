@@ -38,7 +38,7 @@ pub fn start_h3_stream(
     conn_id: u64,
     stream_id: quic.StreamId,
     live_pump_cap: u64,
-) -> Option<http.Response> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Dns } {
+) -> Option<http.Response> needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Dns } {
     let cap: u64 = if live_pump_cap == 0 { MAX_H3_STREAMS } else { live_pump_cap }
     if pumps.len() >= cap {
         return .Some(http.Response.text(503, "too many live connections"))
@@ -71,7 +71,7 @@ pub fn start_h3_pump_fd(
     stream_id: quic.StreamId,
     live_pump_cap: u64,
     head_only: bool,
-) -> Option<http.Response> needs { std.sys.Net, std.sys.Clock } {
+) -> Option<http.Response> needs { std.os.Libc,  std.sys.Net, std.sys.Clock } {
     let cap: u64 = if live_pump_cap == 0 { MAX_H3_STREAMS } else { live_pump_cap }
     if pumps.len() >= cap {
         bp.proxy.close_raw(origin_raw)
@@ -92,10 +92,10 @@ pub fn start_h3_pump_fd(
 
 /// Drain ready origin bytes onto open H3 streams without blocking UDP.
 pub fn pump_h3_streams(
-    mut server: http.h3.Server,
+    mut server: bp.h3wire.Server,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pumps: Map<u64, LivePump>,
-) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let keys: Vec<u64> = []
     for key in pumps.keys_view() {
         keys.push(key)
@@ -111,11 +111,11 @@ pub fn pump_h3_streams(
 
 /// Close every origin hop when a QUIC connection ends.
 pub fn drop_conn_pumps(
-    mut server: http.h3.Server,
+    mut server: bp.h3wire.Server,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pumps: Map<u64, LivePump>,
     conn_id: u64,
-) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let keys: Vec<u64> = []
     for key in pumps.keys_view() {
         if (key >> 32) == conn_id { keys.push(key) }
@@ -129,12 +129,12 @@ pub fn drop_conn_pumps(
 
 /// Close one origin hop after a stream reset.
 pub fn drop_stream_pump(
-    mut server: http.h3.Server,
+    mut server: bp.h3wire.Server,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pumps: Map<u64, LivePump>,
     conn_id: u64,
     stream_id: quic.StreamId,
-) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let key: u64 = stream_key(conn_id, stream_id)
     if pumps.shift_remove(key) is .Some(pump) {
         close_pump(mut server, routes, move pump, false)
@@ -143,10 +143,10 @@ pub fn drop_stream_pump(
 
 /// Close leftover origin hops when the H3 listener stops.
 pub fn close_all_pumps(
-    mut server: http.h3.Server,
+    mut server: bp.h3wire.Server,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     mut pumps: Map<u64, LivePump>,
-) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let keys: Vec<u64> = []
     for key in pumps.keys_view() {
         keys.push(key)
@@ -159,10 +159,10 @@ pub fn close_all_pumps(
 }
 
 priv fn pump_one(
-    mut server: http.h3.Server,
+    mut server: bp.h3wire.Server,
     routes: Shared<Mutex<bp.proxy.LiveState>>,
     move pump: LivePump,
-) -> Option<LivePump> needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) -> Option<LivePump> needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     if !pump.headers_done && std.sys.Clock.now() - pump.started_ns > HEADER_WAIT_NS {
         fail_pump(mut server, routes, move pump, 504, "gateway timeout")
         return .None
@@ -279,16 +279,16 @@ priv fn parse_origin_head(mut pump: LivePump, at: u64) -> bool {
     true
 }
 
-priv fn send_stream_headers(mut server: http.h3.Server, pump: LivePump, end_stream: bool) -> bool needs { quic.Native, std.sys.Stdio } {
+priv fn send_stream_headers(mut server: bp.h3wire.Server, pump: LivePump, end_stream: bool) -> bool needs { quic.Native, std.sys.Stdio } {
     let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
         err => {
             std.sys.Stdio.eprintln("h3 stream id: $err")
             return false
         },
     }
-    let headers: Vec<http.h3.Header> = [http.h3.Header.new(":status", "${pump.status}")]
+    let headers: Vec<bp.h3wire.Header> = [bp.h3wire.Header.new(":status", "${pump.status}")]
     if !pump.content_type.is_empty() {
-        headers.push(http.h3.Header.new("content-type", pump.content_type))
+        headers.push(bp.h3wire.Header.new("content-type", pump.content_type))
     }
     for pair in pump.origin_headers {
         if pair.name == "content-type" { continue }
@@ -306,7 +306,7 @@ priv fn send_stream_headers(mut server: http.h3.Server, pump: LivePump, end_stre
     true
 }
 
-priv fn push_stream_bytes(mut server: http.h3.Server, mut pump: LivePump, data: [u8]) -> bool needs { quic.Native, std.sys.Stdio } {
+priv fn push_stream_bytes(mut server: bp.h3wire.Server, mut pump: LivePump, data: [u8]) -> bool needs { quic.Native, std.sys.Stdio } {
     let decoded: (Vec<u8>, bool) = if pump.chunked { decode_chunked(mut pump, data) } else { take_plain(mut pump, data) }
     if decoded.0.len() > 0 {
         let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
@@ -384,7 +384,7 @@ priv fn no_body_status(status: u16) -> bool {
     status == 204 || status == 304
 }
 
-priv fn end_headers_only(routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn end_headers_only(routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.os.Libc,  std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     bp.proxy.close_raw(pump.origin_raw)
     bp.proxy.finish_h3_stream(routes, pump.request_id, pump.status, 0)
 }
@@ -395,7 +395,7 @@ priv fn buffered_complete(pump: LivePump) -> bool {
     false
 }
 
-priv fn reply_buffered(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn reply_buffered(mut server: bp.h3wire.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
         err => {
             std.sys.Stdio.eprintln("h3 stream id: $err")
@@ -409,9 +409,9 @@ priv fn reply_buffered(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy
     } else {
         std.bytes.Bytes.into_vec(clone_bytes_buf(pump.body))
     }
-    let headers: Vec<http.h3.Header> = []
+    let headers: Vec<bp.h3wire.Header> = []
     if !pump.content_type.is_empty() {
-        headers.push(http.h3.Header.new("content-type", pump.content_type))
+        headers.push(bp.h3wire.Header.new("content-type", pump.content_type))
     }
     for pair in pump.origin_headers {
         if pair.name == "content-type" { continue }
@@ -420,14 +420,14 @@ priv fn reply_buffered(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy
     for pair in pump.extra {
         push_h3_header(mut headers, pair.name, pair.value)
     }
-    server.send_response(pump.conn_id, stream_id, http.h3.Response { status: pump.status, headers, body: std.bytes.Bytes.from_vec(payload) }) catch {
+    server.send_response(pump.conn_id, stream_id, bp.h3wire.Response { status: pump.status, headers, body: std.bytes.Bytes.from_vec(payload) }) catch {
         err => std.sys.Stdio.eprintln("h3 send: $err"),
     }
     bp.proxy.close_raw(pump.origin_raw)
     bp.proxy.finish_h3_stream(routes, pump.request_id, pump.status, pump.body.len())
 }
 
-priv fn end_stream(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn end_stream(mut server: bp.h3wire.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
         err => {
             std.sys.Stdio.eprintln("h3 stream id: $err")
@@ -442,7 +442,7 @@ priv fn end_stream(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.Liv
     bp.proxy.finish_h3_stream(routes, pump.request_id, pump.status, pump.bytes_out)
 }
 
-priv fn fail_pump(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, status: u16, body: str) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn fail_pump(mut server: bp.h3wire.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, status: u16, body: str) needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     if pump.sent_headers {
         end_stream(mut server, routes, move pump)
         return
@@ -454,14 +454,14 @@ priv fn fail_pump(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.Live
             return
         },
     }
-    server.send_response_bytes(pump.conn_id, stream_id, status, [http.h3.Header.new("content-type", "text/plain")], std.bytes.of_str(body).view_of()) catch {
+    server.send_response_bytes(pump.conn_id, stream_id, status, [bp.h3wire.Header.new("content-type", "text/plain")], std.bytes.of_str(body).view_of()) catch {
         err => std.sys.Stdio.eprintln("h3 send: $err"),
     }
     bp.proxy.close_raw(pump.origin_raw)
     bp.proxy.finish_h3_stream(routes, pump.request_id, status, body.len())
 }
 
-priv fn close_pump(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, send_end: bool) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn close_pump(mut server: bp.h3wire.Server, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump, send_end: bool) needs { std.os.Libc,  quic.Native, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     if send_end && pump.sent_headers {
         let stream_id: quic.StreamId = quic.StreamId.from_raw(pump.stream_raw) catch {
             err => {
@@ -480,7 +480,7 @@ priv fn close_pump(mut server: http.h3.Server, routes: Shared<Mutex<bp.proxy.Liv
     bp.proxy.finish_h3_stream(routes, pump.request_id, status, pump.bytes_out)
 }
 
-priv fn read_origin(raw: i32) -> (Vec<u8>, bool, bool) needs { std.sys.Net } {
+priv fn read_origin(raw: i32) -> (Vec<u8>, bool, bool) needs { std.os.Libc,  std.sys.Net } {
     if raw < 0 { return ([], true, false) }
     let fd: std.os.Fd = std.os.from_raw(raw)
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -529,11 +529,11 @@ priv fn keep_origin_header(name: str) -> bool {
     true
 }
 
-priv fn push_h3_header(mut headers: Vec<http.h3.Header>, name: str, value: str) {
+priv fn push_h3_header(mut headers: Vec<bp.h3wire.Header>, name: str, value: str) {
     let lower: str = std.text.ascii_lower_str(name.trim())
     if lower.is_empty() || lower.starts_with(":") { return }
     if bp.proxy.is_hop_by_hop(lower) { return }
-    headers.push(http.h3.Header.new(lower, value))
+    headers.push(bp.h3wire.Header.new(lower, value))
 }
 
 priv fn parse_hex(raw: str) -> Option<u64> {

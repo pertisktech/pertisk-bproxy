@@ -1,6 +1,6 @@
 # TLS, SNI, and HTTP/2
 
-Blood toolchain 0.0.26. Lab only: Blood TLS and crypto are unaudited.
+Blood toolchain 0.0.29. Lab only: Blood TLS and crypto are unaudited.
 
 ## Listen
 
@@ -22,7 +22,7 @@ Lab certs in `pkg/tlsfront/testdata/` include RSA-2048 leaves (`CA:FALSE`, `serv
 
 ## ACME
 
-Blood 0.0.26 has no ACME package. `bp.acme` talks to the directory with `http.Client` and ES256 JOSE. Staging is the default (`PERTISK_ACME_STAGING` unset or truthy). Override the directory with `PERTISK_ACME_DIRECTORY`. Production Let's Encrypt needs `PERTISK_ACME_STAGING=0`. The lab RPM sets that in `/etc/pertisk-bproxy/pertisk-bproxy.conf`.
+Blood 0.0.29 has no ACME package. `bp.acme` talks to the directory with `http.Client` and ES256 JOSE. Staging is the default (`PERTISK_ACME_STAGING` unset or truthy). Override the directory with `PERTISK_ACME_DIRECTORY`. Production Let's Encrypt needs `PERTISK_ACME_STAGING=0`. The lab RPM sets that in `/etc/pertisk-bproxy/pertisk-bproxy.conf`.
 
 Auto-SSL waits 3s after boot, retries at 120s, then runs on config kick or every 12h. HTTPS stays bound while Auto-SSL checks or skips a still-valid cert. A new or renewed PEM bumps `tls_generation` and reloads identities. Switching to production reissues when the stored leaf is a staging CA. Renewal drops ACME rows that expire within 30 days. Staging account keys live at `acme/account.hex`. Production uses `acme/account-prod.hex`.
 

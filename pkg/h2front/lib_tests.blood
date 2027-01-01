@@ -5,7 +5,7 @@ test "h2 front package loads" {
 }
 
 test "accepted tcp peer is a numeric ip" {
-    provide { std.sys.Host, PeerLookup } {
+    provide { std.sys.Host, tls.Unaudited, PeerLookup } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8, v6_only: .None })?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?

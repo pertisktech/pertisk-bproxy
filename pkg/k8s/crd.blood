@@ -1,7 +1,7 @@
 namespace bp.k8s
 
 /// Append PertiskIngress / PertiskBackend CRDs when the chart installed them.
-pub fn append_crds(cluster: Cluster, settings: Settings, mut snap: Snapshot) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+pub fn append_crds(cluster: Cluster, settings: Settings, mut snap: Snapshot) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let ing_path: str = list_path("/apis/proxy.pertisk.tech/v1alpha1/pertiskingresses", settings.watch_namespace)
     let be_path: str = list_path("/apis/proxy.pertisk.tech/v1alpha1/pertiskbackends", settings.watch_namespace)
     let ings: str = get_list(cluster, ing_path) catch {

@@ -1,6 +1,6 @@
 # Edge auth, rate limits, and cache
 
-Blood toolchain 0.0.26. Lab only. JWT HMAC uses `std.crypto`, which is pre-alpha and unaudited.
+Blood toolchain 0.0.29. Lab only. JWT HMAC uses `std.crypto`, which is pre-alpha and unaudited.
 
 ## Auth
 

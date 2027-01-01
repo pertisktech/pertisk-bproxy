@@ -1,7 +1,7 @@
 namespace bp.k8s
 
 /// Try to acquire or renew the controller Lease. Returns true when this holder is leader.
-pub fn elect(cluster: Cluster, settings: Settings) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+pub fn elect(cluster: Cluster, settings: Settings) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     if !settings.leader { return true }
     try_elect(cluster, settings) catch {
         Error { message, status: _ } => {
@@ -11,7 +11,7 @@ pub fn elect(cluster: Cluster, settings: Settings) -> bool needs { std.sys.Net, 
     }
 }
 
-priv fn try_elect(cluster: Cluster, settings: Settings) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
+priv fn try_elect(cluster: Cluster, settings: Settings) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { Error } {
     let path: str = "/apis/coordination.k8s.io/v1/namespaces/${settings.lease_namespace}/leases/${settings.lease_name}"
     let now: str = micro_time(std.time.format_rfc3339(std.sys.Clock.wall()))
     let reply: Reply = get(cluster, path)?

@@ -1,6 +1,6 @@
 # HTTP reverse-proxy spike
 
-Blood `0.0.26`. Date: 2026-12-29.
+Blood `0.0.29`. Date: 2026-12-29.
 
 ## Verdict
 

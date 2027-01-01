@@ -1,10 +1,10 @@
 # SQLite admin store
 
-Blood toolchain 0.0.26. `pkg/store` opens the same `proxy.sqlite` schema as the Rust proxy.
+Blood toolchain 0.0.29. `pkg/store` opens the same `proxy.sqlite` schema as the Rust proxy.
 
 ## Password hashing
 
-Blood 0.0.26 has no bcrypt package. The store keeps bcrypt hashes so existing admin users still log in. T09 verifies and hashes with host `htpasswd`. An empty user table is seeded with username `admin` and a `$2y$12$` hash of `admin`.
+Blood 0.0.29 has no bcrypt package. The store keeps bcrypt hashes so existing admin users still log in. T09 verifies and hashes with host `htpasswd`. An empty user table is seeded with username `admin` and a `$2y$12$` hash of `admin`.
 
 ## Files
 

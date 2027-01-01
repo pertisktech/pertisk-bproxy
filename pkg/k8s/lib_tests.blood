@@ -5,7 +5,7 @@ test "k8s package loads" {
 }
 
 test "default ingress class is pertisk" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         assert ingress_class() == "pertisk" || !(std.sys.Env.var("PERTISK_INGRESS_CLASS") is .None && std.sys.Env.var("INGRESS_CLASS") is .None)
     }
 }

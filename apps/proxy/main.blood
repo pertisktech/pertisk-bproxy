@@ -133,7 +133,7 @@ fn acme_in_json(json: str) -> bool {
     bp.config.has_acme_entries(doc.tls)
 }
 
-fn load_https(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, db_path: str) -> tls.TlsServer needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { bp.tlsfront.LoadError } {
+fn load_https(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, db_path: str) -> tls.Server needs { tls.Tls,  std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { bp.tlsfront.LoadError } {
     bp.tlsfront.load_server_with(entries, cert_path, key_path, db_pems(db_path))?
 }
 
@@ -195,7 +195,37 @@ fn listen_h3_addr() -> str needs { std.sys.Env } {
     std.sys.Env.var("LISTEN_H3_UDP") ?? std.sys.Env.var("PERTISK_HTTP3_ADDR") ?? listen_https_addr()
 }
 
-fn load_h3_pem(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, db_path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn pem_identity(hosts: Vec<str>, cert_pem: str, key_pem: str) -> quic.ServerIdentity {
+    let names: Vec<str> = []
+    for host in hosts {
+        let name: str = bp.router.normalize_host(host)
+        if !name.is_empty() { names.push(name) }
+    }
+    let cert_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    cert_bytes.push_str(cert_pem)
+    let key_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    key_bytes.push_str(key_pem)
+    quic.ServerIdentity { hosts: names, cert_pem: cert_bytes, key_pem: key_bytes }
+}
+
+fn clone_h3_identities(src: Vec<quic.ServerIdentity>) -> Vec<quic.ServerIdentity> {
+    let out: Vec<quic.ServerIdentity> = []
+    for identity in src {
+        let hosts: Vec<str> = []
+        for host in identity.hosts { hosts.push(host.clone()) }
+        let cert_pem: std.bytes.Bytes = std.bytes.Bytes.new()
+        cert_pem.push_bytes(identity.cert_pem.view_of())
+        let key_pem: std.bytes.Bytes = std.bytes.Bytes.new()
+        key_pem.push_bytes(identity.key_pem.view_of())
+        out.push(quic.ServerIdentity { hosts, cert_pem, key_pem })
+    }
+    out
+}
+
+fn load_h3_pem(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_path: Option<str>, db_path: str) -> Option<(str, str, Vec<quic.ServerIdentity>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let identities: Vec<quic.ServerIdentity> = []
+    let default_cert: str = ""
+    let default_key: str = ""
     if cert_path is .Some(cert) && key_path is .Some(key) {
         if ((try std.sys.Fs.exists(cert)).ok() ?? false) && ((try std.sys.Fs.exists(key)).ok() ?? false) {
             let cert_pem: str = std.sys.Fs.read_text(cert) catch {
@@ -219,7 +249,8 @@ fn load_h3_pem(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_pat
                 },
             }
             if !cert_pem.trim().is_empty() && !key_pem.trim().is_empty() {
-                return .Some((cert_pem, key_pem))
+                default_cert = cert_pem
+                default_key = key_pem
             }
         }
     }
@@ -236,13 +267,24 @@ fn load_h3_pem(entries: Vec<bp.config.TlsEntry>, cert_path: Option<str>, key_pat
             std.Malformed { .. } => continue,
         }
         if cert_pem.trim().is_empty() || key_pem.trim().is_empty() { continue }
-        return .Some((cert_pem, key_pem))
+        if default_cert.trim().is_empty() {
+            default_cert = cert_pem.clone()
+            default_key = key_pem.clone()
+        }
+        let identity: quic.ServerIdentity = pem_identity(clone_hosts(entry.hosts), cert_pem, key_pem)
+        if identity.hosts.len() > 0 { identities.push(identity) }
     }
     for bundle in db_pems(db_path) {
         if bundle.cert_pem.trim().is_empty() || bundle.key_pem.trim().is_empty() { continue }
-        return .Some((bundle.cert_pem.clone(), bundle.key_pem.clone()))
+        if default_cert.trim().is_empty() {
+            default_cert = bundle.cert_pem.clone()
+            default_key = bundle.key_pem.clone()
+        }
+        let identity: quic.ServerIdentity = pem_identity(clone_hosts(bundle.hosts), bundle.cert_pem, bundle.key_pem)
+        if identity.hosts.len() > 0 { identities.push(identity) }
     }
-    .None
+    if default_cert.trim().is_empty() || default_key.trim().is_empty() { return .None }
+    .Some((default_cert, default_key, identities))
 }
 
 priv fn serve_h3_loop(
@@ -257,7 +299,7 @@ priv fn serve_h3_loop(
     cpu_count: u64,
     worker_id: u64,
     listeners: u64,
-) -> u8 needs { quic.Native, bp.h3front.Reuse, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) -> u8 needs { std.os.Libc,  tls.Tls,  quic.Native, bp.h3front.Reuse, http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let running: bool = true
     while running {
         if (Shared.with_mutex(routes) { mut live => live.stop }) {
@@ -281,7 +323,7 @@ priv fn serve_h3_loop(
                     listeners,
                     live_pump_cap: loaded.live_pump_cap,
                 }
-                let code: u8 = bp.h3front.serve_once(routes.share(), listen, pair.0, pair.1, deny, seen, tune, worker_id)
+                let code: u8 = bp.h3front.serve_once(routes.share(), listen, pair.0, pair.1, clone_h3_identities(pair.2), deny, seen, tune, worker_id)
                 if code != 0 {
                     Shared.release_mutex(move routes)
                     return code
@@ -304,13 +346,13 @@ priv fn serve_h3_workers(
     env_values: Map<str, str>,
     cpu_count: u64,
     listeners: u64,
-) -> u8 needs { quic.Native, bp.h3front.Reuse, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> u8 needs { std.os.Libc,  quic.Native, bp.h3front.Reuse, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
     let served_h3: u8 = 0
     scope {
         let kids: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear()
         for worker_id in 0..listeners {
             kids.push_linear(fork {
-                provide { http.Client.Reactor(acme_client()), http.DnsLookup } {
+                provide { tls.Unaudited, http.Client.Reactor(acme_client()), http.DnsLookup } {
                     serve_h3_loop(
                         routes.share(),
                         listen.clone(),
@@ -469,7 +511,7 @@ priv fn serve_http_exchange(
     auto_https: bool,
     https: u16,
     drain: u64,
-) -> u8 needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.PipeLane, bp.h2front.PeerLookup } {
+) -> u8 needs { tls.Tls,  std.os.Libc,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.PipeLane, bp.h2front.PeerLookup } {
     let internal: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128, v6_only: .None }) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("http internal listen failed on $path: $kind")
@@ -631,7 +673,7 @@ priv fn serve_management(
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     state: bp.admin.State,
     drain: u64,
-) -> u8 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+) -> u8 needs { tls.Tls,  std.os.Libc,  std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("management nonblocking failed on $path: $kind")
@@ -728,7 +770,7 @@ priv fn run_data_plane(
     db_path: str,
     want_metrics: bool,
     metrics_addr: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, quic.Native, bp.h3front.Reuse, bp.h2front.PeerLookup } {
+) -> u8 needs { std.os.Libc, tls.Tls,  std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, quic.Native, bp.h3front.Reuse, bp.h2front.PeerLookup } {
     let served: u8 = 0
     let https_loop: bool = want_tls || wait_https
     let want_h3: bool = enable_h3() && https_loop
@@ -793,7 +835,7 @@ priv fn run_data_plane(
                             }
                         },
                         .Ok(tls_server) => {
-                            tls.TlsServer.close(move tls_server)
+                            tls.Tls.close_server(move tls_server)
                             served = serve_https_reload(
                                 move listener,
                                 routes.share(),
@@ -853,7 +895,7 @@ priv fn run_data_plane(
                             }
                         },
                         .Ok(tls_server) => {
-                            tls.TlsServer.close(move tls_server)
+                            tls.Tls.close_server(move tls_server)
                             served = serve_https_reload(
                                 move listener,
                                 routes.share(),
@@ -913,7 +955,7 @@ priv fn run_data_plane(
                 }
             },
             .Ok(tls_server) => {
-                tls.TlsServer.close(move tls_server)
+                tls.Tls.close_server(move tls_server)
                 served = serve_https_reload(
                     move listener,
                     routes.share(),
@@ -964,7 +1006,7 @@ priv fn serve_https_reload(
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, bp.h2front.PeerLookup } {
+) -> u8 needs { tls.Tls,  std.os.Libc,  std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Process, std.tasks.Tasks, http.PipeLane, http.Client, http.HostLookup, bp.h2front.PeerLookup } {
     let http_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_reload: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
     let http_sink: std.sync.Sink<bp.proxy.SpliceJob> = sink.share()
@@ -1046,15 +1088,15 @@ priv fn serve_https_once(
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
-    move tls_server: tls.TlsServer,
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, http.HostLookup, bp.h2front.PeerLookup } {
+    move tls_server: tls.Server,
+) -> u8 needs { std.os.Libc,  tls.Tls,  std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, http.HostLookup, bp.h2front.PeerLookup } {
     let _https: u16 = https
     let _drain: u64 = drain
     let https_listen: str = listen_https_addr()
     let seen: u64 = Shared.with_mutex(routes) { mut live => live.tls_generation }
-    let identities: Shared<Mutex<tls.TlsServer>> = Shared.new_mutex(move tls_server)
+    let identities: Shared<Mutex<tls.Server>> = Shared.new_mutex(move tls_server)
     let watch_routes: Shared<Mutex<bp.proxy.LiveState>> = routes.share()
-    let watch_identities: Shared<Mutex<tls.TlsServer>> = identities.share()
+    let watch_identities: Shared<Mutex<tls.Server>> = identities.share()
     let served: u8 = 0
     scope {
         let watcher = fork {
@@ -1067,10 +1109,10 @@ priv fn serve_https_once(
         }
     }
     match Shared.try_unwrap_mutex(move identities) {
-        .Ok(server) => tls.TlsServer.close(move server),
-        .Err(left) => Shared.release_mutex_with(move left) { move server => tls.TlsServer.close(move server) },
+        .Ok(server) => tls.Tls.close_server(move server),
+        .Err(left) => Shared.release_mutex_with(move left) { move server => tls.Tls.close_server(move server) },
     }
-    Shared.release_mutex_with(move watch_identities) { move server => tls.TlsServer.close(move server) }
+    Shared.release_mutex_with(move watch_identities) { move server => tls.Tls.close_server(move server) }
     Shared.release_mutex(move watch_routes)
     Shared.release_mutex(move routes)
     std.sync.Sink.release(move sink)
@@ -1079,13 +1121,13 @@ priv fn serve_https_once(
 
 priv fn watch_https_generation(
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
-    move identities: Shared<Mutex<tls.TlsServer>>,
+    move identities: Shared<Mutex<tls.Server>>,
     entries: Vec<bp.config.TlsEntry>,
     cert_path: Option<str>,
     key_path: Option<str>,
     db_path: str,
     seen: u64,
-) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+) -> u8 needs { tls.Tls,  http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let running: bool = true
     let current: u64 = seen
     while running {
@@ -1111,13 +1153,13 @@ priv fn watch_https_generation(
         }
         std.sys.Clock.sleep(std.time.seconds(1))
     }
-    Shared.release_mutex_with(move identities) { move server => tls.TlsServer.close(move server) }
+    Shared.release_mutex_with(move identities) { move server => tls.Tls.close_server(move server) }
     Shared.release_mutex(move routes)
     0
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited } {
         try {
             std.sys.Stdio.write_out(banner())?
             let path: str = routes_path()
@@ -1158,7 +1200,7 @@ pub fn main() -> u8 {
             let wait_https_loop: bool = wait_https || want_management
             bp.log.info("starting data plane listen=$listen metrics=$metrics_addr management=$management_addr")
             let served: u8 = 0
-            provide { std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(acme_client()), quic.Native, bp.h3front.Reuse, bp.h2front.PeerLookup } {
+            provide { tls.Unaudited, std.tasks.PoolTasks, http.PipeLane.Live(pipe_config()), http.DnsLookup, http.Client.Reactor(acme_client()), quic.Native, bp.h3front.Reuse, bp.h2front.PeerLookup } {
                 scope {
                     let splicer = fork { bp.proxy.run_splicer(jobs) }
                     let mgmt_state: bp.admin.State = bp.admin.State.from_env(

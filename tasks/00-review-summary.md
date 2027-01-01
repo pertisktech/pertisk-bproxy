@@ -2,7 +2,7 @@
 
 Reviewed: `pertisk-proxy` at `/Users/dotnetnat/projects/pertisk-tech/pertisk-proxy`  
 Target repo: `/Users/dotnetnat/projects/blood/pertisk-b-proxy` (empty except `docs/` and `tasks/`)  
-Blood toolchain on this machine: `0.0.26`
+Blood toolchain on this machine: `0.0.29`
 
 ## Verdict
 
@@ -18,7 +18,7 @@ A **full product rewrite** is a large, multi-month project. The current tree is 
 | Terraform provider | ~1,600 lines Go |
 | Helm, Docker, packaging, scripts | additional ops surface |
 
-Blood 0.0.26 is **pre-alpha**. Official docs state that Blood TLS and cryptography (`pkg/tls`, `pkg/http`, `pkg/jwt`, `std.crypto`) are unaudited and must not be used in production. Treat the first Blood binary as a lab and staging system until that changes.
+Blood 0.0.29 is **pre-alpha**. Official docs state that Blood TLS and cryptography (`pkg/tls`, `pkg/http`, `pkg/jwt`, `std.crypto`) are unaudited and must not be used in production. Treat the first Blood binary as a lab and staging system until that changes.
 
 Recommended path: **phase the data plane first, keep the React admin and Terraform provider, and keep the Rust proxy as the production ingress until cutover tests pass.**
 
@@ -113,7 +113,7 @@ Missing first-party packages: ACME, Kubernetes API, MaxMind MMDB, Scylla/CQL, bc
 4. **HTTP/3 server is single-threaded.** The Rust proxy already isolates H3 on its own runtime. The Blood H3 path needs explicit worker sharding.
 5. **Trap in a handler kills the whole process** (`exit 101`). Proxy code must use recoverable errors on untrusted input.
 6. **Blood HTTP client refuses private IPs by default.** Loopback and RFC1918 upstreams (the normal reverse-proxy case) need an explicit private-address allow.
-7. **Blood version churn.** No back-compat before 1.0. Pin toolchain `0.0.26` and expect rewrites on upgrade.
+7. **Blood version churn.** No back-compat before 1.0. Pin toolchain `0.0.29` and expect rewrites on upgrade.
 8. **Scylla, SMTP, S3, bcrypt** have no Blood packages. Defer or bind C libraries.
 
 ## What to keep vs rewrite

@@ -1,7 +1,7 @@
 namespace bp.k8s
 
 /// Resolve a Service port to ready Endpoint addresses, or cluster DNS.
-pub fn resolve_service(cluster: Cluster, ns: str, name: str, port: u16) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+pub fn resolve_service(cluster: Cluster, ns: str, name: str, port: u16) -> Vec<str> needs { tls.Tls,  std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let dns: str = service_dns(name, ns, port)
     if is_self_management(name, ns, port) {
         return ["127.0.0.1:$port"]
@@ -26,7 +26,7 @@ priv fn is_self_management(name: str, ns: str, port: u16) -> bool needs { std.sy
     false
 }
 
-priv fn target_port(cluster: Cluster, ns: str, name: str, port: u16) -> Option<u16> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn target_port(cluster: Cluster, ns: str, name: str, port: u16) -> Option<u16> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let reply: Reply = get(cluster, "/api/v1/namespaces/$ns/services/$name") catch {
         Error { .. } => return .None,
     }
@@ -48,7 +48,7 @@ priv fn target_port(cluster: Cluster, ns: str, name: str, port: u16) -> Option<u
     .None
 }
 
-priv fn endpoint_addrs(cluster: Cluster, ns: str, name: str, target: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+priv fn endpoint_addrs(cluster: Cluster, ns: str, name: str, target: u16) -> Vec<str> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } {
     let out: Vec<str> = []
     let reply: Reply = get(cluster, "/api/v1/namespaces/$ns/endpoints/$name") catch {
         Error { .. } => return out,

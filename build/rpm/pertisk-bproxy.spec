@@ -15,7 +15,7 @@ Requires(postun): systemd
 
 %description
 Lab package for the Blood pertisk reverse proxy. Blood TLS and crypto in
-toolchain 0.0.26 are pre-alpha and unaudited. Keep the Rust proxy as the
+toolchain 0.0.29 are pre-alpha and unaudited. Keep the Rust proxy as the
 public edge until cutover.
 
 %prep

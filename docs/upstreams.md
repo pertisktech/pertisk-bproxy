@@ -1,6 +1,6 @@
 # Upstreams, load balancing, and discovery
 
-Blood toolchain 0.0.26. Lab only: Blood TLS and crypto are unaudited.
+Blood toolchain 0.0.29. Lab only: Blood TLS and crypto are unaudited.
 
 ## Schemes
 

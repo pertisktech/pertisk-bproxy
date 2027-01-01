@@ -1,6 +1,6 @@
 # Packaging, Docker, and Helm
 
-Blood TLS and cryptography in toolchain 0.0.26 are pre-alpha and unaudited. Lab and staging only. Keep the Rust proxy as the public IPv4 edge until cutover.
+Blood TLS and cryptography in toolchain 0.0.29 are pre-alpha and unaudited. Lab and staging only. Keep the Rust proxy as the public IPv4 edge until cutover.
 
 ## Release binaries
 

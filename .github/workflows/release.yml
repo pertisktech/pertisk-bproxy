@@ -16,7 +16,7 @@ permissions:
 
 env:
   BINARY_NAME: pertisk-bproxy
-  BLOOD_VERSION: "0.0.26"
+  BLOOD_VERSION: "0.0.29"
   CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'registry.tools.thaidevops.co' }}
   HARBOR_PROXY_IMAGE: ${{ vars.HARBOR_PROXY_IMAGE || 'registry.tools.thaidevops.co/pertisk-bproxy/proxy' }}
   HARBOR_INGRESS_IMAGE: ${{ vars.HARBOR_INGRESS_IMAGE || 'registry.tools.thaidevops.co/pertisk-bproxy/ingress' }}

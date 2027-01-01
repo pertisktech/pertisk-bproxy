@@ -6,9 +6,9 @@ Package {
     deps: [
         Dep { name: "bp.config" }
         Dep { name: "bp.router" }
-        Dep { name: "bp.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bp.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "bp.tlsfront", caps: [.Fs, .Stdio] }
-        Dep { name: "bp.admin", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bp.admin", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "bp.k8s", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "bp.security", caps: [.Clock, .Env, .Fs, .Random] }
         Dep { name: "bp.log", caps: [.Clock, .Stdio] }
@@ -18,4 +18,5 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
+    ffi: Ffi {}
 }

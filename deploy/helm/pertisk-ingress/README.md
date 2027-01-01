@@ -2,7 +2,7 @@
 
 Deploy the Blood **pertisk-ingress** binary as a Kubernetes Ingress + Gateway API controller.
 
-Blood TLS and cryptography in toolchain 0.0.26 are pre-alpha and unaudited. Lab and staging only.
+Blood TLS and cryptography in toolchain 0.0.29 are pre-alpha and unaudited. Lab and staging only.
 
 ## Prerequisites
 

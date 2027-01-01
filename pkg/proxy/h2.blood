@@ -24,7 +24,7 @@ pub fn dispatch_front(
     peer: str,
     https: bool,
     h2: bool,
-) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> FrontReply needs { tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let request_id: u64 = Shared.with_mutex(routes) { mut live => next_id(mut live) }
     begin_obs_front(routes, request_id, method, host, path, client, body.len(), https, h2)
     let omni: bool = Shared.with_mutex(routes) { mut live => live.omni_grpc }
@@ -78,7 +78,7 @@ pub fn plan_front(
     peer: str,
     https: bool,
     h2: bool,
-) -> FrontPlan needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> FrontPlan needs { tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if !looks_unmatched_front(path) && is_health_probe(method, path) {
         if h2 {
             count_h2_probe(routes, host, health_bytes(method, path))
@@ -171,7 +171,7 @@ pub fn complete_front_fetch(
     https: bool,
     h2: bool,
     class: GrpcClass,
-) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> FrontReply needs { tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     note_obs_bytes_in(routes, hop.request_id, body.len())
     let hit: bp.router.Hit = clone_hit_front(hop.hit)
     let fetched: FrontReply = if hop.h2_origin {
@@ -279,7 +279,7 @@ priv fn dispatch_front_inner(
     https: bool,
     h2: bool,
     class: GrpcClass,
-) -> FrontReply needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> FrontReply needs { tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if looks_unmatched_front(path) {
         let table: bp.router.RouteTable = Shared.with_mutex(routes) { mut live => live.table.clone() }
         if table.match_hit(host, path) is .Some(matched) {
@@ -611,7 +611,7 @@ priv fn fetch_h2_origin(
     https: bool,
     class: GrpcClass,
     peer: str,
-) -> FrontReply needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> FrontReply needs { tls.Tls,  http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let native: bool = uses_h2_upstream(class)
     let fwd: str = native_upstream_path(upstream_path(hit, path), native)
     let url_text: str = origin_url(hit.backend, fwd, query)
@@ -622,13 +622,13 @@ priv fn fetch_h2_origin(
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
     let roots: tls.TrustStore = if hit.backend.use_tls {
         tls.TrustStore.system() catch {
-            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return reply_from_response(http.Response.text(502, "bad gateway")),
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => return reply_from_response(http.Response.text(502, "bad gateway")),
         }
     } else {
         tls.TrustStore.new()
     }
     let sock: http.H2Socket = http.H2Socket.connect(url, http.H2Policy { allow_http: true, allow_private_ips: true }, roots, http.H2Config {}, deadline) catch {
-        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
             return reply_from_response(http.Response.text(502, "bad gateway"))
         },
     }
@@ -649,7 +649,7 @@ priv fn h2_roundtrip(
     native: bool,
     deadline: u64,
     peer: str,
-) -> FrontReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+) -> FrontReply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let built: http.H2Message = http.H2Message.request(method, url) catch {
         http.BadUrl { .. } => {
             http.H2Socket.close(move sock)
@@ -700,7 +700,7 @@ priv fn h2_roundtrip(
         },
     }
     sock.flush(deadline) catch {
-        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
             http.H2Socket.close(move sock)
             return reply_from_response(http.Response.text(502, "bad gateway"))
         },
@@ -710,10 +710,10 @@ priv fn h2_roundtrip(
     reply
 }
 
-priv fn read_h2_reply(mut sock: http.H2Socket, id: u32, deadline: u64) -> FrontReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn read_h2_reply(mut sock: http.H2Socket, id: u32, deadline: u64) -> FrontReply needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     loop {
         let next: Option<http.H2Event> = sock.next(deadline) catch {
-            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} | http.H2Error { .. } => {
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} | http.H2Error { .. } => {
                 return reply_from_response(http.Response.text(502, "bad gateway"))
             },
         }

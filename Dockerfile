@@ -3,7 +3,7 @@
 # Blood ingress does not serve HTTP/3, so this image has no ngtcp2.
 
 ARG UBUNTU_IMAGE=ubuntu:26.04
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.29
 ARG BLOOD_OPT=3
 ARG BLOOD_CPU=
 ARG PREBUILT=0

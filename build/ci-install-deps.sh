@@ -4,7 +4,7 @@
 # Blood pkg/quic compiles quic_shim.c against ngtcp2 and OpenSSL in /usr/local.
 set -euo pipefail
 
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.26}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.29}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 have_blood() {
@@ -42,13 +42,17 @@ deps_ok() {
 }
 
 install_blood() {
+  export PATH="${HOME}/.blood/bin:${PATH}"
   if have_blood; then
-    export PATH="${HOME}/.blood/bin:${PATH}"
+    if blood toolchain list | grep -Eq "(^|[[:space:]*])${BLOOD_VERSION}([[:space:]]|$)"; then
+      blood --version
+      return 0
+    fi
+    blood toolchain install "$BLOOD_VERSION"
     blood --version
     return 0
   fi
   curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
-  export PATH="${HOME}/.blood/bin:${PATH}"
   blood --version
 }
 

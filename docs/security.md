@@ -1,6 +1,6 @@
 # GeoIP, WAF, bot, and captcha
 
-Blood toolchain 0.0.26. Lab only. Captcha HMAC uses `std.crypto`, which is pre-alpha and unaudited.
+Blood toolchain 0.0.29. Lab only. Captcha HMAC uses `std.crypto`, which is pre-alpha and unaudited.
 
 ## Filter order
 

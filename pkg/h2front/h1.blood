@@ -10,7 +10,7 @@ pub fn serve_h1_tls(
     move routes: Shared<Mutex<bp.proxy.LiveState>>,
     default_deny: bool,
     client_peer: str,
-) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { std.os.Libc,  tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     serve_h1(move sock, move routes, default_deny, false, 443, true, client_peer)
 }
 
@@ -22,7 +22,7 @@ pub fn serve_h1_plain(
     auto_https: bool,
     https_port: u16,
     client_peer: str,
-) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { std.os.Libc,  tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     serve_h1(move sock, move routes, default_deny, auto_https, https_port, false, client_peer)
 }
 
@@ -34,7 +34,7 @@ priv fn serve_h1(
     https_port: u16,
     https: bool,
     client_peer: str,
-) needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
+) needs { std.os.Libc,  tls.Tls,  http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let live: http.Socket = move sock
     let running: bool = true
@@ -83,7 +83,7 @@ priv fn serve_h1(
                     continue
                 }
                 write_reply_h1(mut live, req.method, move reply, !req.keep_alive) catch {
-                    http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+                    http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
                         running = false
                     },
                 }
@@ -104,7 +104,7 @@ priv fn serve_h1(
                     let class: bp.proxy.GrpcClass = bp.proxy.classify_grpc(req.bag, bp.proxy.method_token(req.method), req.path, req.host, true)
                     let reply: bp.proxy.FrontReply = bp.proxy.complete_front_fetch(routes, hop, req.method, req.host, req.path, req.query, req.bag, got.0, [], client_peer, https, false, class)
                     write_reply_h1(mut live, req.method, move reply, !req.keep_alive) catch {
-                        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+                        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
                             running = false
                         },
                     }
@@ -115,7 +115,7 @@ priv fn serve_h1(
                         .None => { running = false },
                         .Some(done) => {
                             write_reply_h1(mut live, req.method, done.0, !req.keep_alive) catch {
-                                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+                                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
                                     running = false
                                 },
                             }
@@ -144,23 +144,23 @@ priv struct H1Req {
     pub conflict: bool,
 }
 
-priv fn read_until_head(mut sock: http.Socket, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn read_until_head(mut sock: http.Socket, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     while find_head_end_h1(buf.view_of()) is .None {
         if buf.len() > H1_HEAD_LIMIT { return false }
         if std.sys.Clock.now() >= deadline { return false }
         let got: u64 = sock.read(mut buf, 4_096, deadline) catch {
-            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return false,
+            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => return false,
         }
         if got == 0 { return false }
     }
     true
 }
 
-priv fn read_exact_body(mut sock: http.Socket, mut buf: std.bytes.Bytes, need: u64, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn read_exact_body(mut sock: http.Socket, mut buf: std.bytes.Bytes, need: u64, deadline: u64) -> bool needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     while buf.len() < need {
         if std.sys.Clock.now() >= deadline { return false }
         let got: u64 = sock.read(mut buf, need - buf.len(), deadline) catch {
-            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return false,
+            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => return false,
         }
         if got == 0 { return false }
     }
@@ -219,20 +219,20 @@ priv fn parse_h1(rx: [u8], head_end: u64) -> Option<H1Req> {
     .Some(H1Req { method, path, query, host, bag, body_len, keep_alive, chunked, upgrade, conflict })
 }
 
-priv fn write_h1_close(mut sock: http.Socket, status: u16, body: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn write_h1_close(mut sock: http.Socket, status: u16, body: str) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     write_h1_tls(mut sock, status, "text/plain", [], std.bytes.of_str(body), true) catch {
-        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => std.sys.Stdio.eprintln("http/1.1 write failed"),
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => std.sys.Stdio.eprintln("http/1.1 write failed"),
     }
 }
 
-priv fn drain_h1_body(mut sock: http.Socket, mut buf: std.bytes.Bytes, head_end: u64, req: H1Req, deadline: u64) -> Option<u64> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn drain_h1_body(mut sock: http.Socket, mut buf: std.bytes.Bytes, head_end: u64, req: H1Req, deadline: u64) -> Option<u64> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     match read_h1_body(mut sock, mut buf, head_end, req, deadline) {
         .None => .None,
         .Some(got) => .Some(got.1),
     }
 }
 
-priv fn read_h1_body(mut sock: http.Socket, mut buf: std.bytes.Bytes, head_end: u64, req: H1Req, deadline: u64) -> Option<(Vec<u8>, u64)> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn read_h1_body(mut sock: http.Socket, mut buf: std.bytes.Bytes, head_end: u64, req: H1Req, deadline: u64) -> Option<(Vec<u8>, u64)> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if req.chunked {
         return read_h1_chunked(mut sock, mut buf, head_end + 4, deadline)
     }
@@ -250,7 +250,7 @@ priv fn stream_h1_fetch(
     peer: str,
     https: bool,
     deadline: u64,
-) -> Option<(bp.proxy.FrontReply, u64)> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> Option<(bp.proxy.FrontReply, u64)> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     let plan: bp.proxy.OriginBodyPlan = if req.chunked {
         bp.proxy.OriginBodyPlan.Chunked
     } else if req.body_len > 0 || req.method == http.Method.Post || req.method == http.Method.Put || req.method == http.Method.Patch {
@@ -281,7 +281,7 @@ priv fn stream_h1_fetch_ready(
     move origin0: http.Socket,
     head: Vec<u8>,
     deadline: u64,
-) -> Option<(bp.proxy.FrontReply, u64)> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+) -> Option<(bp.proxy.FrontReply, u64)> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let origin: http.Socket = move origin0
     if !bp.proxy.write_origin_sock(mut origin, head.view_of(), deadline) {
         origin.close()
@@ -317,7 +317,7 @@ priv fn stream_h1_fetch_ready(
     }
 }
 
-priv fn copy_h1_length(mut sock: http.Socket, mut buf: std.bytes.Bytes, mut origin: http.Socket, start: u64, n: u64, deadline: u64) -> Option<(u64, u64)> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn copy_h1_length(mut sock: http.Socket, mut buf: std.bytes.Bytes, mut origin: http.Socket, start: u64, n: u64, deadline: u64) -> Option<(u64, u64)> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let sent: u64 = 0
     while sent < n {
         if buf.len() > start + sent {
@@ -330,14 +330,14 @@ priv fn copy_h1_length(mut sock: http.Socket, mut buf: std.bytes.Bytes, mut orig
         }
         if std.sys.Clock.now() >= deadline { return .None }
         let got: u64 = sock.read(mut buf, 16_384, deadline) catch {
-            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return .None,
+            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => return .None,
         }
         if got == 0 { return .None }
     }
     .Some((n, start + n))
 }
 
-priv fn copy_h1_chunked(mut sock: http.Socket, mut buf: std.bytes.Bytes, mut origin: http.Socket, start: u64, deadline: u64) -> Option<(u64, u64)> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn copy_h1_chunked(mut sock: http.Socket, mut buf: std.bytes.Bytes, mut origin: http.Socket, start: u64, deadline: u64) -> Option<(u64, u64)> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let decoded: u64 = 0
     let pos: u64 = start
     loop {
@@ -358,7 +358,7 @@ priv fn copy_h1_chunked(mut sock: http.Socket, mut buf: std.bytes.Bytes, mut ori
                 if buf.len() > start + H1_BODY_LIMIT + H1_HEAD_LIMIT { return .Some((H1_BODY_LIMIT + 1, buf.len())) }
                 if std.sys.Clock.now() >= deadline { return .None }
                 let got: u64 = sock.read(mut buf, 16_384, deadline) catch {
-                    std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return .None,
+                    std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => return .None,
                 }
                 if got == 0 { return .None }
             },
@@ -366,7 +366,7 @@ priv fn copy_h1_chunked(mut sock: http.Socket, mut buf: std.bytes.Bytes, mut ori
     }
 }
 
-priv fn read_h1_chunked(mut sock: http.Socket, mut buf: std.bytes.Bytes, start: u64, deadline: u64) -> Option<(Vec<u8>, u64)> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn read_h1_chunked(mut sock: http.Socket, mut buf: std.bytes.Bytes, start: u64, deadline: u64) -> Option<(Vec<u8>, u64)> needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     loop {
         match bp.proxy.scan_chunked_body(buf.view_of(), start) {
             .Bad => return .None,
@@ -375,7 +375,7 @@ priv fn read_h1_chunked(mut sock: http.Socket, mut buf: std.bytes.Bytes, start: 
                 if buf.len() > start + H1_BODY_LIMIT + H1_HEAD_LIMIT { return .None }
                 if std.sys.Clock.now() >= deadline { return .None }
                 let got: u64 = sock.read(mut buf, 16_384, deadline) catch {
-                    std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return .None,
+                    std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => return .None,
                 }
                 if got == 0 { return .None }
             },
@@ -436,7 +436,7 @@ priv fn serve_h1_websocket(
     default_deny: bool,
     req: H1Req,
     peer: str,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Dns, std.sys.Random } {
+) needs { std.os.Libc,  tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Dns, std.sys.Random } {
     let client: str = bp.proxy.client_ip_from(req.bag, peer)
     match bp.proxy.prepare_http_websocket(routes, default_deny, req.host, req.path, req.query, req.bag, client, peer) {
         .Reply { status, body } => write_h1_close(mut sock, status, body),
@@ -445,7 +445,7 @@ priv fn serve_h1_websocket(
             out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
             let deadline: u64 = std.sys.Clock.now() + 10_000_000_000
             sock.write_all(out.view_of(), deadline) catch {
-                std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+                std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
                     bp.proxy.close_raw(origin_raw)
                     return
                 },
@@ -455,11 +455,11 @@ priv fn serve_h1_websocket(
     }
 }
 
-priv fn pump_h1_websocket(mut sock: http.Socket, origin_raw: i32, leftover: Vec<u8>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn pump_h1_websocket(mut sock: http.Socket, origin_raw: i32, leftover: Vec<u8>) needs { std.os.Libc, tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if leftover.len() > 0 {
         let deadline: u64 = std.sys.Clock.now() + 10_000_000_000
         sock.write_all(leftover.view_of(), deadline) catch {
-            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+            std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
                 bp.proxy.close_raw(origin_raw)
                 return
             },
@@ -478,7 +478,7 @@ priv fn pump_h1_websocket(mut sock: http.Socket, origin_raw: i32, leftover: Vec<
                 if kind == std.sys.IoKind.TimedOut { timed_out = true } else { closed = true }
                 0
             },
-            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
                 closed = true
                 0
             },
@@ -499,7 +499,7 @@ priv fn pump_h1_websocket(mut sock: http.Socket, origin_raw: i32, leftover: Vec<
             last_ns = std.sys.Clock.now()
             let write_deadline: u64 = std.sys.Clock.now() + 10_000_000_000
             sock.write_all(origin_chunk.0.view_of(), write_deadline) catch {
-                std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+                std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
                     running = false
                 },
             }
@@ -512,7 +512,7 @@ priv fn pump_h1_websocket(mut sock: http.Socket, origin_raw: i32, leftover: Vec<
     bp.proxy.close_raw(origin_raw)
 }
 
-priv fn write_reply_h1(mut sock: http.Socket, method: http.Method, move reply: bp.proxy.FrontReply, close: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.FetchError } {
+priv fn write_reply_h1(mut sock: http.Socket, method: http.Method, move reply: bp.proxy.FrontReply, close: bool) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.FetchError } {
     let body: [u8] = if method == http.Method.Head { [] } else { reply.body.view_of() }
     let headers: Vec<bp.config.HeaderPair> = clone_pairs(reply.headers)
     for pair in reply.trailers {
@@ -521,7 +521,7 @@ priv fn write_reply_h1(mut sock: http.Socket, method: http.Method, move reply: b
     write_h1_tls(mut sock, reply.status, reply.content_type, headers, body, close)?
 }
 
-priv fn write_h1_tls(mut sock: http.Socket, status: u16, content_type: str, headers: Vec<bp.config.HeaderPair>, body: [u8], close: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.FetchError } {
+priv fn write_h1_tls(mut sock: http.Socket, status: u16, content_type: str, headers: Vec<bp.config.HeaderPair>, body: [u8], close: bool) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.FetchError } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 $status OK\r\n")
     if !content_type.is_empty() {
@@ -539,18 +539,18 @@ priv fn write_h1_tls(mut sock: http.Socket, status: u16, content_type: str, head
     let deadline: u64 = std.sys.Clock.now() + 30_000_000_000
     sock.write_all(out.view_of(), deadline) catch {
         std.sys.IoError { .. } => fail http.FetchError.Short {},
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             fail http.FetchError.Tls { err: tls.Error.Protocol { rule: tls.Rule.NoApplicationProtocol, at: tls.Phase.Connected } }
         },
     }
 }
 
-priv fn stream_h1_sse(mut sock: http.Socket, routes: Shared<Mutex<bp.proxy.LiveState>>, job: bp.proxy.H3StreamJob) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn stream_h1_sse(mut sock: http.Socket, routes: Shared<Mutex<bp.proxy.LiveState>>, job: bp.proxy.H3StreamJob) needs { std.os.Libc,  tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let addr: std.sys.SocketAddr = origin_addr_h1(job.origin_host, job.origin_port) catch {
         std.sys.IoError { .. } => {
             bp.proxy.finish_front_stream(routes, job.request_id, 502, 0)
             write_h1_tls(mut sock, 502, "text/plain", [], std.bytes.of_str("bad gateway"), true) catch {
-                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => std.sys.Stdio.eprintln("https http/1.1 write failed"),
+                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => std.sys.Stdio.eprintln("https http/1.1 write failed"),
             }
             return
         },
@@ -560,7 +560,7 @@ priv fn stream_h1_sse(mut sock: http.Socket, routes: Shared<Mutex<bp.proxy.LiveS
         std.sys.IoError { .. } => {
             bp.proxy.finish_front_stream(routes, job.request_id, 502, 0)
             write_h1_tls(mut sock, 502, "text/plain", [], std.bytes.of_str("bad gateway"), true) catch {
-                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => std.sys.Stdio.eprintln("https http/1.1 write failed"),
+                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => std.sys.Stdio.eprintln("https http/1.1 write failed"),
             }
             return
         },
@@ -585,14 +585,14 @@ priv fn stream_h1_sse(mut sock: http.Socket, routes: Shared<Mutex<bp.proxy.LiveS
     pump_h1_sse(mut sock, routes, move pump)
 }
 
-priv fn pump_h1_sse(mut sock: http.Socket, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+priv fn pump_h1_sse(mut sock: http.Socket, routes: Shared<Mutex<bp.proxy.LiveState>>, move pump: LivePump) needs { std.os.Libc, tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
     let live: LivePump = move pump
     let running: bool = true
     let bytes_out: u64 = 0
     while running {
         if !live.headers_done && std.sys.Clock.now() - live.started_ns > 30_000_000_000 {
             write_h1_tls(mut sock, 504, "text/plain", [], std.bytes.of_str("gateway timeout"), true) catch {
-                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => std.sys.Stdio.eprintln("https http/1.1 write failed"),
+                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => std.sys.Stdio.eprintln("https http/1.1 write failed"),
             }
             bp.proxy.close_raw(live.origin_raw)
             bp.proxy.finish_front_stream(routes, live.request_id, 504, 0)
@@ -626,7 +626,7 @@ priv fn pump_h1_sse(mut sock: http.Socket, routes: Shared<Mutex<bp.proxy.LiveSta
             live.head.clear()
             live.headers_done = true
             write_sse_head(mut sock, live) catch {
-                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
+                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. } | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => {
                     bp.proxy.close_raw(live.origin_raw)
                     bp.proxy.finish_front_stream(routes, live.request_id, live.status, 0)
                     return
@@ -685,7 +685,7 @@ priv fn parse_origin_head_h1(mut pump: LivePump, at: u64) -> bool {
     true
 }
 
-priv fn write_sse_head(mut sock: http.Socket, pump: LivePump) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.FetchError } {
+priv fn write_sse_head(mut sock: http.Socket, pump: LivePump) needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.FetchError } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 ${pump.status} OK\r\n")
     if !pump.content_type.is_empty() {
@@ -704,13 +704,13 @@ priv fn write_sse_head(mut sock: http.Socket, pump: LivePump) needs { std.sys.Ne
     let deadline: u64 = std.sys.Clock.now() + 30_000_000_000
     sock.write_all(out.view_of(), deadline) catch {
         std.sys.IoError { .. } => fail http.FetchError.Short {},
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             fail http.FetchError.Tls { err: tls.Error.Protocol { rule: tls.Rule.NoApplicationProtocol, at: tls.Phase.Connected } }
         },
     }
 }
 
-priv fn write_sse_bytes(mut sock: http.Socket, mut pump: LivePump, data: [u8]) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn write_sse_bytes(mut sock: http.Socket, mut pump: LivePump, data: [u8]) -> u64 needs { tls.Tls,  std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let decoded: (Vec<u8>, bool) = if pump.chunked { decode_chunked(mut pump, data) } else { (slice_h1(data, 0, data.len()), false) }
     if decoded.0.len() == 0 { return 0 }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -719,7 +719,7 @@ priv fn write_sse_bytes(mut sock: http.Socket, mut pump: LivePump, data: [u8]) -
     out.push_str("\r\n")
     let deadline: u64 = std.sys.Clock.now() + 30_000_000_000
     sock.write_all(out.view_of(), deadline) catch {
-        std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => return 0,
+        std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => return 0,
     }
     decoded.0.len()
 }
@@ -737,7 +737,7 @@ priv fn hex_len(n: u64) -> str {
     out
 }
 
-priv fn read_origin_h1(raw: i32) -> (Vec<u8>, bool, bool) needs { std.sys.Net } {
+priv fn read_origin_h1(raw: i32) -> (Vec<u8>, bool, bool) needs { std.os.Libc,  std.sys.Net } {
     if raw < 0 { return ([], true, false) }
     let fd: std.os.Fd = std.os.from_raw(raw)
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
